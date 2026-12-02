@@ -248,7 +248,8 @@ class Sweep:
                 self.actions.append(("CD_ALERT", "cd", alert))
             self.unowned["cd_alert"] = alert
         self.pending_starts()
-        self.sessions_due = self.mine["ticks"] % SESSIONS_EVERY == 0
+        # The first sweeps after a start are by hand or just after a check, so the first SESSIONS is the 3rd.
+        self.sessions_due = self.mine["ticks"] % SESSIONS_EVERY == SESSIONS_EVERY - 1
         self.mine["ticks"] += 1
         common.write_json(self.mine_path, self.mine)
         if self.duty:

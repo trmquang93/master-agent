@@ -1,8 +1,11 @@
 import json
 import os
+import subprocess
+import sys
+import time
 import unittest
 
-from helpers import A, B, W1, W2, ProjectCase, lines
+from helpers import A, B, SKILL, W1, W2, ProjectCase, lines
 
 FAKE_GH = '''#!/usr/bin/env python3
 import json, os, sys
@@ -173,7 +176,9 @@ class QuietOutputTest(SweepCase):
         self.full_config()
         self.github[self.repo]["open"] = [pr(8, "x", draft=True)]
         out = self.sweep(A)
-        self.assertEqual(out.split(), ["SESSIONS"])
+        self.assertEqual(out, "")
+        self.sweep(A)
+        self.assertEqual(self.sweep(A).split(), ["SESSIONS"])
 
     def test_sweep_is_silent_when_nothing_changed(self):
         self.full_config()
@@ -191,12 +196,48 @@ class QuietOutputTest(SweepCase):
     def test_sessions_line_only_on_every_third_sweep(self):
         self.config()
         printed = ["SESSIONS" in self.sweep(A) for _ in range(7)]
-        self.assertEqual(printed, [True, False, False, True, False, False, True])
+        self.assertEqual(printed, [False, False, True, False, False, True, False])
 
     def test_sessions_counter_is_per_focus(self):
         self.config()
-        self.sweep(A)
-        self.assertIn("SESSIONS", self.sweep(B))
+        for _ in range(2):
+            self.sweep(A)
+        self.assertNotIn("SESSIONS", self.sweep(B))  # B's own count has not reached 3
+        self.assertIn("SESSIONS", self.sweep(A))
+
+
+class WatchRunsSweepTest(SweepCase):
+    def watch_for(self, seconds, me):
+        """Run the inbox watch with a 1-second sweep for a while and return what it printed."""
+        with open(os.path.join(self.fake, "gh.json"), "w") as f:
+            json.dump(self.github, f)
+        env = {"PATH": self.fake + os.pathsep + os.environ["PATH"], "FAKE_DIR": self.fake,
+               "BRIDGE_SWEEP_EVERY": "1", "BRIDGE_DEBOUNCE": "0", "HOME": self._tmp.name,
+               "BRIDGE_REGISTRY": self.registry, "CLAUDE_CODE_HOST_SESSION_ID": me,
+               "CLAUDE_CODE_SESSION_ID": "cli-" + me[6:10],
+               "CLAUDE_CODE_EXECPATH": "/Users/x/Library/Application Support/Claude/claude-code/1/x/claude"}
+        proc = subprocess.Popen([sys.executable, "-I", os.path.join(SKILL, "bridge-inbox.py"), "watch",
+                                 "--notes", self.notes], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, env=env)
+        time.sleep(seconds)
+        proc.terminate()
+        out, err = proc.communicate(timeout=10)
+        self.assertNotIn("Traceback", err)
+        return out
+
+    def test_watch_forwards_an_action_once_and_is_silent_otherwise(self):
+        self.full_config()
+        self.own(B, W1, "--pr", "6")
+        self.github[self.repo]["open"] = [pr(6, "x", "Not ready")]
+        out = self.watch_for(5, B)
+        self.assertEqual(len(lines(out, "ROUTE")), 1)  # printed once, not once per sweep
+
+    def test_quiet_project_prints_nothing(self):
+        self.full_config()
+        self.github[self.repo]["open"] = [pr(8, "x", draft=True)]
+        out = self.watch_for(5, B).split()
+        self.assertTrue(set(out) <= {"QUIET", "SESSIONS"}, out)  # bookkeeping only, never a stray line
+        self.assertEqual(out.count("QUIET"), out.count("SESSIONS"))
 
 
 class ConfigTest(SweepCase):

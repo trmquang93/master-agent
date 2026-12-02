@@ -14,12 +14,16 @@ Commands (the focus is the one this session holds)
                               Remove the entry a single-bridge setup left for these notes.
   list                        Show the registry.
   watch --notes N [--once]    For Monitor: print every memory change and one line per session
-                              that stopped (debounced), forever. Also this session's heartbeat.
+                              that stopped (debounced), forever. Also this session's heartbeat,
+                              and the sweep: every BRIDGE_SWEEP_EVERY seconds (default 600, 0 = off)
+                              it runs sweep.py itself and prints what the sweep printed, nothing when
+                              there is no change, so a quiet project costs the master no turn.
                               MEMORY from kind text | STOPPED|UNOWNED worktree session time text
+                              | the sweep's ACTION lines, SESSIONS, QUIET (only with SESSIONS)
                               Ends with ERROR TAKEN_OVER when another session takes the focus.
   quiet yes|no --notes N      Sweep bookkeeping. `yes` when the sweep printed QUIET and reports.py
                               printed SESSIONS_QUIET, else `no`. Prints STOP_WATCH on the second
-                              `yes` in a row: stop the sweep cron and the Monitor, unregister.
+                              `yes` in a row: stop the Monitor (it ends the sweep), unregister.
 
 Files: registry ~/.claude/session-bridge/bridges.json; inbox <notes>/focus/<id>/state/inbox.jsonl.
 Entries without a focus (single-bridge setups) are still served into <notes>/state/inbox.jsonl.
@@ -45,6 +49,8 @@ except Exception:
         sys.exit(0)  # a broken install must never get in a session's way
     raise
 
+SWEEP_EVERY_S = 600
+SWEEP_TIMEOUT_S = 300
 STAMP_EVERY_S = 30  # must stay well under common.WATCH_STALE_S, debounce included
 DEBOUNCE_MAX_S = 45
 POLL_S = 2
@@ -286,9 +292,34 @@ def drain(inbox, offset_path, quiet_s):
         f.write(str(offset + len(chunk)))
 
 
+def sweep_events(text):
+    """The lines of a sweep worth waking the master for. QUIET alone is bookkeeping for the
+    sessions check, so it is forwarded only together with SESSIONS."""
+    lines = [l for l in text.splitlines() if l.strip()]
+    if "SESSIONS" not in lines:
+        lines = [l for l in lines if l != "QUIET"]
+    return lines
+
+
+def run_sweep(notes):
+    """Run sweep.py as the master would; returns (lines to print, True when the focus was taken over)."""
+    script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "sweep.py")
+    try:
+        r = subprocess.run([sys.executable, "-I", script, "--notes", notes], capture_output=True,
+                           text=True, timeout=SWEEP_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return [f"ERROR\tsweep\t{one_line(str(e))}"], False
+    lines = sweep_events(r.stdout)
+    if r.returncode != 0 and not any(l.startswith(("ERROR", "CD_ALERT")) for l in lines):
+        lines.append(f"ERROR\tsweep\t{one_line(r.stderr or 'exit ' + str(r.returncode))}")
+    return lines, any("TAKEN_OVER" in l for l in lines)
+
+
 def cmd_watch(a, notes):
     me = common.identity()
     quiet_s = min(float(os.environ.get("BRIDGE_DEBOUNCE", "10")), DEBOUNCE_MAX_S)
+    sweep_s = float(os.environ.get("BRIDGE_SWEEP_EVERY", SWEEP_EVERY_S))
+    next_sweep = time.time() + sweep_s  # the master runs the first sweep by hand
     stamped, fid = 0.0, None
     while True:
         if time.time() - stamped >= STAMP_EVERY_S - POLL_S:
@@ -297,6 +328,13 @@ def cmd_watch(a, notes):
         drain(os.path.join(state, "inbox.jsonl"), os.path.join(state, "inbox.offset"), quiet_s)
         if a.once:
             return
+        if sweep_s > 0 and time.time() >= next_sweep:
+            lines, taken_over = run_sweep(notes)
+            for line in lines:
+                print(line, flush=True)
+            if taken_over:
+                return
+            next_sweep = time.time() + sweep_s
         time.sleep(POLL_S)
 
 

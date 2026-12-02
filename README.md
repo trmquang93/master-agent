@@ -19,7 +19,7 @@ flowchart LR
 ## Why
 
 - **Plan before build:** every new task starts with a planning session; implementation starts only after you confirm.
-- **Nothing gets missed:** a 10-minute sweep and a Stop-hook inbox catch bot reviews, red CI, conflicts and finished workers.
+- **Nothing gets missed:** a 10-minute sweep and a Stop-hook inbox, both run by one background script that stays silent until something changes, catch bot reviews, red CI, conflicts and finished workers.
 - **Several masters, one memory:** each conversation holds its own focus; decisions and rules are shared through one notes folder.
 - **Safe by default:** no commits, pushes or merges unless you ask; secrets are never read or forwarded; a PR opens only after the change was verified by running it.
 
@@ -58,7 +58,7 @@ The hook runs after **every** Claude Code session on the machine. It reads the s
 
 ## Use
 
-Say "act as the master agent" (or run `/master-agent`) in a session. The session joins a focus, reads the notes, arms the sweep, and from then on starts planning sessions for new tasks and relays between you and its workers.
+Say "act as the master agent" (or run `/master-agent`) in a session. The session joins a focus, reads the notes, arms the watch, and from then on starts planning sessions for new tasks and relays between you and its workers.
 
 Project-specific rules (PR flow, plan format, review bot, CD command) go in `<repo>/.claude/session-bridge-notes/notes.md` and `config.json`, not in the skill.
 
