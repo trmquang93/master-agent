@@ -173,7 +173,13 @@ class QuietOutputTest(SweepCase):
         self.full_config()
         self.github[self.repo]["open"] = [pr(8, "x", draft=True)]
         out = self.sweep(A)
-        self.assertEqual(out.split(), ["NO_CHANGE", "SESSIONS"])
+        self.assertEqual(out.split(), ["SESSIONS"])
+
+    def test_sweep_is_silent_when_nothing_changed(self):
+        self.full_config()
+        self.github[self.repo]["open"] = [pr(8, "x", draft=True)]
+        self.sweep(A)
+        self.assertEqual(self.sweep(A), "")
 
     def test_verbose_adds_waiting_lines_and_footer(self):
         self.full_config()

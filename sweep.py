@@ -26,14 +26,15 @@ Actions (one per line, tab separated: ACTION, subject, detail):
   REDISPATCH     name    Away mode: the process hosting a background agent is gone (restart);
                          start a new agent from the branch and the handoff note, then agent-start
   RUNNING / AWAY         info: recorded agents that are alive, and the Away flag
-  NO_CHANGE              nothing to do
+  (no output)            nothing to do: silence means no change
   SESSIONS               every 3rd sweep: run part 2 (list_sessions + reports.py). Part 2 is the
                          fallback when the inbox watch is down; a STOPPED watch event runs it at once
   QUIET                  also printed when this focus has nothing open at all (no open PR, nothing
                          waiting on CD, no pending start or agent, and for the duty focus CD idle):
                          input for `bridge-inbox.py quiet`
 
-Output is minimal: the actions, NO_CHANGE when there are none, QUIET and SESSIONS when they apply.
+Output is minimal: the actions, QUIET and SESSIONS when they apply, and nothing at all when there is
+no change.
 The waiting lines (WAIT, RUNNING, AWAY), the CD status and the `--- focus <id> duty=yes|no` footer
 are printed only with `--verbose`: the master has nothing to do with them.
 
@@ -370,8 +371,6 @@ class Sweep:
     def report(self, cd, staging, production):
         for action in self.actions:
             print("\t".join(action))
-        if not self.actions:
-            print("NO_CHANGE")
         if self.verbose:
             if self.infos:
                 print("--- waiting (no action) ---")

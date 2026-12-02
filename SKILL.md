@@ -241,7 +241,7 @@ Evidence shown to the user is a contact sheet, not loose screenshots: 3x2 tiles,
 A bot review is not pushed to sessions, and a session that says "done" may still have an open PR with findings. So each master sweeps its own focus on a schedule.
 
 - At start, after a restart or takeover, and every 10 minutes: `CronCreate` (session-only, dies with the app) with the prompt below (schedule `7,17,27,37,47,57 * * * *`). The first sweep after a restart is by hand.
-- The sweep is a script: run `sweep.py --notes <N>` and carry out the ACTIONS it prints. It reports your workers' PRs; the duty focus also gets unowned PRs, docs PRs and CD alerts. Each event prints once (`--all` repeats, `--init` marks merged PRs as handled). Output is minimal on purpose: actions, `NO_CHANGE`, `QUIET`, `SESSIONS`; `--verbose` adds the waiting lines, CD status and a footer for debugging.
+- The sweep is a script: run `sweep.py --notes <N>` and carry out the ACTIONS it prints. It reports your workers' PRs; the duty focus also gets unowned PRs, docs PRs and CD alerts. Each event prints once (`--all` repeats, `--init` marks merged PRs as handled). Output is minimal on purpose: actions, `QUIET`, `SESSIONS`, and nothing at all when there is no change; `--verbose` adds the waiting lines, CD status and a footer for debugging.
 
 ```text
 Master sweep (skill master-agent) for this session's focus. Run scripts as python3 -I ~/.claude/skills/master-agent/<script>. If any command prints ERROR TAKEN_OVER: delete this sweep cron, stop the inbox watch, tell the user in one line, do nothing else.
@@ -249,7 +249,7 @@ Master sweep (skill master-agent) for this session's focus. Run scripts as pytho
 1) Run `sweep.py --notes <N>` and carry out the ACTIONS it prints, per the Sweep table of the skill.
 2) Only when part 1 printed SESSIONS: call list_sessions {include_archived:true, limit:200}. Pipe on stdin to `reports.py --notes <N>` a JSON array with sessionId, name, title, isRunning, isArchived, lastActivityAt for every worker of this focus (heredoc; a list the app saved to a file: redirect that file on stdin). For each READ line: list_events of that session (limit 20; page back if the reply is not shown), then act on the report per the skill (relay the result to the user in their language, route the next step, message a session that waits on another one's result). Keep changes with memory.py add or in this focus's open items.
 3) When part 2 ran: if part 1 printed QUIET and part 2 printed SESSIONS_QUIET run `bridge-inbox.py quiet yes --notes <N>`, else `bridge-inbox.py quiet no --notes <N>`; on STOP_WATCH follow "Out of work" in the skill.
-Reply "no change" when part 1 printed NO_CHANGE and part 2 did not run or printed NO_REPORTS.
+Reply "no change" when part 1 printed nothing but QUIET or SESSIONS and part 2 did not run or printed nothing but SESSIONS_QUIET.
 ```
 
 | Action | Do |
@@ -262,10 +262,10 @@ Reply "no change" when part 1 printed NO_CHANGE and part 2 did not run or printe
 | `CD_ALERT` | Investigate and tell the user |
 | `AGENT`, `REDISPATCH` | See Away mode |
 | `WAIT`, `WAIT_BOT`, `WAIT_CD`, `DRAFT`, `OPEN`, `RUNNING`, `AWAY` | No action |
-| `NO_CHANGE` | Reply "no change" (after part 2, if `SESSIONS` was printed) |
+| (no output) | Reply "no change" |
 | `SESSIONS` | Run part 2 (printed on every 3rd sweep) |
 
-- **Part 2 reads session reports**, on a `SESSIONS` sweep (every 3rd, about 30 minutes) and at once on a `STOPPED` watch event, so a quiet sweep costs no `list_sessions` call. The app continues a session only when no session it started is still working, so turn-end notes of several workers queue up. `reports.py --notes <N>` takes `list_sessions` rows on stdin (every worker of your focus) and prints `READ <id> <name> <title>` for each worker that is not running and has new activity, else `NO_REPORTS`. For each READ: `list_events` and act. A running session is not read.
+- **Part 2 reads session reports**, on a `SESSIONS` sweep (every 3rd, about 30 minutes) and at once on a `STOPPED` watch event, so a quiet sweep costs no `list_sessions` call. The app continues a session only when no session it started is still working, so turn-end notes of several workers queue up. `reports.py --notes <N>` takes `list_sessions` rows on stdin (every worker of your focus) and prints `READ <id> <name> <title>` for each worker that is not running and has new activity, else nothing. For each READ: `list_events` and act. A running session is not read.
 - **Inbox.** `bridge-inbox.py` is a Stop hook of every Claude Code session on the machine (see `README.md`; command `python3 -I ~/.claude/skills/master-agent/bridge-inbox.py hook`). A worker's turn end goes to the inbox of the focus that owns it, a master's own to nobody, any other session of the repo to the duty focus.
   - At start, after a restart or takeover: `bridge-inbox.py register --notes <N>`, then `Monitor` (load with ToolSearch) with command `bridge-inbox.py watch --notes <N>`, `timeout_ms` 1800000. A Monitor lives 30 minutes: arm it again on expiry and in every sweep (never two at once: `TaskStop` the old one first if unsure).
   - After 25 minutes without a watch or a sweep your focus counts as unattended and the duty passes on.

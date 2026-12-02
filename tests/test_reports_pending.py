@@ -26,7 +26,7 @@ class ReportsTest(ProjectCase):
         self.assertEqual([l[1] for l in lines(self.reports(B, both), "READ")], [W2])
         for me in (A, B):
             out = self.reports(me, both)
-            self.assertIn("NO_REPORTS", out)
+            self.assertNotIn("READ", out)
             self.assertIn("SESSIONS_QUIET", out)
 
     def test_quiet_looks_only_at_my_workers(self):
@@ -38,7 +38,7 @@ class ReportsTest(ProjectCase):
     def test_seen_survives_a_partial_list(self):
         self.reports(A, listing((W1, False, "1")))
         self.reports(A, listing())
-        self.assertIn("NO_REPORTS", self.reports(A, listing((W1, False, "1"))))
+        self.assertNotIn("READ", self.reports(A, listing((W1, False, "1"))))
         self.assertIn("READ", self.reports(A, listing((W1, False, "2"))))
 
     def test_mark_seen(self):

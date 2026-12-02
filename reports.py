@@ -15,7 +15,7 @@ Usage: paste the JSON array from `list_sessions {"include_archived": true, "limi
 Prints one line per worker that is not running and whose lastActivityAt changed since the
 master last read it:  READ <tab> sessionId <tab> name <tab> title
 For each: list_events (limit 3), then act (relay, route, next step). A session is recorded as
-read when its line is printed. NO_REPORTS = nothing new. SESSIONS_QUIET is added when, besides
+read when its line is printed. No output = nothing new. SESSIONS_QUIET is printed when, besides
 that, none of the workers is running: input for `bridge-inbox.py quiet`.
 State: <notes>/focus/<id>/state/reports-seen.json.
 """
@@ -73,7 +73,8 @@ def main(argv):
                 lines.append(f"READ\t{sid}\t{s.get('name', '')}\t{s.get('title', '')}")
                 state[sid] = stamp
         common.write_json(path, state)
-    print("\n".join(lines) if lines else "NO_REPORTS")
+    if lines:
+        print("\n".join(lines))
     if not lines and not running:
         print("SESSIONS_QUIET")
 
