@@ -144,7 +144,7 @@ class OwnershipTest(SweepCase):
         self.full_config()
         self.own(B, W1, "--pr", "9")
         self.github[self.repo].update(merged=[merged(9, "feat/ios")], files={"9": ["apps/web/a"]})
-        out = self.sweep(B)
+        out = self.sweep(B, "--verbose")
         self.assertEqual(self.actions(out), [("MERGED", "#9")])
         self.assertIn("WAIT_CD", out)
         self.assertNotIn("QUIET", out)
@@ -166,6 +166,31 @@ class OwnershipTest(SweepCase):
         self.assertIn("heartbeat=0m", self.focus("list", me=A))
         self.focus("attach", self.b, "--force", me="local_dddd4444-0000-0000-0000-000000000000")
         self.assertIn("TAKEN_OVER", self.sweep(B, ok=False))
+
+
+class QuietOutputTest(SweepCase):
+    def test_quiet_sweep_prints_only_the_verdict(self):
+        self.full_config()
+        self.github[self.repo]["open"] = [pr(8, "x", draft=True)]
+        out = self.sweep(A)
+        self.assertEqual(out.split(), ["NO_CHANGE", "SESSIONS"])
+
+    def test_verbose_adds_waiting_lines_and_footer(self):
+        self.full_config()
+        self.github[self.repo]["open"] = [pr(8, "x", draft=True)]
+        out = self.sweep(A, "--verbose")
+        self.assertIn("--- waiting (no action) ---", out)
+        self.assertIn("--- focus", out)
+
+    def test_sessions_line_only_on_every_third_sweep(self):
+        self.config()
+        printed = ["SESSIONS" in self.sweep(A) for _ in range(7)]
+        self.assertEqual(printed, [True, False, False, True, False, False, True])
+
+    def test_sessions_counter_is_per_focus(self):
+        self.config()
+        self.sweep(A)
+        self.assertIn("SESSIONS", self.sweep(B))
 
 
 class ConfigTest(SweepCase):

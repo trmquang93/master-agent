@@ -27,12 +27,17 @@ Actions (one per line, tab separated: ACTION, subject, detail):
                          start a new agent from the branch and the handoff note, then agent-start
   RUNNING / AWAY         info: recorded agents that are alive, and the Away flag
   NO_CHANGE              nothing to do
+  SESSIONS               every 3rd sweep: run part 2 (list_sessions + reports.py). Part 2 is the
+                         fallback when the inbox watch is down; a STOPPED watch event runs it at once
   QUIET                  also printed when this focus has nothing open at all (no open PR, nothing
                          waiting on CD, no pending start or agent, and for the duty focus CD idle):
                          input for `bridge-inbox.py quiet`
-  --- focus <id> duty=yes|no    last line
 
-Usage: sweep.py --notes N [--all] [--init]       (--init: treat merged PRs as already handled)
+Output is minimal: the actions, NO_CHANGE when there are none, QUIET and SESSIONS when they apply.
+The waiting lines (WAIT, RUNNING, AWAY), the CD status and the `--- focus <id> duty=yes|no` footer
+are printed only with `--verbose`: the master has nothing to do with them.
+
+Usage: sweep.py --notes N [--all] [--init] [--verbose]   (--init: treat merged PRs as already handled)
 <notes>/config.json: repo (required); optional docs (docs repo), bot (review bot login),
 cd_host + cd_command (run over ssh, prints the CD status; both or none), deploy_prefixes
 (paths whose merge deploys), evidence_dir (default qa/evidence).
@@ -53,6 +58,7 @@ import bridge_common as common  # noqa: E402
 import focus  # noqa: E402
 
 POLL_MAX_AGE_S = 300
+SESSIONS_EVERY = 3  # part 2 (list_sessions) runs on every Nth sweep; the inbox watch covers the rest
 HERE = os.path.dirname(os.path.realpath(__file__))
 
 
@@ -81,6 +87,7 @@ def load_state(path):
     state.setdefault("merged", {})      # pr -> {sha, deploy, deployed, closed}
     state.setdefault("docs", {})        # docs pr -> reported
     state.setdefault("cd_alert", "")
+    state.setdefault("ticks", 0)        # sweeps so far: gates the SESSIONS line
     return state, fresh
 
 
@@ -201,7 +208,7 @@ def copy_evidence(repo, worktree, folder):
 
 class Sweep:
     def __init__(self, a, notes, config, records, fid, duty):
-        self.show_all, self.init = a.all, a.init
+        self.show_all, self.init, self.verbose = a.all, a.init, a.verbose
         self.notes, self.records, self.fid, self.duty = notes, records, fid, duty
         self.repo = config["repo"]
         self.docs = config.get("docs")
@@ -240,6 +247,8 @@ class Sweep:
                 self.actions.append(("CD_ALERT", "cd", alert))
             self.unowned["cd_alert"] = alert
         self.pending_starts()
+        self.sessions_due = self.mine["ticks"] % SESSIONS_EVERY == 0
+        self.mine["ticks"] += 1
         common.write_json(self.mine_path, self.mine)
         if self.duty:
             common.write_json(self.duty_path, self.unowned)
@@ -363,19 +372,23 @@ class Sweep:
             print("\t".join(action))
         if not self.actions:
             print("NO_CHANGE")
-        if self.infos:
-            print("--- waiting (no action) ---")
-            for info in self.infos:
-                print("\t".join(info))
-        if cd:
-            print(f"--- cd: staging {staging[:8]} production {production[:8]} running={cd.get('running', '?')}")
+        if self.verbose:
+            if self.infos:
+                print("--- waiting (no action) ---")
+                for info in self.infos:
+                    print("\t".join(info))
+            if cd:
+                print(f"--- cd: staging {staging[:8]} production {production[:8]} running={cd.get('running', '?')}")
         # Nothing open for this focus. The Away flag alone is not work: Away with nothing pending
         # and no agent is quiet too.
         waiting = [i for i in self.infos if i[0] != "AWAY"]
         cd_idle = not (self.duty and self.cd_configured) or bool(cd and str(cd.get("running", "")).startswith("no"))
         if not self.actions and not waiting and cd_idle:
             print("QUIET")
-        print(f"--- focus {self.fid} duty={'yes' if self.duty else 'no'}")
+        if self.sessions_due or self.verbose:
+            print("SESSIONS")
+        if self.verbose:
+            print(f"--- focus {self.fid} duty={'yes' if self.duty else 'no'}")
 
 
 def main(argv):
@@ -383,6 +396,7 @@ def main(argv):
     parser.add_argument("--notes", required=True)
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--init", action="store_true")
+    parser.add_argument("--verbose", action="store_true")
     a = parser.parse_args(argv)
     notes = os.path.realpath(a.notes)
     me = common.identity()
