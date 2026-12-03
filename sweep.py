@@ -89,6 +89,7 @@ def load_state(path):
     state.setdefault("docs", {})        # docs pr -> reported
     state.setdefault("cd_alert", "")
     state.setdefault("ticks", 0)        # sweeps so far: gates the SESSIONS line
+    state.setdefault("questions", {})   # agents/<name>.md -> mtime already reported
     return state, fresh
 
 
@@ -248,6 +249,7 @@ class Sweep:
                 self.actions.append(("CD_ALERT", "cd", alert))
             self.unowned["cd_alert"] = alert
         self.pending_starts()
+        self.questions()
         # The first sweeps after a start are by hand or just after a check, so the first SESSIONS is the 3rd.
         self.sessions_due = self.mine["ticks"] % SESSIONS_EVERY == SESSIONS_EVERY - 1
         self.mine["ticks"] += 1
@@ -368,6 +370,32 @@ class Sweep:
                 self.actions.append((kind, subject, detail))
             elif kind in ("WAIT", "RUNNING", "AWAY"):
                 self.infos.append((kind, subject, detail))
+
+    def questions(self):
+        """A worker's written question or handoff note: <notes>/focus/<id>/agents/<name>.md.
+
+        The fallback for a harness with no inbound message: a worker that cannot reach the master
+        writes to this folder, and the master only sees it if the sweep reads it. Each file is
+        reported once per change (mtime), so a quiet project stays quiet.
+        """
+        folder = os.path.join(self.notes, "focus", self.fid, "agents")
+        seen = self.mine.setdefault("questions", {})
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            return
+        for name in names:
+            if not name.endswith(".md"):
+                continue
+            path = os.path.join(folder, name)
+            try:
+                stamp = int(os.path.getmtime(path))
+            except OSError:
+                continue
+            if seen.get(name) == stamp:
+                continue
+            seen[name] = stamp
+            self.actions.append(("QUESTION", name, path))
 
     def report(self, cd, staging, production):
         for action in self.actions:

@@ -280,6 +280,7 @@ A bot review is not pushed to sessions, and a session that says "done" may still
 | `MERGED`, `DEPLOYED`, `EVIDENCE` | One line to the user |
 | `ARCHIVE_READY` | Archive (or release the claim where the harness cannot archive) unless the session was given a next task (see Archiving) |
 | `CD_ALERT` | Investigate and tell the user |
+| `QUESTION` | A worker wrote a question or handoff note in `<N>/focus/<id>/agents/`: read that file, answer or relay it, and keep the item open until it is closed. This is the only route by which a worker in a harness with no inbound message reaches you |
 | `AGENT`, `REDISPATCH` | See Away mode |
 | `WAIT`, `WAIT_BOT`, `WAIT_CD`, `DRAFT`, `OPEN`, `RUNNING`, `AWAY` | No action |
 | `SESSIONS` (every 3rd sweep, with `QUIET` when nothing is open) | Run part 2 below, then the quiet bookkeeping |
