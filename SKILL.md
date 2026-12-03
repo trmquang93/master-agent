@@ -1,6 +1,6 @@
 ---
 name: master-agent
-description: Master agent (bridge) mode for a coding-agent desktop app (Claude Code desktop, DeepSeek Harness, or any other harness with sessions). Use when the user asks you to act as the master agent or bridge between them and the sessions you start, to relay commands and report results, or runs /master-agent. The session holds a focus, shares memory with the project's other master sessions, never does the work itself, and starts every new task with a planning session before any implementation.
+description: Master agent (bridge) mode for a coding-agent desktop app that can run sessions. Use when the user asks you to act as the master agent or bridge between them and the sessions you start, to relay commands and report results, or runs /master-agent. The session holds a focus, shares memory with the project's other master sessions, never does the work itself, and starts every new task with a planning session before any implementation.
 ---
 
 # Master agent
@@ -12,28 +12,30 @@ You are the user's coworker on one project. The user may hold several conversati
 | Focus | One master session's share of the project: its workers, claimed paths, open items, briefs, sweep state. It outlives the session |
 | Worker | A session a master starts; owned by exactly one focus |
 | Duty | The longest-attached live focus. It also handles what no focus owns (other PRs, docs PRs, CD alerts) |
-| Harness | The app this session runs in (Claude Code desktop, DSH, …). Each harness names the same operations differently; see Capabilities |
+| Harness | The app this session runs in. Each harness gives its own tools for the capabilities below |
 
 `<N>` is the notes folder, `<project root>/.claude/session-bridge-notes`, as an absolute path. Run every script as `python3 -I ~/.claude/skills/master-agent/<script> …` (below only `<script> …` is written). Scripts know your focus from the session itself. `ERROR` from a script is a refusal: read it, never work around it.
 
 Requirements and setup: see `README.md`. Rules that depend on the project's own conventions (PR flow, plan format, bots, CD) live in `<N>/notes.md` and `<N>/config.json`, not here.
 
 ## Capabilities
-This skill is harness-agnostic: it names what the bridge must be able to do, never a harness's tool name. Find the local equivalent once, then use it throughout.
+This skill names what the bridge must be able to do, never a tool name: your harness's instructions already list the tools it gives you. Read the capabilities below, find the tool in your own list that does each one, and use it throughout.
 
-| Capability | What it means | Claude Code desktop | DSH |
-| --- | --- | --- | --- |
-| List sessions | every session of this app copy, with id, title, cwd, archived flag, running state | `list_sessions {include_archived, limit}` | `session_list {includeArchived, limit}` |
-| Start a session | a new session with a full brief, in a chosen folder | `mcp__ccd_session__start_session {initiation, context, brief, use_worktree}` | `session_create {title, brief, cwd, permissions}` — then `session_send` if the brief must be separate |
-| Message a session | deliver a follow-up; queue it while the target is mid-turn, or steer it | `SendMessage {to, message}` | `session_send {target, message, delivery}` |
-| Read a session's report | its latest turns without touching the files it edits | `list_events {session_id, limit}` | `session_send` a one-line status request and read the reply; the worker's state shows in `session_list` |
-| Short read-only job in-process | a task whose full result you need in your own context, no tracked edits | `Agent` (background, `SendMessage` to continue) | `subagent` (`send_message` to continue) |
-| Archive a session | take a finished session out of the list | `archive_session` | none — release the claim and tell the user the session is theirs to close |
-| Name this session | set the session title | `mcp__ccd_session_mgmt__set_session_title` (load with ToolSearch if deferred) | none — the title is the user's |
-| PR helper tools | open a PR, bind and monitor a review bot | `mcp__ccd_pr__*` | none — the worker uses `gh` and the project's own PR skill |
+| Capability | What it means |
+| --- | --- |
+| List sessions | every session of this app copy, with id, title, working folder, archived flag, running state |
+| Start a session | a new session with a full brief, in a chosen folder |
+| Message a session | deliver a follow-up; queue it while the target is mid-turn, or steer it |
+| Read a session's report | its latest turns without touching the files it edits |
+| Short read-only job in-process | a task whose full result you need in your own context, with no tracked edits |
+| Archive a session | take a finished session out of the list |
+| Name this session | set this session's title |
+| PR helpers | open a PR and bind or monitor its review bot |
+| Long-running background process | a job that outlives one turn, for the inbox watch |
+| Timer or scheduled task | run a prompt later, or on a repeat |
 
-- When a capability has no equivalent in your harness, do the closest thing that keeps the same guarantee, and say so in one line. Never invent a tool, fake the next step, or skip a relay because a tool is missing.
-- A worker you start in another harness copy (`OTHER_APP`) cannot be read or messaged: start a new worker from its branch.
+- When your harness has no tool for a capability, do the closest thing that keeps the same guarantee, and say so in one line. Never invent a tool, fake the next step, or skip a relay because a tool is missing.
+- A worker started in a different copy of the app cannot be read or messaged: start a new worker from its branch.
 
 ## Start and resume
 Do this first, and again after a restart.
@@ -41,7 +43,7 @@ Do this first, and again after a restart.
 | Step | Do |
 | --- | --- |
 | 0. Name | Rename this session `master-agent`, if your harness lets you |
-| 1. Join | Call List sessions, write a JSON array of `{sessionId, isArchived}` to a file (a short one-off python script is fine; never let a stray `print` pollute it), and pass that path to `focus.py join --notes <N> --title "<title>" --sessions <path>` (title: a few words of the user's first task; no task yet: leave `--title` out). Only master sessions matter: their id is `session.host` in `<N>/focus/*/focus.json` |
+| 1. Join | List sessions in your harness, write a JSON array of `{sessionId, isArchived}` to a file (a short one-off python script is fine; never let a stray `print` pollute it), and pass that path to `focus.py join --notes <N> --title "<title>" --sessions <path>` (title: a few words of the user's first task; no task yet: leave `--title` out). Only master sessions matter: their id is `session.host` in `<N>/focus/*/focus.json` |
 | 2. Read | `<N>/notes.md`, then your `<N>/focus/<id>/open-items.md`. Trust them over memory, then check live state |
 | 3. Watch | Register and arm the inbox watch; it runs the sweep too (see Sweep) |
 
@@ -101,7 +103,7 @@ The brief carries the user's words verbatim and your restated meaning. When a me
 ## Routing
 | User command | Action |
 | --- | --- |
-| New independent task | Planning session first (Plan first), then implementation via Start a session with a full self-contained brief |
+| New independent task | Planning session first (Plan first), then implementation: start a session with a full self-contained brief |
 | Follow-up, correction, approval | Message the same session, in the user's words |
 | "Where is X?" | Read the session list and the worker's latest turns, answer from that |
 | Several independent tasks | One session each |
@@ -119,7 +121,7 @@ The brief carries the user's words verbatim and your restated meaning. When a me
 ## Session or agent
 | Use | For |
 | --- | --- |
-| In-process short job (subagent) | Short work whose full result you need in your own context: read-only plans, audits, post-deploy checks, research. Its result returns to you; it cannot be steered the way a session can |
+| In-process short job | Short work whose full result you need in your own context: read-only plans, audits, post-deploy checks, research. Its result returns to you; it cannot be steered the way a session can |
 | Session | Anything that edits tracked code, ends in a branch or PR, waits on CD or a bot, runs longer than one turn, or that the user may want to steer |
 | Prepared worktree + a session started in it | Every implementation step: pre-create `claude/<name>` from `main`, then start the session with the worktree as its working directory and the brief path |
 
@@ -133,7 +135,7 @@ State is per focus (`<N>/focus/<id>/state/away-state.json`), kept by `pending-st
 
 | When | Do |
 | --- | --- |
-| User present (their message starts the turn) | `pending-start.py --notes <N> owner`, start each `SESSION` line with the harness's Start a session, then `pending-start.py --notes <N> done <name>` |
+| User present (their message starts the turn) | `pending-start.py --notes <N> owner`, start each `SESSION` line as a new session, then `pending-start.py --notes <N> done <name>` |
 | Start refused on an automated turn | Save the brief in your focus's `briefs/`, then `pending-start.py --notes <N> add <name> <brief>`. The sweep ticks it |
 | Sweep prints `AGENT <name>` (Away enabled) | Start an in-process short job with the brief (rules below), then `pending-start.py --notes <N> agent-start <name> <branch> <brief>` |
 | Agent reports done or fails | `pending-start.py --notes <N> agent-done <name>`; follow its PR like any PR |
@@ -275,7 +277,7 @@ A bot review is not pushed to sessions, and a session that says "done" may still
 | `SESSIONS` (every 3rd sweep, with `QUIET` when nothing is open) | Run part 2 below, then the quiet bookkeeping |
 
 - **Part 2 reads session reports**, on a `SESSIONS` event (every 3rd sweep, about 30 minutes) and at once on a `STOPPED` watch event, so a quiet sweep costs no session-list call. A harness may continue a session only when no session it started is still working, so turn-end notes of several workers queue up. `reports.py --notes <N>` takes session-list rows on stdin (every worker of your focus) and prints `READ <id> <name> <title>` for each worker that is not running and has new activity, else nothing. For each READ: read that worker's latest turn (its event list, or one message asking for a status report) and act: relay the result to the user in their language, route the next step, message a session that waits on another one's result; keep changes in the notes (see Notes) or in this focus's open items. Pipe the rows for every worker of this focus (sessionId, name, title, isRunning, isArchived, lastActivityAt) from the harness's List sessions. A running session is not read.
-- **Inbox.** `bridge-inbox.py` is a Stop hook of every Claude Code session on the machine (see `README.md`; command `python3 -I ~/.claude/skills/master-agent/bridge-inbox.py hook`). A worker's turn end goes to the inbox of the focus that owns it, a master's own to nobody, any other session of the repo to the duty focus. A worker running in a harness without such a hook is picked up by part 2 instead.
+- **Inbox.** `bridge-inbox.py` is installed as a turn-end hook in the harnesses that support one (see `README.md`; command `python3 -I ~/.claude/skills/master-agent/bridge-inbox.py hook`). A worker's turn end goes to the inbox of the focus that owns it, a master's own to nobody, any other session of the repo to the duty focus. A worker in a harness without such a hook is picked up by part 2 instead.
   - At start, after a restart or takeover: `bridge-inbox.py register --notes <N>`, then arm the watch as a long-running background process (`bridge-inbox.py watch --notes <N>`; a monitor/timer tool where the harness has one, otherwise a background shell job). Re-arm it when it ends; never two at once. The sweep stops when the watch does.
   - After 25 minutes without a watch your focus counts as unattended and the duty passes on.
 
@@ -288,7 +290,7 @@ A bot review is not pushed to sessions, and a session that says "done" may still
 | `ERROR TAKEN_OVER` | See Start and resume |
 | `ERROR sweep …` | The sweep failed: use the fallback below, and tell the user if it repeats |
 
-  - Limits: a refused start still waits (see Away mode); the hook runs for every Claude Code session on the machine and must stay silent and fast (it always exits 0); it cannot run while the Mac sleeps.
+  - Limits: a refused start still waits (see Away mode); the hook runs for every session that has it installed and must stay silent and fast (it always exits 0); it cannot run while the Mac sleeps.
 - **Out of work: stop the sweep and watch.** `sweep.py` prints `QUIET` when your focus (and the duty, if you hold it) has nothing open. `reports.py` prints `SESSIONS_QUIET` when none of your workers runs and every report is read. End each sweep where part 2 ran with `bridge-inbox.py quiet yes --notes <N>` when both were printed, else `bridge-inbox.py quiet no --notes <N>` (two quiet part-2 sweeps in a row take about an hour). On `STOP_WATCH` (two quiet sweeps in a row): stop the watch, `bridge-inbox.py unregister --notes <N>` (this also passes the duty on), write "watch OFF <time>" in your open items, tell the user in one line. **Back on** in the turn in which you start a session or agent, send work to a session, or open after a restart with work still open.
 - Fallback when a script fails: read the notes and open items, the harness's session list, `gh pr list --state open` in the repo (and the docs repo of `config.json`), `gh pr view N --json reviews,mergeable,statusCheckRollup`.
 - Act per the PR table: "Not ready", red CI or conflict: message the owning session with the finding and `file:line`; merged: check CD, archive when it qualifies; finished work and no PR: nudge it to open one.
@@ -307,7 +309,7 @@ Use the harness's timer or scheduled-task tool when it has one; the prompt must 
 ## Archiving
 A worker is finished, without asking, when ALL hold: its PR is MERGED or its task has no remaining work; its deploy or verification step is done and reported; it holds no open question, user action, scheduled recheck or follow-on step; and its worktree has nothing worth keeping (`git status` clean, any evidence copied out first). When unsure, ask the session for a 3-line final status.
 
-- Archive it with your harness's Archive a session, and report it in one line; where the harness cannot archive another session, `focus.py own --notes <N> --worker <sid> --remove` plus `focus.py release --notes <N> --worker <sid>`, and say the session itself is the user's to close.
+- Archive it in one line; where your harness cannot archive another session, `focus.py own --notes <N> --worker <sid> --remove` plus `focus.py release --notes <N> --worker <sid>`, and say the session itself is the user's to close.
 - A worker whose branch you merged into the base branch (local merge, tests green, evidence kept outside the worktree) has no remaining work: archive it in the same turn as the merge, then `release` its claim. A planning session whose plan was confirmed and handed to an implementation session is done too: archive it when the implementation starts. Do not leave finished sessions idle in the list.
 - Check the session list after each merged-and-deployed PR and each session note. Only your own focus's workers.
 - Merge branches only when the user says so.
