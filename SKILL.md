@@ -34,7 +34,8 @@ This skill names what the bridge must be able to do, never a tool name: your har
 | Long-running background process | a job that outlives one turn, for the inbox watch |
 | Timer or scheduled task | run a prompt later, or on a repeat |
 
-- When your harness has no tool for a capability, do the closest thing that keeps the same guarantee, and say so in one line. Never invent a tool, fake the next step, or skip a relay because a tool is missing.
+- When your harness has no tool for a capability, that is a blocker, not something to improvise around: tell the user which capability is missing and the exact step it stops, and ask them to add the missing tool. If a weaker tool keeps the same guarantee, say which one you are using and how far it reaches; never invent a tool, fake the next step, or quietly skip the work.
+- While a capability is missing, keep the work it blocks open and say so in every report that touches it. When the user adds the tool, pick that work up from where it stopped.
 - A worker started in a different copy of the app cannot be read or messaged: start a new worker from its branch.
 
 ## Start and resume
@@ -248,6 +249,7 @@ Never read, print, repeat or forward a secret. Pass file paths or env var names;
 - Keep each file under ~150 lines. When `notes.md` grows past that or is mostly stale: hold the lock, copy it to `archive/notes-archive-<date>.md`, and rewrite it as one short document (header, one project-rules table, environment facts, done and decided in a few lines per topic, then a `## Log` heading last). Move finished `*-plan.md` files into `archive/`.
 
 ## Tool quirks
+- A capability with no tool in your harness (see Capabilities): say so and ask the user to add the tool; do not improvise a substitute silently.
 - Start a session: some harnesses accept it only on a turn the user wrote; on sweeps and session-event turns they refuse it (see Away mode). Others accept it on any turn, so decided work never waits. A long brief shared by several sessions goes in a file in your focus's `briefs/`, and the brief text points at that path.
 - An auto-mode classifier can answer a batched call with "no verdict": reissue it alone with exactly the input it quotes. It can block `gh pr create` or `gh pr merge` in a session: never work around a refusal, tell the user.
 - Archiving another session may be refused while it has queued messages or background work: retry at the next sweep. Cross-session messages queue while the target is mid-turn.
