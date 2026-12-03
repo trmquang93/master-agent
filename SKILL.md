@@ -26,6 +26,8 @@ This skill names what the bridge must be able to do, never a tool name: your har
 | List sessions | every session of this app copy, with id, title, working folder, archived flag, running state |
 | Start a session | a new session with a full brief, in a chosen folder |
 | Message a session | deliver a follow-up; queue it while the target is mid-turn, or steer it |
+| Receive a message from a session | let a worker reach the master that started it: question, blocker, question for the user, or done report |
+| Find the master's address | what a session needs to name its master when it replies, so a worker never has to guess it |
 | Read a session's report | its latest turns without touching the files it edits |
 | Short read-only job in-process | a task whose full result you need in your own context, with no tracked edits |
 | Archive a session | take a finished session out of the list |
@@ -35,7 +37,8 @@ This skill names what the bridge must be able to do, never a tool name: your har
 | Timer or scheduled task | run a prompt later, or on a repeat |
 
 - When your harness has no tool for a capability, that is a blocker, not something to improvise around: tell the user which capability is missing and the exact step it stops, and ask them to add the missing tool. If a weaker tool keeps the same guarantee, say which one you are using and how far it reaches; never invent a tool, fake the next step, or quietly skip the work.
-- While a capability is missing, keep the work it blocks open and say so in every report that touches it. When the user adds the tool, pick that work up from where it stopped.
+- Two capabilities make a bridge work, and a harness needs both: the master must be able to reach a worker, and a worker must be able to reach its master. If only the first exists, every worker report reaches the user only through a sweep, and a worker with a blocker or a question cannot ask anyone — treat that as a missing capability and tell the user.
+- A worker that cannot reply is told so in its brief: it writes its question or blocker to a file in the notes folder and stops, instead of ending a turn with the question nowhere but its own transcript. The master reads that file in the sweep, and keeps the item open until it is answered.
 - A worker started in a different copy of the app cannot be read or messaged: start a new worker from its branch.
 
 ## Start and resume
@@ -113,6 +116,7 @@ The brief carries the user's words verbatim and your restated meaning. When a me
 - Use a worktree when the work edits tracked code or ends in a PR; the main checkout for read-only, ops, or other repos. Worktrees live inside their own repo (`<repo>/.claude/worktrees/`), and a session started with that folder as its working directory owns it.
 - Right before each start: a **bold title line** and one sentence. After it: one line on how you report back, then end the turn.
 - Brief = goal, files to read first (repo `CLAUDE.md`, specs), constraints, done-criteria with required evidence, what only the user can supply, and the rule to commit at each meaningful step and push regularly.
+- Every brief carries the master's own session id and the name of your harness's Receive a message from a session capability, so the worker can report, ask or raise a blocker back to you. When the harness has no such capability, the brief says instead: write questions and blockers to a file in the notes folder and stop, and the sweep will read it.
 - Tell every code session which other sessions edit the same area; never put two writers on the same files.
 - New work never goes to an old session (it pollutes the context). Reuse one only for a follow-up of its own work.
 - Minimise starts: use the in-process short job for quick work, and start several independent sessions in one turn.
@@ -160,7 +164,8 @@ Every NEW task starts with a planning session, not an implementation session.
 - No planning session for follow-ups, relaying an answer, archiving, status checks or scheduling.
 
 ## Reading reports
-- A worker's turn-end note can be cut short: read the full latest turn (or ask the worker for its report) before telling the user.
+- A worker's turn-end note can be cut short: read the full latest turn, or its message to you, before telling the user.
+- A worker may message you directly (report, question, blocker); those arrive between sweeps, and a question from a worker is relayed to the user or answered from the brief, plan or code rather than left silent.
 - Per session: link `[title](#local_id)`, result first, a table for several items, say verified vs not. Short.
 - Do not predict a running session's result. Do not poll: the app notifies on turn end.
 - Never claim "blocked" before a session tried. Relay exact error text of failed external calls.
@@ -250,6 +255,7 @@ Never read, print, repeat or forward a secret. Pass file paths or env var names;
 
 ## Tool quirks
 - A capability with no tool in your harness (see Capabilities): say so and ask the user to add the tool; do not improvise a substitute silently.
+- A worker reaching its master is the one capability a bridge cannot limp along without: with no way back, a worker with a blocker or a question is silent until a sweep reads it. Ask the user for it as soon as you notice, and put the file-based fallback in every brief until it exists.
 - Start a session: some harnesses accept it only on a turn the user wrote; on sweeps and session-event turns they refuse it (see Away mode). Others accept it on any turn, so decided work never waits. A long brief shared by several sessions goes in a file in your focus's `briefs/`, and the brief text points at that path.
 - An auto-mode classifier can answer a batched call with "no verdict": reissue it alone with exactly the input it quotes. It can block `gh pr create` or `gh pr merge` in a session: never work around a refusal, tell the user.
 - Archiving another session may be refused while it has queued messages or background work: retry at the next sweep. Cross-session messages queue while the target is mid-turn.
@@ -278,7 +284,7 @@ A bot review is not pushed to sessions, and a session that says "done" may still
 | `WAIT`, `WAIT_BOT`, `WAIT_CD`, `DRAFT`, `OPEN`, `RUNNING`, `AWAY` | No action |
 | `SESSIONS` (every 3rd sweep, with `QUIET` when nothing is open) | Run part 2 below, then the quiet bookkeeping |
 
-- **Part 2 reads session reports**, on a `SESSIONS` event (every 3rd sweep, about 30 minutes) and at once on a `STOPPED` watch event, so a quiet sweep costs no session-list call. A harness may continue a session only when no session it started is still working, so turn-end notes of several workers queue up. `reports.py --notes <N>` takes session-list rows on stdin (every worker of your focus) and prints `READ <id> <name> <title>` for each worker that is not running and has new activity, else nothing. For each READ: read that worker's latest turn (its event list, or one message asking for a status report) and act: relay the result to the user in their language, route the next step, message a session that waits on another one's result; keep changes in the notes (see Notes) or in this focus's open items. Pipe the rows for every worker of this focus (sessionId, name, title, isRunning, isArchived, lastActivityAt) from the harness's List sessions. A running session is not read.
+- **Part 2 reads session reports**, on a `SESSIONS` event (every 3rd sweep, about 30 minutes) and at once on a `STOPPED` watch event, so a quiet sweep costs no session-list call. A harness may continue a session only when no session it started is still working, so turn-end notes of several workers queue up. Part 2 has two sources: anything workers sent you directly (their messages, if your harness delivers them), and `reports.py --notes <N>`, which takes session-list rows on stdin (every worker of your focus) and prints `READ <id> <name> <title>` for each worker that is not running and has new activity, else nothing. For each READ: read that worker's latest turn (its event list, its message to you, or one message asking for a status report) and act: relay the result to the user in their language, route the next step, message a session that waits on another one's result; keep changes in the notes (see Notes) or in this focus's open items. Pipe the rows for every worker of this focus (sessionId, name, title, isRunning, isArchived, lastActivityAt) from the harness's List sessions. A running session is not read.
 - **Inbox.** `bridge-inbox.py` is installed as a turn-end hook in the harnesses that support one (see `README.md`; command `python3 -I ~/.claude/skills/master-agent/bridge-inbox.py hook`). A worker's turn end goes to the inbox of the focus that owns it, a master's own to nobody, any other session of the repo to the duty focus. A worker in a harness without such a hook is picked up by part 2 instead.
   - At start, after a restart or takeover: `bridge-inbox.py register --notes <N>`, then arm the watch as a long-running background process (`bridge-inbox.py watch --notes <N>`; a monitor/timer tool where the harness has one, otherwise a background shell job). Re-arm it when it ends; never two at once. The sweep stops when the watch does.
   - After 25 minutes without a watch your focus counts as unattended and the duty passes on.
