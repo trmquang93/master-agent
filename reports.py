@@ -30,12 +30,20 @@ import bridge_common as common  # noqa: E402
 import focus  # noqa: E402
 
 
-def read_sessions():
+def read_sessions(notes):
+    """Rows from stdin (also refreshes the cache), else the cache the List sessions hook keeps."""
+    text = "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read()
+    if not text.strip():
+        rows = common.cached_sessions(notes)
+        if rows is None:
+            raise common.BridgeError("NEED_SESSIONS: call List sessions (include_archived true, limit 200) first")
+        return rows
     try:
-        sessions = json.load(sys.stdin)
-        return [s for s in sessions if s.get("sessionId")]
+        sessions = [s for s in json.loads(text) if s.get("sessionId")]
     except (ValueError, AttributeError, TypeError) as e:
         raise common.BridgeError(f"stdin is not the list_sessions JSON array: {e}")
+    common.save_sessions(notes, sessions)
+    return sessions
 
 
 def main(argv):
@@ -45,7 +53,7 @@ def main(argv):
     a = parser.parse_args(argv)
     notes = common.notes_dir(a.notes)
     me = common.identity()
-    sessions = [] if a.seen else read_sessions()
+    sessions = [] if a.seen else read_sessions(notes)
     with common.locked(os.path.join(notes, "state", "focus.lock")):
         mine = focus.my_focus(focus.load_all(notes), me)
         focus.touch(mine, me)

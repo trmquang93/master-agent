@@ -35,6 +35,14 @@ class ReportsTest(ProjectCase):
         self.assertIn("SESSIONS_QUIET", self.reports(A, rows))
         self.assertNotIn("SESSIONS_QUIET", self.reports(B, rows))
 
+    def test_without_stdin_reads_the_session_cache(self):
+        self.assertIn("NEED_SESSIONS", self.tool("reports.py", "--notes", self.notes, me=A, stdin="", ok=False))
+        self.reports(A, listing((W1, False, "1")))
+        self.write(json.dumps({"at": __import__("bridge_common").now_iso(),
+                               "sessions": json.loads(listing((W1, False, "2")))}), "state", "sessions.json")
+        out = self.tool("reports.py", "--notes", self.notes, me=A, stdin="")
+        self.assertEqual([l[1] for l in lines(out, "READ")], [W1])
+
     def test_seen_survives_a_partial_list(self):
         self.reports(A, listing((W1, False, "1")))
         self.reports(A, listing())

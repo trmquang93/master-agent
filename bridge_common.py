@@ -127,6 +127,36 @@ def notes_dir(arg=None, create=False):
     raise BridgeError(f"NOT_ATTACHED: not a notes folder yet (no config.json): {notes}; run focus.py join first")
 
 
+SESSIONS_FRESH_S = 10 * 60
+
+
+def sessions_cache_path(notes):
+    return os.path.join(notes, "state", "sessions.json")
+
+
+def save_sessions(notes, rows):
+    """Merge List sessions rows into the cache (a short listing must not forget older rows)."""
+    path = sessions_cache_path(notes)
+    with locked(path + ".lock"):
+        cache = load_json(path, {})
+        known = {s["sessionId"]: s for s in cache.get("sessions", []) if isinstance(s, dict) and s.get("sessionId")}
+        for row in rows:
+            if isinstance(row, dict) and row.get("sessionId"):
+                known[row["sessionId"]] = row
+        write_json(path, {"at": now_iso(), "sessions": list(known.values())})
+
+
+def cached_sessions(notes, max_age=SESSIONS_FRESH_S):
+    """The cached List sessions rows, or None when there is no cache or it is older than max_age."""
+    try:
+        cache = load_json(sessions_cache_path(notes), None)
+    except BridgeError:
+        return None
+    if not cache or age_seconds(cache.get("at")) > max_age:
+        return None
+    return cache.get("sessions", [])
+
+
 def registry_path():
     return os.environ.get("BRIDGE_REGISTRY") or os.path.expanduser("~/.claude/session-bridge/bridges.json")
 

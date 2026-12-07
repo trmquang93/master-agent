@@ -10,7 +10,12 @@ Commands (all take --notes N; --sessions is the JSON array from
                                             created: attach one, or repeat with --new), or CREATED <id>
   list [--sessions F]                       FOCUS id status title items= workers= heartbeat=
                                             status: live | closed | released | unseen
-  attach ID [--force] [--sessions F]        take over a focus; prints its WORKER lines
+  attach ID [--force] [--sessions F]        take over a focus; prunes archived workers (PRUNED), prints
+                                            its WORKER lines
+  prune [--sessions F]                      archived workers -> past_work (PRUNED sid name); past_work
+                                            older than 14 days is forgotten
+  --sessions defaults to the cache the List sessions hook keeps (<notes>/state/sessions.json, fresh for
+  10 minutes); a given list also refreshes that cache
   own --worker SID [--name N] [--worktree P] [--branch B] [--pr N]... [--docs-pr N]... [--remove]
                                             a removed worker's PRs stay with the focus (past_work)
   move --worker SID --to ID                 hand a worker and its claims to another focus
@@ -99,19 +104,48 @@ def owner_of(records, worker):
 
 
 # -- status -----------------------------------------------------------------
-def read_sessions(source):
-    """{sessionId: archived} from list_sessions JSON, or None when not given."""
+def read_sessions(source, notes):
+    """{sessionId: archived} from list_sessions JSON (a file or `-`), else from the fresh cache; None
+    when neither is there."""
     if source is None:
-        return None
+        rows = common.cached_sessions(notes)
+        return None if rows is None else {s["sessionId"]: bool(s.get("isArchived")) for s in rows
+                                          if isinstance(s, dict) and s.get("sessionId")}
     try:
         if source == "-":
             text = sys.stdin.read()
         else:
             with open(source) as f:
                 text = f.read()
-        return {s["sessionId"]: bool(s.get("isArchived")) for s in json.loads(text)}
+        rows = json.loads(text)
+        listed = {s["sessionId"]: bool(s.get("isArchived")) for s in rows}
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise common.BridgeError(f"--sessions is not the list_sessions JSON array: {e}")
+    common.save_sessions(notes, rows)
+    return listed
+
+
+PAST_WORK_S = 14 * 24 * 3600
+
+
+def retire(record, worker):
+    """A worker leaves the focus; its PRs stay attributable (past_work) for a while."""
+    worker["removed"] = common.now_iso()
+    record.setdefault("past_work", []).append(worker)
+    record["workers"] = [w for w in record["workers"] if w["id"] != worker["id"]]
+    record["claims"] = [c for c in record["claims"] if c.get("worker") != worker["id"]]
+
+
+def prune(record, listed):
+    """Retire the workers the session list shows archived; forget old past_work. Returns the retired."""
+    gone = [w for w in record["workers"] if listed.get(w["id"]) is True]
+    for worker in gone:
+        retire(record, worker)
+    if "past_work" in record:
+        for worker in record["past_work"]:
+            worker.setdefault("removed", common.now_iso())  # entries from before this field
+        record["past_work"] = [w for w in record["past_work"] if common.age_seconds(w["removed"]) < PAST_WORK_S]
+    return gone
 
 
 def status_of(record, listed, me):
@@ -203,7 +237,7 @@ def migrate(notes):
 
 # -- commands ----------------------------------------------------------------
 def cmd_join(a, notes, me):
-    listed = read_sessions(a.sessions)
+    listed = read_sessions(a.sessions, notes)
     common.ensure_config(notes)
     migrate(notes)
     records = load_all(notes)
@@ -251,13 +285,13 @@ def create(notes, records, me, title):
 
 
 def cmd_list(a, notes, me):
-    listed = read_sessions(a.sessions)
+    listed = read_sessions(a.sessions, notes)
     for record in load_all(notes).values():
         describe(notes, record, status_of(record, listed, me))
 
 
 def cmd_attach(a, notes, me):
-    listed = read_sessions(a.sessions)
+    listed = read_sessions(a.sessions, notes)
     record_path(notes, a.id)  # validates the id
     records = load_all(notes)
     target = records.get(a.id)
@@ -277,8 +311,11 @@ def cmd_attach(a, notes, me):
         target["session"] = new_session(me)
     else:
         touch(target, me)
+    gone = prune(target, listed) if listed is not None else []
     save(notes, target)
     out("ATTACHED", target["id"], target["title"])
+    for w in gone:
+        out("PRUNED", w["id"], w["name"])
     if any(w["app"] not in (None, me["app"]) for w in target["workers"]):
         out("OTHER_APP", "workers of another app cannot be read or messaged: start a new worker from the branch")
     for w in target["workers"]:
@@ -392,8 +429,7 @@ def cmd_own(a, notes, me):
     new = not worker and not a.remove
     if a.remove:
         if worker:  # its PRs may merge or deploy after the session is archived
-            mine.setdefault("past_work", []).append(worker)
-        mine["workers"] = [w for w in mine["workers"] if w["id"] != a.worker]
+            retire(mine, worker)
         mine["claims"] = [c for c in mine["claims"] if c.get("worker") != a.worker]
     else:
         if not worker:
@@ -430,6 +466,18 @@ def cmd_move(a, notes, me):
         save(notes, target)  # first, so an interrupted move never leaves the worker unowned
         save(notes, source)
     out("MOVED", a.worker, source["id"], target["id"])
+
+
+def cmd_prune(a, notes, me):
+    listed = read_sessions(a.sessions, notes)
+    if listed is None:
+        raise common.BridgeError("NEED_SESSIONS: call List sessions (include_archived true, limit 200) first")
+    mine = my_focus(load_all(notes), me)
+    gone = prune(mine, listed)
+    touch(mine, me)
+    save(notes, mine)
+    for w in gone:
+        out("PRUNED", w["id"], w["name"])
 
 
 def cmd_heartbeat(a, notes, me):
@@ -492,6 +540,7 @@ def main(argv):
     release_group = command("release", cmd_release).add_mutually_exclusive_group(required=True)
     release_group.add_argument("--name")
     release_group.add_argument("--worker")
+    command("prune", cmd_prune).add_argument("--sessions")
     command("heartbeat", cmd_heartbeat)
     command("duty", cmd_duty)
 
