@@ -168,9 +168,19 @@ def unattended(record, status):
 
 
 def open_items(notes, fid):
-    """Open entries of a focus: table rows (without headers) and unticked tasks."""
+    """Open entries of a focus: the items of items.py plus the rows of the hand-written legacy file;
+    without items.json, the rows of a hand-written open-items.md."""
+    base = os.path.join(notes, "focus", fid)
+    items = common.load_json(os.path.join(base, "items.json"), None)
+    if items is None:
+        return count_rows(os.path.join(base, "open-items.md"))
+    return len(items.get("items", [])) + count_rows(os.path.join(base, "open-items.legacy.md"))
+
+
+def count_rows(path):
+    """Table rows (without headers) and unticked tasks of a markdown file."""
     try:
-        with open(os.path.join(notes, "focus", fid, "open-items.md")) as f:
+        with open(path) as f:
             lines = [line.strip() for line in f]
     except FileNotFoundError:
         return 0

@@ -21,6 +21,8 @@ Actions (one per line, tab separated: ACTION, subject, detail):
   EVIDENCE       pr      evidence folders copied to the main checkout
   CD_ALERT       cd      paused, failed run, or the poller is silent (duty only)
   NOTES_LONG     notes   notes.md above its Log is over 120 lines (duty only, once a day)
+  DUE            item    an items.py entry's due time has passed (once)
+  STALE_ITEM     item    an items.py entry's session is archived (once)
   WAIT           name    a refused start still waits for the user (info)
   AGENT          name    Away mode: the user has not written for 2 sweeps; start the pending brief
                          as a background agent now, then `pending-start.py agent-start`
@@ -58,6 +60,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.dont_write_bytecode = True  # keep the skill folder clean
 import bridge_common as common  # noqa: E402
 import focus  # noqa: E402
+import items  # noqa: E402
 
 POLL_MAX_AGE_S = 300
 NOTES_BODY_MAX = 120
@@ -253,6 +256,7 @@ class Sweep:
             self.unowned["cd_alert"] = alert
         self.pending_starts()
         self.questions()
+        self.open_items()
         if self.duty:
             self.notes_long()
         # The first sweeps after a start are by hand or just after a check, so the first SESSIONS is the 3rd.
@@ -375,6 +379,27 @@ class Sweep:
                 self.actions.append((kind, subject, detail))
             elif kind in ("WAIT", "RUNNING", "AWAY"):
                 self.infos.append((kind, subject, detail))
+
+    def open_items(self):
+        """items.py entries: DUE once the due time passed, STALE_ITEM once their session is archived."""
+        data = common.load_json(os.path.join(self.notes, "focus", self.fid, "items.json"), None)
+        if not data:
+            return
+        seen = self.mine.setdefault("items_seen", {})
+        for gone in set(seen) - {i["id"] for i in data["items"]}:
+            del seen[gone]
+        rows = common.cached_sessions(self.notes, max_age=24 * 3600) or []
+        archived = {s.get("sessionId") for s in rows if s.get("isArchived")}
+        for item in data["items"]:
+            marks = seen.get(item["id"], "")
+            if items.is_due(item) and (self.show_all or "due" not in marks):
+                self.actions.append(("DUE", item["id"], f"{item['due']} {item['text']}"))
+                marks += " due"
+            if item.get("session") in archived and (self.show_all or "stale" not in marks):
+                self.actions.append(("STALE_ITEM", item["id"], f"session {item['session']} archived: {item['text']}"))
+                marks += " stale"
+            if marks:
+                seen[item["id"]] = marks
 
     def notes_long(self):
         """notes.md above its Log is a hand-kept summary: once a day, say when it outgrew its budget."""

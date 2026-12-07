@@ -53,6 +53,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.dont_write_bytecode = True
 import bridge_common as common  # noqa: E402
 import focus  # noqa: E402
+import items  # noqa: E402
 import reports  # noqa: E402
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -95,6 +96,13 @@ def my_focus():
     with common.locked(os.path.join(NOTES, "state", "focus.lock"), timeout=LOCK_WAIT_S):
         records = focus.load_all(NOTES)
         yield records, focus.held_by(records, HOST)
+
+
+def save(mine):
+    """focus.json, then open-items.md when the focus uses items.py (its worker rows change)."""
+    focus.save(NOTES, mine)
+    if os.path.exists(os.path.join(NOTES, "focus", mine["id"], "items.json")):
+        items.render(NOTES, mine)
 
 
 def quietly(func, *args):
@@ -155,7 +163,7 @@ def after_start(payload):
         inbox = inbox_module()
         if not registered(inbox, mine["id"]):
             register(inbox, mine)  # back on: there is work again
-        focus.save(NOTES, mine)
+        save(mine)
         lines = [f"OWNED\t{sid}\t{name}\t(recorded by the hook: no focus.py own needed)"]
         if new:
             lines += quietly(focus.deliver_early_stop, NOTES, records, mine, sid)
@@ -177,7 +185,7 @@ def after_list(payload):
         changed = any([note_row(mine, r) for r in rows])
         unread, running = reports.unread(NOTES, mine, rows)
         if gone or changed:
-            focus.save(NOTES, mine)
+            save(mine)
         lines += quiet_check(inbox_module(), mine, unread, running)
     lines += [f"PRUNED\t{w['id']}\t{w['name']}\t(archived: removed from the focus by the hook)" for w in gone]
     if unread:
@@ -191,7 +199,7 @@ def after_get(payload):
         return []
     with my_focus() as (records, mine):
         if mine and note_row(mine, row):
-            focus.save(NOTES, mine)
+            save(mine)
     return []
 
 
@@ -204,7 +212,7 @@ def after_archive(payload):
         if not worker:
             return []
         focus.retire(mine, worker)
-        focus.save(NOTES, mine)
+        save(mine)
     return [f"REMOVED\t{sid}\t{worker['name']}\t(archived: worker and claims released by the hook)"]
 
 
