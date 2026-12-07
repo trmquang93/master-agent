@@ -410,6 +410,36 @@ class GuardTest(HookCase):
             self.assertNotIn("permissionDecision", out, line)
             self.assertIn("updatedInput", out)
 
+    def test_plan_none_accepts_trailing_punctuation_and_text(self):
+        for line in ("Plan: none (user specified the QA -> fix flow and waived a separate planning session).",
+                     "Plan: none (waived by the user);", "Plan: None (trivial)  ", "Plan: none (trivial) - see chat"):
+            out = self.decision(start_input(f"Build it.\n{line}", use_worktree=True))
+            self.assertNotIn("permissionDecision", out, line)
+            self.assertIn("updatedInput", out, line)
+
+    def test_plan_none_without_reason_or_closing_paren_still_denied(self):
+        for line in ("Plan: none", "Plan: none ()", "Plan: none (no closing paren", "Plan: /nope/plan.md."):
+            out = self.decision(start_input(f"Build it.\n{line}", use_worktree=True))
+            self.assertEqual(out["permissionDecision"], "deny", line)
+
+    def test_bash_guard_ignores_words_that_are_not_the_command(self):
+        heredoc = "cat > brief.md <<'EOF'\nrun cargo test\nthen xcodebuild test; git commit -m x\nEOF"
+        for command in (heredoc, heredoc + "\nls", "cat <<-EOF > b.md\n\tnpm test && git push\n\tEOF\n",
+                        "echo \"cargo test\"", "echo 'a; cargo test'", "echo \"x && make\"", "echo ok # cargo test",
+                        "git log --grep 'cargo test'", "printf 'x\\n' | grep -c pytest", "echo a\\; cargo test",
+                        "echo cargo test", "ls cargo test"):
+            self.assertEqual(self.decision(pre("Bash", {"command": command})), {}, command)
+
+    def test_bash_guard_denies_the_command_in_every_command_position(self):
+        for command in ("cargo test", "cargo build --release", "sudo -u root cargo test", "sudo cargo test",
+                        "env CI=1 npm test", "cd app && swift build", "cat x | xargs pytest",
+                        "cat <<'EOF' > b.md\ntext\nEOF\ncargo test", "cat <<EOF | npm test\nbody\nEOF",
+                        "echo hi\nxcodebuild -scheme A", "(cd app; make)", "echo $(cargo test)",
+                        "echo \"$(cargo test)\"", "if true; then pytest; fi", "echo a # note\ncargo test",
+                        "true || npm run build", "time cargo test", "git push\n"):
+            out = self.decision(pre("Bash", {"command": command}))
+            self.assertEqual(out.get("permissionDecision"), "deny", command)
+
     def test_shared_checkout_start_over_another_claim_denied(self):
         self.focus("claim", "--name", "other", "--path", "app")
         self.focus("claim", "--name", "fix", "--path", "app/screens")

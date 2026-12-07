@@ -425,7 +425,10 @@ BUILD_TEST = [r"xcodebuild\b", r"swift\s+(build|test)\b", r"(npm|pnpm|yarn|bun)\
               r"(npx\s+)?(jest|vitest|playwright|pytest)\b", r"python3?\s+(-\S+\s+)*-m\s+(pytest|unittest)\b",
               r"(\./)?gradlew?\b", r"make\b", r"(cargo|go)\s+(build|test)\b", r"flutter\s+(build|test)\b",
               r"fastlane\b", r"(\S*/)?(build|run_tests)\.sh\b"]
-SEGMENT_START = re.compile(r"(?:^|&&|\|\||[;|\n(]|\$\()\s*(?:\w+=\S*\s+)*")
+HEREDOC = re.compile(r"<<(-?)\s*(?:'([^']*)'|\"([^\"]*)\"|\\?([A-Za-z_][\w.-]*))")
+# What may stand before the real command of a simple command: VAR=x, wrappers, shell keywords.
+COMMAND_PREFIX = re.compile(r"(?:\w+=\S*\s+|(?:sudo|env|command|exec|time|nohup|nice|xargs)\s+(?:-[ugUhpCDRT]\s+\S+\s+|-\S+\s+)*"
+                            r"|(?:if|then|do|else|elif|while|until|!)\s+)+")
 
 
 def guard_route():
@@ -454,12 +457,89 @@ def guard_edit(given):
             f"work, with the change in its brief. Notes folder and temp dirs are allowed. " + guard_route())
 
 
+def command_starts(command):
+    """Offsets where a command begins: the start, after && || ; | & newline, and after ( $( ` `.
+    Words inside quotes, comments and heredoc bodies are data: no offset is reported for them."""
+    starts, stack, pending = [], [], []  # stack: "dq" (inside "...") or "sub" (inside a subshell)
+    at_start, tick, i, n = True, False, 0, len(command)
+    while i < n:
+        c, in_dq = command[i], bool(stack) and stack[-1] == "dq"
+        if c == "\\":
+            at_start = at_start and command[i + 1:i + 2] == "\n"  # a line continuation keeps the position
+            i += 2
+            continue
+        if in_dq:
+            if c == '"':
+                stack.pop()
+            elif command.startswith("$(", i):
+                stack.append("sub")
+                at_start, i = True, i + 1
+            i += 1
+            continue
+        if c == "'":
+            end = command.find("'", i + 1)
+            i = n if end < 0 else end + 1
+            at_start = False
+            continue
+        if c == "#" and (i == 0 or command[i - 1] in " \t\n;|&("):
+            end = command.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        if c == "\n":
+            i += 1
+            for delimiter, tabs in pending:  # heredoc bodies start on the next line
+                while i < n:
+                    end = command.find("\n", i)
+                    line, i = command[i:n if end < 0 else end], n if end < 0 else end + 1
+                    if (line.lstrip("\t") if tabs else line) == delimiter:
+                        break
+            pending, at_start = [], True
+            continue
+        found = None if command.startswith("<<<", i) else HEREDOC.match(command, i)
+        if found:
+            pending.append((found.group(2) or found.group(3) or found.group(4), bool(found.group(1))))
+            i = found.end()
+            at_start = False
+            continue
+        if command.startswith(("&&", "||"), i):
+            at_start, i = True, i + 2
+            continue
+        if c in ";|&":
+            at_start, i = True, i + 1
+            continue
+        if c == "`":
+            tick = not tick
+            at_start, i = tick, i + 1
+            continue
+        if c == "(" or command.startswith("$(", i):
+            stack.append("sub")
+            at_start, i = True, i + (2 if c == "$" else 1)
+            continue
+        if c == ")":
+            if stack and stack[-1] == "sub":
+                stack.pop()
+            at_start, i = False, i + 1
+            continue
+        if c in " \t":
+            i += 1
+            continue
+        if at_start:
+            starts.append(i)
+            at_start = False
+        if c == '"':
+            stack.append("dq")
+        i += 1
+    return starts
+
+
 def guard_bash(given):
     command = given.get("command") or ""
     config = common.load_json(os.path.join(NOTES, "config.json"), {}) or {}
     builds = config.get("guard_bash", BUILD_TEST)
-    for start in SEGMENT_START.finditer(command):
-        rest = command[start.end():]
+    for start in command_starts(command):
+        rest = command[start:]
+        prefix = COMMAND_PREFIX.match(rest)
+        rest = rest[prefix.end():] if prefix else rest
         if re.match(GIT_WRITE, rest):
             return ("Master sessions never commit or push. Relay it to the owning session (the user must have "
                     "asked for it). " + guard_route())
@@ -479,8 +559,10 @@ def plan_problem(given, cwd):
         return ("Implementation starts follow a plan. Add a line `Plan: <path to the confirmed plan>` to the brief, "
                 "or `Plan: none (<reason>)` when the user waived it or the change is trivial.")
     value = found.group(1)
-    if re.match(r"none\s*\(.+\)$", value):
+    if re.match(r"none\s*\(.*\S.*\)", value, re.I):  # `none (reason)`, then anything: a full stop, a note
         return None
+    if re.match(r"none\b", value, re.I):
+        return f"`Plan: {value}`: put the reason in parentheses, `Plan: none (<reason>)`, or point it at the confirmed plan."
     path = os.path.expanduser(value.strip("`'\""))
     if not os.path.isabs(path):
         path = os.path.join(cwd or common.ensure_config(NOTES)["repo"], path)
