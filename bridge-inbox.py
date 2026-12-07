@@ -13,7 +13,8 @@ Commands (the focus is the one this session holds)
   unregister --notes N --legacy
                               Remove the entry a single-bridge setup left for these notes.
   list                        Show the registry.
-  watch --notes N [--once]    For Monitor: print every memory change and one line per session
+  watch --notes N [--once] [--max-minutes M]
+                              For Monitor (harness without the Stop waiter hook): print every memory change and one line per session
                               that stopped (debounced), forever. Also this session's heartbeat,
                               and the sweep: every BRIDGE_SWEEP_EVERY seconds (default 600, 0 = off)
                               it runs sweep.py itself and prints what the sweep printed, nothing when
@@ -228,6 +229,7 @@ def stamp_watch(notes, me):
         mine = focus.my_focus(focus.load_all(notes), me)
         focus.touch(mine, me)
         mine["session"]["watch"] = common.now_iso()
+        mine["session"]["watcher"] = "monitor"
         mine["session"].pop("off", None)
         focus.save(notes, mine)
     return mine["id"]
@@ -317,6 +319,7 @@ def run_sweep(notes):
 
 def cmd_watch(a, notes):
     me = common.identity()
+    deadline = time.time() + a.max_minutes * 60 if a.max_minutes else None
     quiet_s = min(float(os.environ.get("BRIDGE_DEBOUNCE", "10")), DEBOUNCE_MAX_S)
     sweep_s = float(os.environ.get("BRIDGE_SWEEP_EVERY", SWEEP_EVERY_S))
     next_sweep = time.time() + sweep_s  # the master runs the first sweep by hand
@@ -328,9 +331,13 @@ def cmd_watch(a, notes):
         drain(os.path.join(state, "inbox.jsonl"), os.path.join(state, "inbox.offset"), quiet_s)
         if a.once:
             return
+        if deadline and time.time() >= deadline:
+            out("REARM", f"the watch ends before its host's time limit: run `python3 -I {__file__} watch "
+                         f"--notes {notes} --max-minutes {a.max_minutes:g}` again in the background")
+            return
         if sweep_s > 0 and time.time() >= next_sweep:
             lines, taken_over = run_sweep(notes)
-            for line in lines:
+            for line in common.with_do(lines):
                 print(line, flush=True)
             if taken_over:
                 return
@@ -377,6 +384,8 @@ def main():
             p.add_argument("--legacy", action="store_true")
         if name == "watch":
             p.add_argument("--once", action="store_true")
+            p.add_argument("--max-minutes", type=float, default=0,
+                           help="exit with REARM after this long (a host that kills long jobs)")
         if name == "quiet":
             p.add_argument("state", choices=["yes", "no"])
     a = parser.parse_args()

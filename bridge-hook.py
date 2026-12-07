@@ -42,8 +42,12 @@ if not NOTES:
     sys.exit(0)
 
 import contextlib  # noqa: E402
+import importlib.util  # noqa: E402
 import io  # noqa: E402
 import re  # noqa: E402
+import signal  # noqa: E402
+import subprocess  # noqa: E402
+import time  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.dont_write_bytecode = True
@@ -51,7 +55,12 @@ import bridge_common as common  # noqa: E402
 import focus  # noqa: E402
 import reports  # noqa: E402
 
+HERE = os.path.dirname(os.path.realpath(__file__))
 LOCK_WAIT_S = 2
+WAIT_MAX_S = float(os.environ.get("BRIDGE_WAIT_MAX", 23 * 3600))
+SWEEP_EVERY_S = float(os.environ.get("BRIDGE_SWEEP_EVERY", 600))
+STAMP_EVERY_S = 28
+POLL_S = float(os.environ.get("BRIDGE_POLL", 2))
 SESSION_ID = re.compile(r"\blocal_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 TOOLS = {
     "start": "mcp__ccd_session__start_session",
@@ -143,6 +152,9 @@ def after_start(payload):
         for claim in mine["claims"]:  # claimed by name before the session existed
             if name and claim["name"] == name and not claim["worker"]:
                 claim["worker"] = sid
+        inbox = inbox_module()
+        if not registered(inbox, mine["id"]):
+            register(inbox, mine)  # back on: there is work again
         focus.save(NOTES, mine)
         lines = [f"OWNED\t{sid}\t{name}\t(recorded by the hook: no focus.py own needed)"]
         if new:
@@ -166,6 +178,7 @@ def after_list(payload):
         unread, running = reports.unread(NOTES, mine, rows)
         if gone or changed:
             focus.save(NOTES, mine)
+        lines += quiet_check(inbox_module(), mine, unread, running)
     lines += [f"PRUNED\t{w['id']}\t{w['name']}\t(archived: removed from the focus by the hook)" for w in gone]
     if unread:
         lines += unread + ["do: READ = that worker ended a turn you have not read: read its latest turn and act"]
@@ -205,6 +218,197 @@ def post_tool(payload):
     return context("PostToolUse", lines)
 
 
+# -- watch registration ------------------------------------------------------------
+def inbox_module():
+    spec = importlib.util.spec_from_file_location("bridge_inbox", os.path.join(HERE, "bridge-inbox.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def registered(inbox, fid):
+    return any(inbox.same_notes(b, NOTES) and b.get("focus") == fid for b in inbox.load_registry())
+
+
+def has_work(mine):
+    return bool(mine["workers"]) or focus.open_items(NOTES, mine["id"]) > 0
+
+
+def register(inbox, mine):
+    """Watch on: the inbox routes worker stops here and the waiter runs at each turn end.
+    The caller holds the focus lock."""
+    mine["session"].pop("off", None)
+    focus.save(NOTES, mine)
+    repo = inbox.repo_root(common.ensure_config(NOTES)["repo"])
+    entry = {"repo": repo, "notes": NOTES, "focus": mine["id"], "session": HOST, "registered": common.now_iso()}
+    inbox.edit_registry(lambda b: not (inbox.same_notes(b, NOTES) and b.get("focus") == mine["id"]), entry)
+
+
+def unregister(inbox, mine):
+    mine["session"]["off"] = True
+    mine["session"].pop("watch", None)
+    focus.save(NOTES, mine)
+    inbox.edit_registry(lambda b: not (inbox.same_notes(b, NOTES) and b.get("focus") == mine["id"]))
+
+
+def state_file(mine, name):
+    return os.path.join(NOTES, "focus", mine["id"], "state", name)
+
+
+def quiet_check(inbox, mine, unread, running):
+    """After a SESSIONS check: two quiet checks in a row turn the watch off (it was a model step)."""
+    flag = state_file(mine, "sessions-due.json")
+    due = common.load_json(flag, None)
+    if due is None:
+        return []
+    os.remove(flag)
+    count_path = state_file(mine, "quiet-count")
+    quiet = bool(due.get("quiet")) and not unread and not running
+    try:
+        with open(count_path) as f:
+            count = int(f.read().strip()) + 1 if quiet else 0
+    except (OSError, ValueError):
+        count = 1 if quiet else 0
+    if count < 2:
+        with open(count_path, "w") as f:
+            f.write(str(count))
+        return []
+    os.remove(count_path)
+    unregister(inbox, mine)
+    return ["WATCH_OFF\tnothing open for two checks in a row: the watch stopped. It starts again when you "
+            "start a session (hook) or run bridge.py start. Note \"watch OFF <time>\" in the open items"]
+
+
+# -- waiter (Stop, asyncRewake) ---------------------------------------------------------
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def replace_waiter(pidfile):
+    """One waiter per focus: a new turn end replaces the one before."""
+    try:
+        with open(pidfile) as f:
+            old = int(f.read().strip())
+    except (OSError, ValueError):
+        old = 0
+    if old and old != os.getpid() and alive(old):
+        found = subprocess.run(["ps", "-o", "command=", "-p", str(old)], capture_output=True, text=True)
+        if "bridge-hook.py" in found.stdout:
+            os.kill(old, signal.SIGTERM)
+    with open(pidfile, "w") as f:
+        f.write(str(os.getpid()))
+
+
+def still_mine(pidfile):
+    try:
+        with open(pidfile) as f:
+            return f.read().strip() == str(os.getpid())
+    except OSError:
+        return False
+
+
+def stamp(inbox):
+    """Heartbeat of the waiter. False when the focus is gone, taken over, or the watch is off."""
+    with my_focus() as (records, mine):
+        if not mine or not registered(inbox, mine["id"]):
+            return False
+        mine["session"].update(heartbeat=common.now_iso(), watch=common.now_iso(), watcher="waiter")
+        focus.save(NOTES, mine)
+        return True
+
+
+def sweep_due(mine):
+    try:
+        last = os.path.getmtime(state_file(mine, "last-sweep"))
+    except OSError:
+        last = time.time()  # the first sweep after a start is by hand (sweep.py --all)
+        open(state_file(mine, "last-sweep"), "a").close()
+    return SWEEP_EVERY_S > 0 and time.time() - last >= SWEEP_EVERY_S
+
+
+def run_sweep(inbox, mine):
+    os.utime(state_file(mine, "last-sweep"))
+    lines, taken_over = inbox.run_sweep(NOTES)
+    if "SESSIONS" in lines:
+        common.write_json(state_file(mine, "sessions-due.json"), {"quiet": "QUIET" in lines})
+    return [l for l in lines if l != "QUIET"], taken_over
+
+
+def wait(payload):
+    inbox = inbox_module()
+    with my_focus() as (records, mine):
+        if not mine or not registered(inbox, mine["id"]):
+            return None
+        session = mine["session"]
+        if common.is_watching(session) and session.get("watcher") == "monitor":
+            return None  # a Monitor watch runs for this focus
+    pidfile = state_file(mine, "waiter.pid")
+    replace_waiter(pidfile)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    deadline, stamped = time.time() + WAIT_MAX_S, 0.0
+    state = os.path.join(NOTES, "focus", mine["id"], "state")
+    while time.time() < deadline and still_mine(pidfile):
+        if time.time() - stamped >= STAMP_EVERY_S:
+            if not stamp(inbox):
+                return None
+            stamped = time.time()
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            inbox.drain(os.path.join(state, "inbox.jsonl"), os.path.join(state, "inbox.offset"),
+                        min(float(os.environ.get("BRIDGE_DEBOUNCE", "10")), inbox.DEBOUNCE_MAX_S))
+        lines = [l for l in buffer.getvalue().splitlines() if l]
+        if sweep_due(mine):
+            swept, taken_over = run_sweep(inbox, mine)
+            lines += swept
+            if taken_over:
+                common.drop_master(HOST)
+        if lines:
+            with contextlib.suppress(OSError):
+                os.remove(pidfile)
+            return 2, "\n".join(["master-agent watch:"] + common.with_do(lines))
+        time.sleep(POLL_S)
+    return None
+
+
+# -- session start, prompt -----------------------------------------------------------------
+def session_start(payload):
+    inbox = inbox_module()
+    with my_focus() as (records, mine):
+        if not mine:
+            return None
+        mine["session"]["heartbeat"] = common.now_iso()
+        if has_work(mine) and not registered(inbox, mine["id"]):
+            register(inbox, mine)
+        focus.save(NOTES, mine)
+        watch = "on (re-armed by the Stop hook at every turn end)" if registered(inbox, mine["id"]) else "off"
+        names = ", ".join(w["name"] or w["id"] for w in mine["workers"]) or "none"
+        fid = mine["id"]
+    lines = [f"MASTER\tYou are the master-agent session of focus {fid} (\"{mine['title']}\"), notes {NOTES}. "
+             "Follow the master-agent skill.",
+             f"WORKERS\t{len(mine['workers'])}: {names}",
+             f"OPEN_ITEMS\t{focus.open_items(NOTES, fid)} in {NOTES}/focus/{fid}/open-items.md",
+             f"WATCH\t{watch}",
+             f"NEXT\tread {NOTES}/notes.md (top) and the open items; after a restart run "
+             f"`python3 -I {HERE}/sweep.py --notes {NOTES} --all` once"]
+    return context("SessionStart", lines)
+
+
+def prompt(payload):
+    inbox = inbox_module()
+    with my_focus() as (records, mine):
+        if not mine:
+            return None
+        lines = ["master-agent: a decision, fact or rule in this message -> memory.py add at once; "
+                 "an answer to an open item -> close it."]
+        if has_work(mine) and not registered(inbox, mine["id"]):
+            lines.append(f"WATCH_OFF with open work: run `python3 -I {HERE}/bridge.py start`")
+    return context("UserPromptSubmit", lines)
+
+
 # -- output ----------------------------------------------------------------------
 def context(event, lines):
     if not lines:
@@ -212,7 +416,7 @@ def context(event, lines):
     return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": "\n".join(lines)}}
 
 
-HANDLERS = {"post-tool": post_tool}
+HANDLERS = {"post-tool": post_tool, "wait": wait, "session-start": session_start, "prompt": prompt}
 
 
 def main():
@@ -225,6 +429,9 @@ def main():
         result = handler(payload)
     except Exception:  # a broken hook must never get in a session's way
         return 0
+    if isinstance(result, tuple):  # (exit code, text): the waiter wakes the master with exit 2
+        print(result[1], flush=True)
+        return result[0]
     if isinstance(result, dict):
         print(json.dumps(result, ensure_ascii=False))
     return 0

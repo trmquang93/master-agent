@@ -2,10 +2,12 @@
 Payload shapes are the ones the desktop app sent on 2026-12-07 (ids replaced)."""
 import json
 import os
+import subprocess
+import sys
 import time
 import unittest
 
-from helpers import A, B, W1, W2, ProjectCase, lines
+from helpers import A, B, SKILL, W1, W2, ProjectCase, lines
 
 EVENTS = ("session-start", "prompt", "pre-tool", "post-tool", "wait")
 
@@ -210,6 +212,135 @@ class InstallerTest(HookCase):
         backup = lines(out, "BACKUP")[0][1]
         with open(backup) as f:
             self.assertEqual(f.read(), self.original)
+
+
+
+class WatchTest(HookCase):
+    """The watch used to die with the Monitor timeout and depended on the master re-arming it."""
+    FAST = {"BRIDGE_DEBOUNCE": "0", "BRIDGE_SWEEP_EVERY": "0", "BRIDGE_POLL": "0.2"}
+
+    def setUp(self):
+        super().setUp()
+        self.fid = self.create("web", me=A)
+        self.focus("own", "--worker", W1, "--name", "one")
+
+    def register(self):
+        self.tool("bridge-inbox.py", "register", "--notes", self.notes)
+
+    def registered(self):
+        return [b for b in self.data_file(self.registry).get("bridges", []) if b.get("focus") == self.fid]
+
+    def data_file(self, path):
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
+
+    def stop_event(self, text="done, PR #3 opened"):
+        path = self.path("focus", self.fid, "state", "inbox.jsonl")
+        with open(path, "a") as f:
+            f.write(json.dumps({"type": "stop", "ts": "t", "session": "s", "host": W1,
+                                "cwd": "/r/.claude/worktrees/one", "text": text}) + "\n")
+
+    def waiter(self):
+        env = {"PATH": os.environ["PATH"], "HOME": self._tmp.name, "BRIDGE_REGISTRY": self.registry,
+               "CLAUDE_CODE_HOST_SESSION_ID": A, **self.FAST}
+        return subprocess.Popen([sys.executable, "-I", os.path.join(SKILL, "bridge-hook.py"), "wait"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+
+    def pid_in_file(self):
+        try:
+            with open(self.path("focus", self.fid, "state", "waiter.pid")) as f:
+                return int(f.read())
+        except (OSError, ValueError):
+            return 0
+
+    def test_waiter_exits_2_with_inbox_line(self):
+        self.register()
+        self.stop_event()
+        r = self.hook("wait", "{}", extra_env=self.FAST)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("STOPPED", r.stdout)
+        self.assertIn("do STOPPED:", r.stdout)
+
+    def test_waiter_silent_when_watch_off_or_monitor_runs(self):
+        r = self.hook("wait", "{}", extra_env=self.FAST)  # never registered: watch off
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.register()
+        rec = self.record(self.fid)
+        rec["session"].update(watch=__import__("bridge_common").now_iso(), watcher="monitor")
+        self.write(json.dumps(rec), "focus", self.fid, "focus.json")
+        self.stop_event()
+        r = self.hook("wait", "{}", extra_env=self.FAST)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_new_waiter_replaces_old(self):
+        self.register()
+        first = self.waiter()
+        first.stdin.write("{}")
+        first.stdin.close()
+        for _ in range(50):
+            if self.pid_in_file() == first.pid:
+                break
+            time.sleep(0.1)
+        self.assertEqual(self.pid_in_file(), first.pid)
+        second = self.waiter()
+        second.stdin.write("{}")
+        second.stdin.close()
+        self.assertEqual(first.wait(timeout=10), 0)
+        self.stop_event()
+        self.assertEqual(second.wait(timeout=10), 2)
+        self.assertIn("STOPPED", second.stdout.read())
+        first.stdout.close()
+        second.stdout.close()
+
+    def test_two_quiet_checks_turn_the_watch_off(self):
+        self.register()
+        quiet = listed(row(W1, lastActivityAt="1"))
+        self.hook("post-tool", quiet)  # reads W1 once
+        for expected in ("", "WATCH_OFF"):
+            self.write(json.dumps({"quiet": True}), "focus", self.fid, "state", "sessions-due.json")
+            out = self.context(self.hook("post-tool", quiet))
+            self.assertIn(expected, out)
+        self.assertIn("WATCH_OFF", out)
+        self.assertEqual(self.registered(), [])
+
+    def test_busy_check_resets_the_quiet_count(self):
+        self.register()
+        self.write(json.dumps({"quiet": True}), "focus", self.fid, "state", "sessions-due.json")
+        self.hook("post-tool", listed(row(W1, lastActivityAt="1")))
+        self.write(json.dumps({"quiet": True}), "focus", self.fid, "state", "sessions-due.json")
+        self.hook("post-tool", listed(row(W1, isRunning=True)))
+        self.write(json.dumps({"quiet": True}), "focus", self.fid, "state", "sessions-due.json")
+        out = self.context(self.hook("post-tool", listed(row(W1, lastActivityAt="1"))))
+        self.assertNotIn("WATCH_OFF", out)
+        self.assertEqual(len(self.registered()), 1)
+
+    def test_start_turns_the_watch_back_on(self):
+        self.assertEqual(self.registered(), [])
+        self.hook("post-tool", started(W2, "two"))
+        self.assertEqual(len(self.registered()), 1)
+
+    def test_session_start_restores_state_after_compaction(self):
+        out = self.context(self.hook("session-start", json.dumps({"source": "compact"})))
+        self.assertIn(self.fid, lines(out, "MASTER")[0][1])
+        self.assertIn("one", lines(out, "WORKERS")[0][1])
+        self.assertEqual(len(self.registered()), 1)  # it has a worker, so the watch is back on
+
+    def test_prompt_reminds_and_warns_when_watch_off(self):
+        out = self.context(self.hook("prompt", json.dumps({"prompt": "ok"})))
+        self.assertIn("memory.py add", out)
+        self.assertIn("WATCH_OFF", out)
+        self.register()
+        self.assertNotIn("WATCH_OFF", self.context(self.hook("prompt", json.dumps({"prompt": "ok"}))))
+
+    def test_monitor_watch_exits_with_rearm_before_its_deadline(self):
+        self.register()
+        r = self.run_script("bridge-inbox.py", ["watch", "--notes", self.notes, "--max-minutes", "0.02"],
+                            extra_env={"BRIDGE_SWEEP_EVERY": "0", "BRIDGE_DEBOUNCE": "0"}, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("REARM", r.stdout)
 
 
 if __name__ == "__main__":
