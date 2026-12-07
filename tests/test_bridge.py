@@ -1,9 +1,10 @@
 """bridge.py start/stop/doctor/footer: one command each for what the master used to do in five steps."""
 import json
 import os
+import subprocess
 import unittest
 
-from helpers import A, W1, lines
+from helpers import A, W1, ProjectCase, lines
 from test_hooks import HookCase, listed, row
 
 
@@ -70,6 +71,46 @@ class LifeCycleTest(HookCase):
         self.assertTrue(text.startswith("<!-- master-agent worker footer -->"))
         self.assertIn(A, text)
         self.assertIn(self.path("focus", fid, "agents", "fix.md"), text)
+
+
+class NoGitProjectTest(ProjectCase):
+    """A project folder with no .git: the errors name the one accepted notes path, nothing stray is written."""
+    FORM = "<project>/.claude/session-bridge-notes"
+
+    def test_start_without_git_names_the_accepted_path(self):
+        out = self.tool("bridge.py", "start", "--title", "web", "--new", ok=False, cwd=self.repo)
+        self.assertIn(self.FORM, out)
+        self.assertIn("bridge.py start --notes", out)
+
+    def test_start_with_a_notes_path_of_another_form_names_the_accepted_path(self):
+        out = self.tool("bridge.py", "start", "--notes", os.path.join(self.repo, ".master-notes"), "--title", "web",
+                        "--new", ok=False)
+        self.assertIn("NOT_ATTACHED", out)
+        self.assertIn(self.FORM, out)
+        self.assertNotIn("run focus.py join first", out)
+        self.assertFalse(os.path.exists(os.path.join(self.repo, ".master-notes")))
+
+    def test_other_commands_point_at_start(self):
+        out = self.tool("reports.py", "--notes", os.path.join(self.repo, ".master-notes"), ok=False)
+        self.assertIn("NOT_ATTACHED", out)
+        self.assertIn("bridge.py start", out)
+        self.assertIn(self.FORM, out)
+
+    def test_start_without_git_writes_no_exclude_file_and_says_so(self):
+        out = self.tool("bridge.py", "start", "--notes", self.notes, "--title", "web", "--new")
+        self.assertEqual(lines(out, "EXCLUDED"), [])
+        self.assertTrue(lines(out, "EXCLUDE_SKIPPED"))
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "info")))
+        self.assertNotIn("gitignore", {l[1] for l in lines(self.tool("bridge.py", "doctor", "--notes", self.notes),
+                                                          "FIX")})
+
+    def test_start_in_a_git_repo_still_writes_the_clone_exclude(self):
+        subprocess.run(["git", "init", "-q", self.repo], check=True, capture_output=True)
+        out = self.tool("bridge.py", "start", "--notes", self.notes, "--title", "web", "--new")
+        self.assertTrue(lines(out, "EXCLUDED"))
+        with open(os.path.join(self.repo, ".git", "info", "exclude")) as f:
+            self.assertIn("/.claude/session-bridge-notes/", f.read())
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "info")))
 
 
 if __name__ == "__main__":

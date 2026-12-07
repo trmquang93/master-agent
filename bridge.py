@@ -173,9 +173,15 @@ def script(name, *args):
     return r.returncode, [line for line in (r.stdout + r.stderr).splitlines() if line]
 
 
-def notes_ignored(notes):
-    repo = common.load_json(os.path.join(notes, "config.json"), {}).get("repo") or os.path.dirname(
+def notes_repo(notes):
+    return common.load_json(os.path.join(notes, "config.json"), {}).get("repo") or os.path.dirname(
         os.path.dirname(notes))
+
+
+def notes_ignored(notes):
+    repo = notes_repo(notes)
+    if not os.path.exists(os.path.join(repo, ".git")):
+        return True  # no git here: nothing tracks the notes
     r = subprocess.run(["git", "-C", repo, "check-ignore", "-q", notes], capture_output=True)
     return r.returncode == 0
 
@@ -184,6 +190,8 @@ def exclude(notes):
     """Keep the notes out of git with the clone's own exclude file (untracked, nothing to commit)."""
     repo = common.ensure_config(notes)["repo"]
     found = subprocess.run(["git", "-C", repo, "rev-parse", "--git-common-dir"], capture_output=True, text=True)
+    if found.returncode or not found.stdout.strip():
+        return None
     path = os.path.join(repo, found.stdout.strip(), "info", "exclude")
     entry = "/" + os.path.relpath(os.path.realpath(notes), os.path.realpath(repo)) + "/"
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -215,7 +223,10 @@ def cmd_start(a):
         if code:
             return code
     if not notes_ignored(notes):
-        out("EXCLUDED", exclude(notes))
+        done = exclude(notes)
+        out("EXCLUDED", done) if done else out("EXCLUDE_SKIPPED", "not a git repository: nothing to exclude")
+    elif not os.path.exists(os.path.join(notes_repo(notes), ".git")):
+        out("EXCLUDE_SKIPPED", "no .git in the project: nothing to exclude")
     if not hooks_complete():
         out("HOOKS_MISSING", f"run `python3 -I {HERE}/bridge.py hooks install` (the user's go-ahead first)")
     mine = held(notes)

@@ -127,7 +127,8 @@ def notes_dir(arg=None, create=False):
     if not arg:
         root = repo_root(os.getcwd())
         if not root:
-            raise BridgeError("not inside a git repository: pass --notes <absolute path>")
+            raise BridgeError(f"not inside a git repository: pass --notes <project>/{NOTES_TAIL} (absolute; for a "
+                              f"project with no .git too). `bridge.py start --notes <that path>` creates it")
         arg = os.path.join(root, NOTES_TAIL)
     arg = os.path.expanduser(arg)
     if not os.path.isabs(arg):
@@ -137,7 +138,12 @@ def notes_dir(arg=None, create=False):
         return notes
     if create and notes.endswith(os.sep + NOTES_TAIL) and os.path.isdir(os.path.dirname(os.path.dirname(notes))):
         return notes
-    raise BridgeError(f"NOT_ATTACHED: not a notes folder yet (no config.json): {notes}; run focus.py join first")
+    form = f"<project>/{NOTES_TAIL}"
+    if create:  # start / join: say which path is accepted for a new notes folder
+        raise BridgeError(f"NOT_ATTACHED: not a notes folder (no config.json): {notes}. A new notes folder is only "
+                          f"created at {form} (the project folder must exist): run `bridge.py start --notes {form}`")
+    raise BridgeError(f"NOT_ATTACHED: not a notes folder yet (no config.json): {notes}. Run `bridge.py start` from the "
+                      f"project (or `bridge.py start --notes {form}`) first")
 
 
 SESSIONS_FRESH_S = 10 * 60

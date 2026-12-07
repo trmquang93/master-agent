@@ -59,7 +59,7 @@ Plus the inbox Stop hook, so a worker's turn end reaches its master (add once to
 | SessionStart (startup, resume, clear, compact) | heartbeat; focus, workers, open items and next steps as context |
 | UserPromptSubmit | one-line memory reminder; warns when the watch is off with work open |
 | PreToolUse start_session | worktree start needs `Plan: <path>` or `Plan: none (<reason>)`; overlap with another claim needs a worktree; appends the worker footer (`templates/worker-footer.md`) |
-| PreToolUse Edit/Write/NotebookEdit/Bash | denies project edits, `git commit`/`git push` and build/test commands (`guard_bash` in `config.json` replaces the build list) |
+| PreToolUse Edit/Write/NotebookEdit/Bash | denies project edits, `git commit`/`git push` and build/test commands run as a command (not words inside a heredoc, quote or comment; `guard_bash` in `config.json` replaces the build list) |
 | PostToolUse start/list/get/archive_session | owns started workers, caches the session list, prunes archived workers, records branch/worktree/PR, prints `READ` lines |
 | Stop (`asyncRewake`) | background waiter: drains the inbox, runs the sweep every 10 min, wakes the idle master with what to act on |
 
@@ -84,7 +84,7 @@ Project-specific rules (PR flow, plan format, review bot, CD command) go in `<re
 | `focus/<id>/briefs/`, `agents/` | briefs and plans; worker question files | master, workers |
 | `state/sessions.json` | session list cache (fresh 10 min) | PostToolUse hook |
 
-`bridge.py start` adds the folder to `.git/info/exclude` when git does not ignore it yet.
+`bridge.py start` adds the folder to `.git/info/exclude` when git does not ignore it yet (no `.git` in the project: it says `EXCLUDE_SKIPPED` and writes nothing). A project without git still works: pass `--notes <project>/.claude/session-bridge-notes`, the only path form `start` creates.
 
 ### Troubleshooting
 
@@ -92,7 +92,7 @@ Project-specific rules (PR flow, plan format, review bot, CD command) go in `<re
 | --- | --- |
 | Nothing happens after a start | `bridge.py doctor`: every line should be `OK` |
 | A hook blocks normal work | `touch ~/.claude/session-bridge/guards-warn` (warn only) or `.../hooks-off` (all off) |
-| `ERROR NOT_ATTACHED: not a notes folder` | run from inside the project, or pass `--notes <absolute path>` |
+| `ERROR NOT_ATTACHED: not a notes folder` | run `bridge.py start` from inside the project, or pass `--notes <project>/.claude/session-bridge-notes` (absolute; the only form a new notes folder is created at) |
 | `NEED_SESSIONS` | call List sessions once: the hook caches it |
 | Auto mode: "a hook changed this call's input" on a start | expected once per start (the footer was added): resend the call with exactly the input it quotes |
 | Watch silent | `bridge.py doctor` (watch, waiter); in a harness without async Stop hooks run `bridge-inbox.py watch` as a background process |
