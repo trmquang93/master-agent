@@ -46,6 +46,29 @@ def read_sessions(notes):
     return sessions
 
 
+def unread(notes, mine, sessions):
+    """READ lines for this focus's workers with new activity, and whether any of them runs.
+    Marks the printed ones as read. The caller holds the focus lock."""
+    workers = {w["id"]: w for w in mine["workers"]}
+    path = os.path.join(notes, "focus", mine["id"], "state", "reports-seen.json")
+    # A session missing from the list keeps its mark; only former workers are forgotten.
+    state = {sid: stamp for sid, stamp in common.load_json(path, {}).items() if sid in workers}
+    lines, running = [], False
+    for s in sessions:
+        sid = s["sessionId"]
+        if sid not in workers or s.get("isArchived"):
+            continue
+        if s.get("isRunning"):
+            running = True
+            continue
+        stamp = s.get("lastActivityAt") or ""
+        if state.get(sid) != stamp:
+            lines.append(f"READ\t{sid}\t{s.get('name', '') or workers[sid].get('name', '')}\t{s.get('title', '')}")
+            state[sid] = stamp
+    common.write_json(path, state)
+    return lines, running
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--notes")
@@ -58,34 +81,19 @@ def main(argv):
         mine = focus.my_focus(focus.load_all(notes), me)
         focus.touch(mine, me)
         focus.save(notes, mine)
-        workers = {w["id"] for w in mine["workers"]}
-        path = os.path.join(notes, "focus", mine["id"], "state", "reports-seen.json")
-        state = common.load_json(path, {})
-        # A session missing from the list keeps its mark; only former workers are forgotten.
-        state = {sid: stamp for sid, stamp in state.items() if sid in workers}
         if a.seen:
+            path = os.path.join(notes, "focus", mine["id"], "state", "reports-seen.json")
+            workers = {w["id"] for w in mine["workers"]}
+            state = {sid: stamp for sid, stamp in common.load_json(path, {}).items() if sid in workers}
             for sid in a.seen:
                 state.setdefault(sid, "seen")
             common.write_json(path, state)
             return
-        lines, running = [], False
-        for s in sessions:
-            sid = s["sessionId"]
-            if sid not in workers or s.get("isArchived"):
-                continue
-            if s.get("isRunning"):
-                running = True
-                continue
-            stamp = s.get("lastActivityAt") or ""
-            if state.get(sid) != stamp:
-                lines.append(f"READ\t{sid}\t{s.get('name', '')}\t{s.get('title', '')}")
-                state[sid] = stamp
-        common.write_json(path, state)
+        lines, running = unread(notes, mine, sessions)
     if lines:
         print("\n".join(lines))
     if not lines and not running:
         print("SESSIONS_QUIET")
-
 
 if __name__ == "__main__":
     try:

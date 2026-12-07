@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import time
 
 HEARTBEAT_STALE_S = 25 * 60
 WATCH_STALE_S = 90  # the watch stamps its session more often than this while it is armed
@@ -59,11 +60,23 @@ def identity():
 
 
 @contextlib.contextmanager
-def locked(path):
-    """Exclusive lock for a read-modify-write; released when the block or the process ends."""
+def locked(path, timeout=None):
+    """Exclusive lock for a read-modify-write; released when the block or the process ends.
+    With `timeout` (seconds) a lock still held after it raises BridgeError instead of waiting."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        if timeout is None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        else:
+            give_up = time.time() + timeout
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.time() > give_up:
+                        raise BridgeError(f"lock busy: {path}")
+                    time.sleep(0.05)
         try:
             yield
         finally:
@@ -155,6 +168,33 @@ def cached_sessions(notes, max_age=SESSIONS_FRESH_S):
     if not cache or age_seconds(cache.get("at")) > max_age:
         return None
     return cache.get("sessions", [])
+
+
+def bridge_home():
+    """~/.claude/session-bridge, or the folder of BRIDGE_REGISTRY (tests)."""
+    return os.path.dirname(registry_path())
+
+
+def masters_path():
+    return os.path.join(bridge_home(), "masters.json")
+
+
+def set_master(host, notes):
+    """Index read by the hooks: which app sessions are masters, and of which notes folder."""
+    path = masters_path()
+    with locked(path + ".lock"):
+        index = load_json(path, {})
+        if index.get(host) != notes:
+            index[host] = notes
+            write_json(path, index)
+
+
+def drop_master(host):
+    path = masters_path()
+    with locked(path + ".lock"):
+        index = load_json(path, {})
+        if index.pop(host, None) is not None:
+            write_json(path, index)
 
 
 def registry_path():

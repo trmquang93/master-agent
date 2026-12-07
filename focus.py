@@ -245,6 +245,7 @@ def cmd_join(a, notes, me):
     if mine:
         touch(mine, me)
         save(notes, mine)
+        common.set_master(me["host"], notes)
         out("MINE", mine["id"], mine["title"])
         return
     lost = taken_from(records, me["host"])
@@ -281,6 +282,7 @@ def create(notes, records, me, title):
         f.write(f"# Open items: {title}\n")
     save(notes, {"id": fid, "title": title, "session": new_session(me), "past_sessions": [],
                  "workers": [], "claims": []})
+    common.set_master(me["host"], notes)
     out("CREATED", fid, title)
 
 
@@ -313,6 +315,7 @@ def cmd_attach(a, notes, me):
         touch(target, me)
     gone = prune(target, listed) if listed is not None else []
     save(notes, target)
+    common.set_master(me["host"], notes)
     out("ATTACHED", target["id"], target["title"])
     for w in gone:
         out("PRUNED", w["id"], w["name"])
@@ -329,6 +332,7 @@ def my_focus(records, me):
         return mine
     lost = taken_from(records, me["host"])
     if lost:
+        common.drop_master(me["host"])
         raise common.BridgeError(f"TAKEN_OVER: {lost[0]['id']} belongs to another session now")
     raise common.BridgeError("NOT_ATTACHED: run join first")
 
