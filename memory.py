@@ -154,7 +154,7 @@ def cmd_unlock(a, notes, me, mine):
 
 def main(argv):
     shared = argparse.ArgumentParser(add_help=False)
-    shared.add_argument("--notes", required=True)
+    shared.add_argument("--notes")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
     add = sub.add_parser("add", parents=[shared])
@@ -167,8 +167,8 @@ def main(argv):
     unlock.set_defaults(func=cmd_unlock)
 
     a = parser.parse_args(argv)
-    notes = os.path.realpath(a.notes)
     try:
+        notes = common.notes_dir(a.notes)
         me = common.identity()
         mine = focus.my_focus(focus.load_all(notes), me)["id"]
         a.func(a, notes, me, mine)

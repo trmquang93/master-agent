@@ -96,10 +96,14 @@ def ledger_lines(ledger):
 
 
 def main(argv):
-    if len(argv) < 3 or argv[0] != "--notes":
+    given = None
+    if argv[:1] == ["--notes"] and len(argv) > 1:
+        given, argv = argv[1], argv[2:]
+    if not argv:
         sys.exit(__doc__)
-    notes = os.path.realpath(argv[1])
+    argv = [None, None] + argv  # keeps the command at argv[2]
     try:
+        notes = common.notes_dir(given)
         me = common.identity()
         with common.locked(os.path.join(notes, "state", "focus.lock")):
             mine = focus.my_focus(focus.load_all(notes), me)

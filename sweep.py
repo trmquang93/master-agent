@@ -421,12 +421,12 @@ class Sweep:
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--notes", required=True)
+    parser.add_argument("--notes")
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--init", action="store_true")
     parser.add_argument("--verbose", action="store_true")
     a = parser.parse_args(argv)
-    notes = os.path.realpath(a.notes)
+    notes = common.notes_dir(a.notes)
     me = common.identity()
     with common.locked(os.path.join(notes, "state", "focus.lock")):
         records = focus.load_all(notes)

@@ -237,3 +237,36 @@ class HeartbeatDutyTest(ProjectCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NotesPathTest(ProjectCase):
+    """A relative --notes once created a second notes tree inside the checkout (the cwd)."""
+
+    def test_relative_notes_is_refused_and_creates_nothing(self):
+        self.git_init()
+        self.create("web")
+        relative = self.notes.lstrip("/")
+        before = sorted(os.listdir(self.repo))
+        for script, args in (("focus.py", ["heartbeat", "--notes", relative]),
+                             ("memory.py", ["add", "--notes", relative, "--kind", "fact", "x"]),
+                             ("sweep.py", ["--notes", relative]),
+                             ("reports.py", ["--notes", relative]),
+                             ("pending-start.py", ["--notes", relative, "list"]),
+                             ("bridge-inbox.py", ["register", "--notes", relative])):
+            r = self.run_script(script, args, cwd=self.repo, stdin="[]")
+            self.assertEqual(r.returncode, 2, script + r.stdout + r.stderr)
+            self.assertIn("absolute", r.stdout, script)
+        self.assertEqual(sorted(os.listdir(self.repo)), before)
+
+    def test_default_notes_from_worktree_cwd(self):
+        self.git_init()
+        fid = self.create("web")
+        tree = self.worktree("feat/x")
+        r = self.run_script("focus.py", ["heartbeat"], cwd=tree)
+        self.assertEqual(r.stdout.split("\t")[:2], ["HEARTBEAT", fid + "\n"], r.stdout + r.stderr)
+
+    def test_unknown_folder_is_refused_without_join(self):
+        other = os.path.join(self.repo, "elsewhere")
+        r = self.run_script("focus.py", ["heartbeat", "--notes", other])
+        self.assertIn("NOT_ATTACHED", r.stdout)
+        self.assertFalse(os.path.exists(other))

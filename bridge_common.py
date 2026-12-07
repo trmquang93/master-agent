@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import re
+import subprocess
 
 HEARTBEAT_STALE_S = 25 * 60
 WATCH_STALE_S = 90  # the watch stamps its session more often than this while it is armed
@@ -86,6 +87,44 @@ def write_json(path, data):
     with open(tmp, "w") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)
     os.replace(tmp, path)
+
+
+NOTES_TAIL = os.path.join(".claude", "session-bridge-notes")
+
+
+def repo_root(cwd):
+    """Main repo root of cwd (a worktree resolves to the repo it belongs to), or None."""
+    try:
+        found = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                               capture_output=True, text=True, timeout=5)
+        if found.returncode == 0 and found.stdout.strip():
+            return os.path.realpath(os.path.dirname(found.stdout.strip()))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def notes_dir(arg=None, create=False):
+    """The notes folder, absolute. Default: <main repo root of cwd>/.claude/session-bridge-notes.
+
+    A relative path is refused: resolved against the cwd it once created a second notes tree inside
+    the checkout. A folder that is not a notes folder yet is accepted only with `create` (join), and
+    only at <repo>/.claude/session-bridge-notes.
+    """
+    if not arg:
+        root = repo_root(os.getcwd())
+        if not root:
+            raise BridgeError("not inside a git repository: pass --notes <absolute path>")
+        arg = os.path.join(root, NOTES_TAIL)
+    arg = os.path.expanduser(arg)
+    if not os.path.isabs(arg):
+        raise BridgeError(f"--notes must be an absolute path, got: {arg}")
+    notes = os.path.realpath(arg)
+    if os.path.isfile(os.path.join(notes, "config.json")) or os.path.isdir(os.path.join(notes, "focus")):
+        return notes
+    if create and notes.endswith(os.sep + NOTES_TAIL) and os.path.isdir(os.path.dirname(os.path.dirname(notes))):
+        return notes
+    raise BridgeError(f"NOT_ATTACHED: not a notes folder yet (no config.json): {notes}; run focus.py join first")
 
 
 def registry_path():

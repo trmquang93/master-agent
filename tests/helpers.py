@@ -27,7 +27,7 @@ class ProjectCase(unittest.TestCase):
         self.registry = os.path.join(self._tmp.name, "bridges.json")
         os.makedirs(self.repo)
 
-    def run_script(self, script, args, me=A, app="Claude", cli=None, stdin="", extra_env=None, timeout=30):
+    def run_script(self, script, args, me=A, app="Claude", cli=None, stdin="", extra_env=None, timeout=30, cwd=None):
         env = {
             "PATH": os.environ["PATH"],
             "HOME": self._tmp.name,
@@ -39,7 +39,7 @@ class ProjectCase(unittest.TestCase):
             env["CLAUDE_CODE_HOST_SESSION_ID"] = me
         env.update(extra_env or {})
         return subprocess.run([sys.executable, "-I", os.path.join(SKILL, script)] + args,
-                              input=stdin, capture_output=True, text=True, env=env, timeout=timeout)
+                              input=stdin, capture_output=True, text=True, env=env, timeout=timeout, cwd=cwd)
 
     def focus(self, cmd, *args, ok=True, **kw):
         r = self.run_script("focus.py", [cmd, "--notes", self.notes] + list(args), **kw)

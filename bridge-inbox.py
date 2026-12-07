@@ -372,7 +372,7 @@ def main():
     commands = {"register": cmd_register, "unregister": cmd_unregister, "watch": cmd_watch, "quiet": cmd_quiet}
     for name in commands:
         p = sub.add_parser(name)
-        p.add_argument("--notes", required=True)
+        p.add_argument("--notes")
         if name == "unregister":
             p.add_argument("--legacy", action="store_true")
         if name == "watch":
@@ -391,7 +391,10 @@ def main():
             for entry in load_registry():
                 out(*(f"{k}={v}" for k, v in entry.items()))
         else:
-            commands[a.cmd](a, os.path.realpath(a.notes))
+            legacy = getattr(a, "legacy", False)  # a registry entry whose folder may be gone
+            if legacy and not os.path.isabs(a.notes or ""):
+                raise common.BridgeError("--legacy needs --notes <absolute path>")
+            commands[a.cmd](a, os.path.realpath(a.notes) if legacy else common.notes_dir(a.notes))
     except common.BridgeError as e:
         out("ERROR", e)
         sys.exit(2)

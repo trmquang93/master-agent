@@ -458,7 +458,7 @@ def cmd_duty(a, notes, me):
 
 def main(argv):
     shared = argparse.ArgumentParser(add_help=False)
-    shared.add_argument("--notes", required=True)
+    shared.add_argument("--notes")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -496,8 +496,8 @@ def main(argv):
     command("duty", cmd_duty)
 
     a = parser.parse_args(argv)
-    notes = os.path.realpath(a.notes)
     try:
+        notes = common.notes_dir(a.notes, create=a.cmd == "join")
         me = common.identity()
         with common.locked(os.path.join(notes, "state", "focus.lock")):
             a.func(a, notes, me)

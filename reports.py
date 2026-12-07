@@ -40,10 +40,10 @@ def read_sessions():
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--notes", required=True)
+    parser.add_argument("--notes")
     parser.add_argument("--seen", nargs="+")
     a = parser.parse_args(argv)
-    notes = os.path.realpath(a.notes)
+    notes = common.notes_dir(a.notes)
     me = common.identity()
     sessions = [] if a.seen else read_sessions()
     with common.locked(os.path.join(notes, "state", "focus.lock")):
