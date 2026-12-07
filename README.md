@@ -94,6 +94,7 @@ Project-specific rules (PR flow, plan format, review bot, CD command) go in `<re
 | A hook blocks normal work | `touch ~/.claude/session-bridge/guards-warn` (warn only) or `.../hooks-off` (all off) |
 | `ERROR NOT_ATTACHED: not a notes folder` | run from inside the project, or pass `--notes <absolute path>` |
 | `NEED_SESSIONS` | call List sessions once: the hook caches it |
+| Auto mode: "a hook changed this call's input" on a start | expected once per start (the footer was added): resend the call with exactly the input it quotes |
 | Watch silent | `bridge.py doctor` (watch, waiter); in a harness without async Stop hooks run `bridge-inbox.py watch` as a background process |
 
 ## Away mode
