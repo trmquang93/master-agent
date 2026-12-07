@@ -1,4 +1,5 @@
 import json
+import os
 import unittest
 
 from helpers import A, B, W1, W2, ProjectCase, lines
@@ -70,6 +71,23 @@ class PendingTest(ProjectCase):
         self.assertNotIn("b-job", out)
         self.assertTrue(self.data("focus", "ios-bbbb", "state", "away-state.json")["on"])
         self.assertEqual(self.data("focus", "web-aaaa", "state", "pending-starts.json")["a-job"]["checks"], 0)
+
+    def test_notes_option_after_the_command_is_the_same_as_before_it(self):
+        self.create("web", me=A)
+        out = self.tool("pending-start.py", "add", "--notes", self.notes, "job", "/a.md", "A title", me=A)
+        self.assertIn("job", out)
+        self.assertEqual(self.data("focus", "web-aaaa", "state", "pending-starts.json"),
+                         {"job": {"brief": "/a.md", "title": "A title", "checks": 0}})
+        self.assertIn("job", self.tool("pending-start.py", "list", "--notes", self.notes, me=A))
+
+    def test_an_option_where_the_name_goes_is_refused_with_the_usage(self):
+        self.create("web", me=A)
+        for cmd, rest in (("add", ["--bogus", "/a.md"]), ("done", ["-x"]), ("agent-start", ["--b", "br", "/a.md"]),
+                          ("agent-done", ["-y"])):
+            out = self.tool("pending-start.py", "--notes", self.notes, cmd, *rest, me=A, ok=False)
+            self.assertIn("ERROR", out, cmd)
+            self.assertIn("--notes <notes> add <name> <brief-file>", out, cmd)
+        self.assertFalse(os.path.exists(self.path("focus", "web-aaaa", "state", "pending-starts.json")))
 
     def test_needs_a_focus(self):
         self.assertIn("NOT_ATTACHED", self.tool("pending-start.py", "--notes", self.notes, "list", ok=False))

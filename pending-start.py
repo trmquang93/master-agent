@@ -7,7 +7,7 @@ A start the app refused on an automated turn waits here. The user may be away (A
     (agents die with the engine process that hosts them, so every
     agent is also recorded in a ledger and a dead one is re-dispatched from its branch)
 
-Usage: pending-start.py --notes N <command>. State in <notes>/focus/<this session's focus>/state:
+Usage: pending-start.py --notes N <command> (--notes may also follow the command). State in <notes>/focus/<this session's focus>/state:
   pending-starts.json   name -> {brief, title, checks}
   agent-ledger.json     name -> {brief, branch, started, host_pid, host_started}
   away-state.json       {"on": bool, "since": iso}   Away mode flag
@@ -95,12 +95,31 @@ def ledger_lines(ledger):
     return lines
 
 
+USAGE = "pending-start.py --notes <notes> <command> ...   e.g. --notes <notes> add <name> <brief-file> [title...]"
+NAMED = ("add", "done", "agent-start", "agent-done")  # commands whose first argument is a name
+
+
+def take_notes(argv):
+    """(--notes value or None, the rest): the option may stand before or after the command."""
+    rest, given, i = [], None, 0
+    while i < len(argv):
+        if argv[i] == "--notes" and i + 1 < len(argv):
+            given, i = argv[i + 1], i + 2
+        elif argv[i].startswith("--notes="):
+            given, i = argv[i][len("--notes="):], i + 1
+        else:
+            rest.append(argv[i])
+            i += 1
+    return given, rest
+
+
 def main(argv):
-    given = None
-    if argv[:1] == ["--notes"] and len(argv) > 1:
-        given, argv = argv[1], argv[2:]
+    given, argv = take_notes(argv)
     if not argv:
         sys.exit(__doc__)
+    if argv[0] in NAMED and len(argv) > 1 and argv[1].startswith("-"):
+        print(f"ERROR\tunknown option {argv[1]} where the name goes. Usage: {USAGE}")
+        sys.exit(2)
     argv = [None, None] + argv  # keeps the command at argv[2]
     try:
         notes = common.notes_dir(given)
