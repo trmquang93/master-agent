@@ -417,6 +417,146 @@ def prompt(payload):
     return context("UserPromptSubmit", lines)
 
 
+# -- pre-tool: guards ----------------------------------------------------------------
+FOOTER_MARK = "<!-- master-agent worker footer -->"
+PLAN_LINE = re.compile(r"^\s*Plan:\s*(.+?)\s*$", re.M)
+GIT_WRITE = r"git(\s+-[cC]\s+\S+)*\s+(commit|push)\b"
+BUILD_TEST = [r"xcodebuild\b", r"swift\s+(build|test)\b", r"(npm|pnpm|yarn|bun)\s+(run\s+)?(build|test)\b",
+              r"(npx\s+)?(jest|vitest|playwright|pytest)\b", r"python3?\s+(-\S+\s+)*-m\s+(pytest|unittest)\b",
+              r"(\./)?gradlew?\b", r"make\b", r"(cargo|go)\s+(build|test)\b", r"flutter\s+(build|test)\b",
+              r"fastlane\b", r"(\S*/)?(build|run_tests)\.sh\b"]
+SEGMENT_START = re.compile(r"(?:^|&&|\|\||[;|\n(]|\$\()\s*(?:\w+=\S*\s+)*")
+
+
+def guard_route():
+    return (f"If the user asked you to do this yourself, say so and ask them to run "
+            f"`touch {os.path.join(HOME, 'guards-warn')}` (or BRIDGE_GUARDS=warn).")
+
+
+def scratch_dirs():
+    dirs = [NOTES, "/tmp", "/private/tmp", os.environ.get("TMPDIR", ""), "~/.claude/plans", "~/.claude/projects",
+            "~/Library/Application Support/Claude/side-session-notes"]
+    return [os.path.realpath(os.path.expanduser(d)) for d in dirs if d]
+
+
+def inside(path, folder):
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+
+
+def guard_edit(given):
+    path = given.get("file_path") or given.get("notebook_path") or ""
+    if not path:
+        return None
+    real = os.path.realpath(os.path.expanduser(path))
+    if any(inside(real, d) for d in scratch_dirs()):
+        return None
+    return (f"Master sessions never edit project files ({path}). Start or message the session that owns this "
+            f"work, with the change in its brief. Notes folder and temp dirs are allowed. " + guard_route())
+
+
+def guard_bash(given):
+    command = given.get("command") or ""
+    config = common.load_json(os.path.join(NOTES, "config.json"), {}) or {}
+    builds = config.get("guard_bash", BUILD_TEST)
+    for start in SEGMENT_START.finditer(command):
+        rest = command[start.end():]
+        if re.match(GIT_WRITE, rest):
+            return ("Master sessions never commit or push. Relay it to the owning session (the user must have "
+                    "asked for it). " + guard_route())
+        for pattern in builds:
+            if re.match(pattern, rest):
+                return ("Master sessions never build or run tests: that is the worker's job, with evidence back. "
+                        "Message the owning session. " + guard_route())
+    return None
+
+
+def plan_problem(given, cwd):
+    """A worktree start is implementation: it needs the confirmed plan, or a stated reason for none."""
+    if not given.get("use_worktree"):
+        return None
+    found = PLAN_LINE.search(given.get("prompt") or "")
+    if not found:
+        return ("Implementation starts follow a plan. Add a line `Plan: <path to the confirmed plan>` to the brief, "
+                "or `Plan: none (<reason>)` when the user waived it or the change is trivial.")
+    value = found.group(1)
+    if re.match(r"none\s*\(.+\)$", value):
+        return None
+    path = os.path.expanduser(value.strip("`'\""))
+    if not os.path.isabs(path):
+        path = os.path.join(cwd or common.ensure_config(NOTES)["repo"], path)
+    if os.path.isfile(path):
+        return None
+    return f"`Plan: {value}`: no such file. Point it at the confirmed plan, or write `Plan: none (<reason>)`."
+
+
+def overlap_problem(given, records, mine):
+    """A shared-checkout writer whose claim overlaps another worker's: it needs a worktree."""
+    if given.get("use_worktree") or not mine:
+        return None
+    claim = next((c for c in mine["claims"] if c["name"] == given.get("name")), None)
+    if not claim:
+        return None
+    clash = next(((c["name"] or c["worker"], theirs) for r in records.values() for c in r["claims"]
+                  if c is not claim for theirs in c["paths"] for ours in claim["paths"]
+                  if focus.overlaps(theirs, ours)), None)
+    if not clash:
+        return None
+    return (f"Claim `{claim['name']}` overlaps `{clash[0]}` on {clash[1]}. Start it with use_worktree true and name "
+            f"`{clash[0]}` in the brief.")
+
+
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "worker"
+
+
+def footer(mine, name):
+    with open(os.path.join(HERE, "templates", "worker-footer.md"), encoding="utf-8") as f:
+        text = f.read()
+    agents = os.path.join(NOTES, "focus", mine["id"], "agents", f"{slug(name)}.md")
+    return text.replace("{master}", HOST).replace("{agents}", agents).rstrip()
+
+
+def guard_start(payload):
+    """(deny reason or None, updated input or None)."""
+    given = dict(payload.get("tool_input") or {})
+    if not given.get("prompt"):  # an offer card: the brief comes later
+        return None, None
+    with my_focus() as (records, mine):
+        if not mine:
+            return None, None
+        problem = plan_problem(given, payload.get("cwd")) or overlap_problem(given, records, mine)
+        if problem:
+            return problem, None
+        if FOOTER_MARK in given["prompt"]:
+            return None, None
+        given["prompt"] = given["prompt"].rstrip() + "\n\n" + footer(mine, given.get("name") or given.get("title", ""))
+        return None, given
+
+
+def pre_tool(payload):
+    tool = payload.get("tool_name")
+    given = payload.get("tool_input") or {}
+    updated = None
+    if tool == TOOLS["start"]:
+        reason, updated = guard_start(payload)
+    elif tool in ("Edit", "Write", "NotebookEdit"):
+        reason = guard_edit(given)
+    elif tool == "Bash":
+        reason = guard_bash(given)
+    else:
+        return None
+    out = {"hookEventName": "PreToolUse"}
+    if reason and (os.environ.get("BRIDGE_GUARDS") == "warn" or os.path.exists(os.path.join(HOME, "guards-warn"))):
+        out["additionalContext"] = "master-agent guard (warn only): " + reason
+    elif reason:
+        out.update(permissionDecision="deny", permissionDecisionReason="master-agent: " + reason)
+    elif updated:
+        out["updatedInput"] = updated  # no permission decision: the normal permission flow stays
+    else:
+        return None
+    return {"hookSpecificOutput": out}
+
+
 # -- output ----------------------------------------------------------------------
 def context(event, lines):
     if not lines:
@@ -424,7 +564,7 @@ def context(event, lines):
     return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": "\n".join(lines)}}
 
 
-HANDLERS = {"post-tool": post_tool, "wait": wait, "session-start": session_start, "prompt": prompt}
+HANDLERS = {"pre-tool": pre_tool, "post-tool": post_tool, "wait": wait, "session-start": session_start, "prompt": prompt}
 
 
 def main():

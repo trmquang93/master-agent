@@ -343,5 +343,92 @@ class WatchTest(HookCase):
         self.assertIn("REARM", r.stdout)
 
 
+def pre(tool, given):
+    return json.dumps({"session_id": "cli", "cwd": "/x", "hook_event_name": "PreToolUse",
+                       "tool_name": tool, "tool_input": given})
+
+
+def start_input(prompt, **kw):
+    return pre("mcp__ccd_session__start_session",
+               {"initiation": "user_asked", "title": "Fix it", "name": "fix", "prompt": prompt, **kw})
+
+
+class GuardTest(HookCase):
+    """A master that does the work itself, or starts a build with no plan, is stopped before the call."""
+
+    def setUp(self):
+        super().setUp()
+        self.fid = self.create("web", me=A)
+
+    def decision(self, payload, me=A, extra_env=None):
+        r = self.hook("pre-tool", payload, me=me, extra_env=extra_env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)["hookSpecificOutput"] if r.stdout else {}
+
+    def test_master_edit_outside_notes_denied(self):
+        out = self.decision(pre("Edit", {"file_path": os.path.join(self.repo, "app.swift")}))
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("never edit", out["permissionDecisionReason"])
+        for allowed in (os.path.join(self.notes, "notes.md"), "/tmp/scratch.txt"):
+            self.assertEqual(self.decision(pre("Write", {"file_path": allowed})), {}, allowed)
+
+    def test_worker_edit_untouched(self):
+        r = self.hook("pre-tool", pre("Edit", {"file_path": os.path.join(self.repo, "app.swift")}), me=W1)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_bash_guard_denies_git_writes_and_builds_and_never_rewrites_input(self):
+        for command in ("git commit -m x", "cd app && git push origin main", "FOO=1 xcodebuild test",
+                        "echo hi; npm test", "python3 -m pytest -q"):
+            out = self.decision(pre("Bash", {"command": command}))
+            self.assertEqual(out.get("permissionDecision"), "deny", command)
+            self.assertNotIn("updatedInput", out)
+        for command in ("git status", "git log --oneline -3", "gh pr merge 7 --auto", "echo 'git commit'",
+                        "gh pr view 3 --json state", f"python3 -I {SKILL}/sweep.py"):
+            self.assertEqual(self.decision(pre("Bash", {"command": command})), {}, command)
+
+    def test_guard_bash_config_replaces_build_patterns(self):
+        self.write(json.dumps({"repo": self.repo, "guard_bash": [r"bazel\b"]}), "config.json")
+        self.assertEqual(self.decision(pre("Bash", {"command": "npm test"})), {})
+        self.assertEqual(self.decision(pre("Bash", {"command": "bazel test //..."}))["permissionDecision"], "deny")
+        self.assertEqual(self.decision(pre("Bash", {"command": "git push"}))["permissionDecision"], "deny")
+
+    def test_warn_mode_turns_deny_into_context(self):
+        out = self.decision(pre("Bash", {"command": "git push"}), extra_env={"BRIDGE_GUARDS": "warn"})
+        self.assertNotIn("permissionDecision", out)
+        self.assertIn("warn only", out["additionalContext"])
+
+    def test_worktree_start_without_plan_denied(self):
+        out = self.decision(start_input("Build the screen.", use_worktree=True))
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("Plan:", out["permissionDecisionReason"])
+        missing = self.decision(start_input("Build it.\nPlan: /nope/plan.md", use_worktree=True))
+        self.assertEqual(missing["permissionDecision"], "deny")
+        plan = os.path.join(self.notes, "plan.md")
+        self.write("# plan", "plan.md")
+        for line in (f"Plan: {plan}", "Plan: none (one-line copy fix)"):
+            out = self.decision(start_input(f"Build it.\n{line}", use_worktree=True))
+            self.assertNotIn("permissionDecision", out, line)
+            self.assertIn("updatedInput", out)
+
+    def test_shared_checkout_start_over_another_claim_denied(self):
+        self.focus("claim", "--name", "other", "--path", "app")
+        self.focus("claim", "--name", "fix", "--path", "app/screens")
+        out = self.decision(start_input("Fix it."))
+        self.assertEqual(out["permissionDecision"], "deny")
+        self.assertIn("use_worktree", out["permissionDecisionReason"])
+
+    def test_footer_appended_once_with_no_permission_decision(self):
+        out = self.decision(start_input("Fix the crash."))
+        self.assertNotIn("permissionDecision", out)
+        prompt = out["updatedInput"]["prompt"]
+        self.assertTrue(prompt.startswith("Fix the crash.\n\n<!-- master-agent worker footer -->"))
+        self.assertIn(A, prompt)
+        self.assertIn(os.path.join(self.notes, "focus", self.fid, "agents", "fix.md"), prompt)
+        self.assertEqual(out["updatedInput"]["title"], "Fix it")
+        self.assertEqual(self.decision(start_input(prompt)), {})  # already there: untouched
+        self.assertEqual(self.decision(pre("mcp__ccd_session__start_session",
+                                           {"initiation": "offer", "title": "Fix it"})), {})
+
+
 if __name__ == "__main__":
     unittest.main()
