@@ -263,5 +263,20 @@ class ConfigTest(SweepCase):
             self.assertIn("cdbox cd-status", f.read())
 
 
+
+class NotesLongTest(SweepCase):
+    def test_notes_long_printed_once_a_day_to_the_duty_only(self):
+        self.config()
+        self.write("# Notes\n" + "x\n" * 130 + "## Log\n- 2026-12-01 10:00 [a] fact: y\n", "notes.md")
+        self.assertEqual(self.actions(self.sweep(B)), [])
+        self.assertEqual(self.actions(self.sweep(A)), [("NOTES_LONG", "notes.md")])
+        self.assertEqual(self.actions(self.sweep(A)), [])
+
+    def test_short_notes_print_nothing(self):
+        self.config()
+        self.write("# Notes\n" + "x\n" * 50 + "## Log\n", "notes.md")
+        self.assertEqual(self.actions(self.sweep(A)), [])
+
+
 if __name__ == "__main__":
     unittest.main()

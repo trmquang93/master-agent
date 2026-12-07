@@ -20,6 +20,7 @@ Actions (one per line, tab separated: ACTION, subject, detail):
   DIRTY          pr      merged but its worktree has uncommitted files: ask the session
   EVIDENCE       pr      evidence folders copied to the main checkout
   CD_ALERT       cd      paused, failed run, or the poller is silent (duty only)
+  NOTES_LONG     notes   notes.md above its Log is over 120 lines (duty only, once a day)
   WAIT           name    a refused start still waits for the user (info)
   AGENT          name    Away mode: the user has not written for 2 sweeps; start the pending brief
                          as a background agent now, then `pending-start.py agent-start`
@@ -59,6 +60,7 @@ import bridge_common as common  # noqa: E402
 import focus  # noqa: E402
 
 POLL_MAX_AGE_S = 300
+NOTES_BODY_MAX = 120
 SESSIONS_EVERY = 3  # part 2 (list_sessions) runs on every Nth sweep; the inbox watch covers the rest
 HERE = os.path.dirname(os.path.realpath(__file__))
 
@@ -90,6 +92,7 @@ def load_state(path):
     state.setdefault("cd_alert", "")
     state.setdefault("ticks", 0)        # sweeps so far: gates the SESSIONS line
     state.setdefault("questions", {})   # agents/<name>.md -> mtime already reported
+    state.setdefault("notes_long", "")  # day NOTES_LONG was last printed (duty)
     return state, fresh
 
 
@@ -250,6 +253,8 @@ class Sweep:
             self.unowned["cd_alert"] = alert
         self.pending_starts()
         self.questions()
+        if self.duty:
+            self.notes_long()
         # The first sweeps after a start are by hand or just after a check, so the first SESSIONS is the 3rd.
         self.sessions_due = self.mine["ticks"] % SESSIONS_EVERY == SESSIONS_EVERY - 1
         self.mine["ticks"] += 1
@@ -370,6 +375,19 @@ class Sweep:
                 self.actions.append((kind, subject, detail))
             elif kind in ("WAIT", "RUNNING", "AWAY"):
                 self.infos.append((kind, subject, detail))
+
+    def notes_long(self):
+        """notes.md above its Log is a hand-kept summary: once a day, say when it outgrew its budget."""
+        try:
+            with open(os.path.join(self.notes, "notes.md"), encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            return
+        body = text.split("\n## Log", 1)[0].count("\n")
+        today = datetime.date.today().isoformat()
+        if body > NOTES_BODY_MAX and (self.show_all or self.unowned["notes_long"] != today):
+            self.unowned["notes_long"] = today
+            self.actions.append(("NOTES_LONG", "notes.md", f"{body} lines above ## Log (budget {NOTES_BODY_MAX})"))
 
     def questions(self):
         """A worker's written question or handoff note: <notes>/focus/<id>/agents/<name>.md.

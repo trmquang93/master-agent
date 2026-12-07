@@ -13,6 +13,9 @@ also prints
   MESSAGE <text>                          exactly this text
   UNREACHABLE <focus> app=<app>           another app: it reads the inbox when it next watches
 A pushed entry is information, never approval, and is not answered or added again.
+
+Rotation: when notes.md is over 150 lines, `add` keeps the newest 30 Log entries and moves the older
+ones to <notes>/archive/notes-log-<yyyy-mm>.md (ROTATED). Not while a hand edit holds the lock.
 """
 import argparse
 import datetime
@@ -29,6 +32,9 @@ import focus  # noqa: E402
 from focus import out  # noqa: E402
 
 KINDS = ("decision", "fact", "rule")
+LOG_KEEP = 30
+NOTES_MAX_LINES = 150
+MONTH = re.compile(r"^- (\d{4}-\d{2})-\d{2}")
 
 
 def paths(notes):
@@ -68,6 +74,45 @@ def append_entries(path, entries):
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(section + "\n" + "\n".join(entries) + gap + text[end:])
     os.replace(tmp, path)
+
+
+def rotate(notes):
+    """Move Log entries beyond the newest LOG_KEEP to archive/notes-log-<month>.md. Everything outside
+    the Log section keeps every byte. Returns how many entries moved."""
+    path = os.path.join(notes, "notes.md")
+    text = read_text(path)
+    heading = re.search(r"(?m)^## Log\b.*$", text)
+    if text.count("\n") <= NOTES_MAX_LINES or not heading:
+        return 0
+    following = re.compile(r"(?m)^#{1,2} ").search(text, heading.end())
+    end = following.start() if following else len(text)
+    lines = text[heading.end():end].split("\n")
+    entries = []  # [start, stop) line ranges; an indented line belongs to the entry above it
+    for i, line in enumerate(lines):
+        if line.startswith("- "):
+            entries.append([i, i + 1])
+        elif entries and line.startswith((" ", "\t")) and entries[-1][1] == i:
+            entries[-1][1] = i + 1
+    if len(entries) <= LOG_KEEP:
+        return 0
+    moving = entries[:-LOG_KEEP]
+    gone = {i for start, stop in moving for i in range(start, stop)}
+    by_month = {}
+    for start, stop in moving:
+        found = MONTH.match(lines[start])
+        by_month.setdefault(found.group(1) if found else "undated", []).extend(lines[start:stop])
+    for month, moved in by_month.items():
+        target = os.path.join(notes, "archive", f"notes-log-{month}.md")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        new = not os.path.exists(target)
+        with open(target, "a", encoding="utf-8") as f:
+            f.write((f"# notes.md Log, {month} (moved by memory.py)\n\n" if new else "") + "\n".join(moved) + "\n")
+    kept = "\n".join(line for i, line in enumerate(lines) if i not in gone)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text[:heading.end()] + kept + text[end:])
+    os.replace(tmp, path)
+    return len(moving)
 
 
 def flush(p):
@@ -115,6 +160,9 @@ def cmd_add(a, notes, me, mine):
                 flush(p)
             append_entries(p["notes"], [entry])
             out("ADDED", entry)
+            moved = 0 if active(lease) else rotate(notes)
+            if moved:
+                out("ROTATED", f"{moved} older Log entries -> {os.path.join(notes, 'archive')}/notes-log-<month>.md")
     push(notes, mine, me["app"], a.kind, text)
 
 

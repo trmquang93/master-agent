@@ -193,5 +193,40 @@ class LockTest(MemoryCase):
         self.memory("unlock", me=A, ok=False)
 
 
+
+class RotateTest(MemoryCase):
+    """notes.md grew to 464 lines: "keep it under ~150" was a prompt rule nobody ran."""
+
+    def setUp(self):
+        super().setUp()
+        self.fid = self.create("web", me=A)
+        self.top = "# Notes\n\n## Rules\n" + "".join(f"rule {i}\n" for i in range(100)) + "\n"
+        log = "".join(f"- 2026-11-{1 + i // 10:02d} 10:{i % 60:02d} [main] fact: entry {i}\n" for i in range(60))
+        self.write(self.top + "## Log\n" + log + "  continued line of entry 59\n", "notes.md")
+
+    def test_log_rotates_beyond_30_entries_and_keeps_the_rest_byte_for_byte(self):
+        out = self.memory("add", "--kind", "fact", "newest")
+        self.assertIn("ROTATED", out)
+        text = self.notes_text()
+        self.assertTrue(text.startswith(self.top + "## Log\n"))
+        entries = [l for l in text.splitlines() if l.startswith("- ")]
+        self.assertEqual(len(entries), 30)
+        self.assertTrue(entries[-1].endswith("newest"))
+        self.assertIn("entry 59\n  continued line of entry 59\n", text)
+        moved = self.read("archive", "notes-log-2026-11.md")
+        self.assertIn("entry 0\n", moved)
+        self.assertEqual(moved.count("\n- "), 31)  # 61 entries, the newest 30 stay
+
+    def test_no_rotation_while_a_hand_edit_holds_the_lock(self):
+        self.memory("lock")
+        out = self.memory("add", "--kind", "fact", "during the edit")
+        self.assertNotIn("ROTATED", out)
+        self.assertFalse(os.path.exists(self.path("archive", "notes-log-2026-11.md")))
+
+    def test_short_notes_are_not_rotated(self):
+        self.write("## Log\n" + "".join(f"- 2026-11-01 10:00 [m] fact: e{i}\n" for i in range(40)), "notes.md")
+        self.assertNotIn("ROTATED", self.memory("add", "--kind", "fact", "x"))
+
+
 if __name__ == "__main__":
     unittest.main()
