@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 """Master agent entry points.
 
-Commands
+Commands (start/stop/doctor/footer take [--notes N]: default <repo of the cwd>/.claude/session-bridge-notes)
+  start [--title T] [--new] [--attach ID [--force]]
+                                  become (or stay) the master of a focus: join or attach, register the
+                                  watch, check .gitignore and the hooks, render the open items. Ends with
+                                  NEXT lines. ASK / NEW_NEEDS_TITLE: answer it, then run start again
+  stop                            stop being a master: watch off, hooks inert for this session, waiter ended
+  doctor                          one line per moving part: OK or the fix
+  footer                          the worker footer the start_session hook appends (for a harness without it)
   hooks install [--skill-dir D]   add the master hooks to the harness settings (separate entries,
                                   tagged by their script path; nothing else in the file changes;
                                   a backup is written first). Idempotent.
@@ -15,11 +22,16 @@ import argparse
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.dont_write_bytecode = True  # keep the skill folder clean
 import bridge_common as common  # noqa: E402
+import focus  # noqa: E402
+
+HERE = os.path.dirname(os.path.realpath(__file__))
 
 TAG = "bridge-hook.py"
 DEFAULT_SKILL_DIR = "~/.claude/skills/master-agent"
@@ -64,6 +76,7 @@ def write_settings(path, data, original):
         os.makedirs(os.path.dirname(backup), exist_ok=True)
         shutil.copy2(path, backup)
         out("BACKUP", backup)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
@@ -153,6 +166,133 @@ def cmd_status(a):
         out("HOOK", event, arg, "yes" if (event, arg) in found else "no")
 
 
+# -- master life cycle ----------------------------------------------------------
+def script(name, *args):
+    """Run a sibling script as the skill does; (exit code, output lines)."""
+    r = subprocess.run([sys.executable, "-I", os.path.join(HERE, name), *args], capture_output=True, text=True)
+    return r.returncode, [line for line in (r.stdout + r.stderr).splitlines() if line]
+
+
+def notes_ignored(notes):
+    repo = common.load_json(os.path.join(notes, "config.json"), {}).get("repo") or os.path.dirname(
+        os.path.dirname(notes))
+    r = subprocess.run(["git", "-C", repo, "check-ignore", "-q", notes], capture_output=True)
+    return r.returncode == 0
+
+
+def held(notes):
+    return focus.held_by(focus.load_all(notes), common.identity()["host"])
+
+
+def cmd_start(a):
+    notes = common.notes_dir(a.notes, create=not a.attach)
+    base = ["--notes", notes]
+    if a.attach:
+        code, lines = script("focus.py", "attach", a.attach, *base, *(["--force"] if a.force else []))
+    else:
+        code, lines = script("focus.py", "join", *base, *(["--title", a.title] if a.title else []),
+                             *(["--new"] if a.new else []))
+    for line in lines:
+        print(line)
+    if code or not any(line.split("\t")[0] in ("MINE", "CREATED", "ATTACHED") for line in lines):
+        return code or 0  # ASK / NEW_NEEDS_TITLE / ERROR: the master answers, then runs start again
+    for name, args in (("bridge-inbox.py", ["register", *base]), ("items.py", ["render", *base])):
+        code, lines = script(name, *args)
+        for line in lines if code or name != "items.py" else []:
+            print(line)
+        if code:
+            return code
+    if not notes_ignored(notes):
+        out("GITIGNORE", f"{notes} is not ignored by git: add `.claude/session-bridge-notes/` to .gitignore "
+                         "(ask the user first if .gitignore is tracked)")
+    if not hooks_complete():
+        out("HOOKS_MISSING", f"run `python3 -I {HERE}/bridge.py hooks install` (the user's go-ahead first)")
+    mine = held(notes)
+    out("NEXT", f"read {notes}/notes.md (top) and {notes}/focus/{mine['id']}/open-items.md")
+    out("NEXT", f"python3 -I {HERE}/sweep.py --notes {notes} --all   (once, after a restart)")
+    return 0
+
+
+def waiter_pid(notes, fid):
+    try:
+        with open(os.path.join(notes, "focus", fid, "state", "waiter.pid")) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def waiter_alive(pid):
+    if not pid:
+        return False
+    r = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
+    return "bridge-hook.py" in r.stdout
+
+
+def cmd_stop(a):
+    notes = common.notes_dir(a.notes)
+    mine = held(notes)
+    code, lines = script("bridge-inbox.py", "unregister", "--notes", notes)
+    for line in lines:
+        print(line)
+    common.drop_master(common.identity()["host"])
+    if mine:
+        pid = waiter_pid(notes, mine["id"])
+        if waiter_alive(pid):
+            os.kill(pid, signal.SIGTERM)
+            out("WAITER_STOPPED", pid)
+    out("STOPPED", "the hooks ignore this session now; `bridge.py start` makes it a master again")
+    return code
+
+
+def hooks_complete():
+    try:
+        data, _ = read_settings(settings_path())
+    except common.BridgeError:
+        return False
+    return {(event, arg) for event, _, arg, _ in ENTRIES} <= installed_args(data)
+
+
+def cmd_doctor(a):
+    notes = common.notes_dir(a.notes)
+    host = common.identity()["host"]
+    checks = []
+    checks.append(("hooks", hooks_complete(), f"python3 -I {HERE}/bridge.py hooks install"))
+    off = os.environ.get("BRIDGE_HOOKS") == "off" or os.path.exists(os.path.join(common.bridge_home(), "hooks-off"))
+    checks.append(("hooks-on", not off, f"rm {os.path.join(common.bridge_home(), 'hooks-off')} / unset BRIDGE_HOOKS"))
+    index = common.load_json(common.masters_path(), {})
+    checks.append(("master-index", index.get(host) == notes, f"python3 -I {HERE}/bridge.py start"))
+    mine = held(notes)
+    checks.append(("focus", bool(mine), f"python3 -I {HERE}/bridge.py start"))
+    registry = common.load_json(common.registry_path(), {}).get("bridges", [])
+    watched = bool(mine) and any(b.get("focus") == mine["id"] and os.path.realpath(b.get("notes", "")) ==
+                                 os.path.realpath(notes) for b in registry)
+    checks.append(("watch", watched, f"python3 -I {HERE}/bridge.py start"))
+    if mine and watched:
+        checks.append(("waiter", waiter_alive(waiter_pid(notes, mine["id"])),
+                       "ends the next turn (Stop hook); none yet is normal right after start"))
+    checks.append(("sessions-cache", common.cached_sessions(notes) is not None,
+                   "call List sessions (include_archived) once: the hook caches it"))
+    checks.append(("gitignore", notes_ignored(notes), "add .claude/session-bridge-notes/ to .gitignore"))
+    guards = os.environ.get("BRIDGE_GUARDS") == "warn" or os.path.exists(os.path.join(common.bridge_home(),
+                                                                                       "guards-warn"))
+    for name, ok, fix in checks:
+        out("OK" if ok else "FIX", name, "" if ok else fix)
+    out("GUARDS", "warn" if guards else "deny")
+    return 0
+
+
+def cmd_footer(a):
+    notes = common.notes_dir(a.notes)
+    mine = held(notes)
+    if not mine:
+        raise common.BridgeError("NOT_ATTACHED: run bridge.py start first")
+    with open(os.path.join(HERE, "templates", "worker-footer.md"), encoding="utf-8") as f:
+        text = f.read()
+    agents = os.path.join(notes, "focus", mine["id"], "agents", f"{a.name}.md")
+    print(text.replace("{master}", common.identity()["host"]).replace("{agents}", agents).rstrip())
+    return 0
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -162,9 +302,22 @@ def main(argv):
     install.set_defaults(func=cmd_install)
     hooks.add_parser("uninstall").set_defaults(func=cmd_uninstall)
     hooks.add_parser("status").set_defaults(func=cmd_status)
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("--notes")
+    start = sub.add_parser("start", parents=[shared])
+    start.add_argument("--title")
+    start.add_argument("--new", action="store_true")
+    start.add_argument("--attach", metavar="ID")
+    start.add_argument("--force", action="store_true")
+    start.set_defaults(func=cmd_start)
+    sub.add_parser("stop", parents=[shared]).set_defaults(func=cmd_stop)
+    sub.add_parser("doctor", parents=[shared]).set_defaults(func=cmd_doctor)
+    footer = sub.add_parser("footer", parents=[shared])
+    footer.add_argument("--name", default="worker", help="the worker's session name (its file fallback)")
+    footer.set_defaults(func=cmd_footer)
     a = parser.parse_args(argv)
     try:
-        a.func(a)
+        sys.exit(a.func(a) or 0)
     except common.BridgeError as e:
         out("ERROR", e)
         sys.exit(2)
