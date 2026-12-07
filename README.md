@@ -43,11 +43,16 @@ The path matters: `SKILL.md` and the Stop hook call the scripts as `~/.claude/sk
 ### Hooks
 
 ```bash
-python3 -I ~/.claude/skills/master-agent/bridge-inbox.py hook  # (old) Stop hook for the inbox: keep it
 python3 -I ~/.claude/skills/master-agent/bridge.py hooks install
 ```
 
-`hooks install` adds separate, tagged entries to `~/.claude/settings.json` (a backup goes to `~/.claude/session-bridge/settings-backup-*.json` first; your other hooks are untouched; `hooks uninstall` removes only ours, byte for byte). The inbox Stop hook (`bridge-inbox.py hook`, see below) stays as before.
+Plus the inbox Stop hook, so a worker's turn end reaches its master (add once to `~/.claude/settings.json`):
+
+```json
+{ "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "python3 -I ~/.claude/skills/master-agent/bridge-inbox.py hook" } ] } ] } }
+```
+
+`hooks install` adds separate, tagged entries to `~/.claude/settings.json` (a backup goes to `~/.claude/session-bridge/settings-backup-*.json` first; your other hooks are untouched; `hooks uninstall` removes only ours, byte for byte).
 
 | Event | Does (master sessions only) |
 | --- | --- |
