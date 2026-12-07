@@ -23,17 +23,15 @@ class LifeCycleTest(HookCase):
         fid = lines(out, "CREATED")[0][1]
         self.assertTrue(lines(out, "REGISTERED"))
         self.assertTrue(os.path.exists(self.path("focus", fid, "items.json")))
-        self.assertTrue(lines(out, "GITIGNORE"))
+        self.assertTrue(lines(out, "EXCLUDED"))
         self.assertTrue(lines(out, "HOOKS_MISSING"))
         self.assertEqual(len(lines(out, "NEXT")), 2)
         self.assertEqual(self.masters(), {A: self.notes})
 
-        with open(os.path.join(self.repo, ".gitignore"), "w") as f:
-            f.write(".claude/session-bridge-notes/\n")
         self.bridge("hooks", "install")
         again = self.bridge("start", "--notes", self.notes)
         self.assertEqual(lines(again, "MINE")[0][1], fid)
-        self.assertEqual((lines(again, "GITIGNORE"), lines(again, "HOOKS_MISSING")), ([], []))
+        self.assertEqual((lines(again, "EXCLUDED"), lines(again, "HOOKS_MISSING")), ([], []))
 
     def test_start_stops_at_ask_without_registering(self):
         fid = self.create("web", me=A)
@@ -59,7 +57,7 @@ class LifeCycleTest(HookCase):
         out = self.bridge("doctor", "--notes", self.notes)
         fixes = {l[1] for l in lines(out, "FIX")}
         self.assertIn("hooks", fixes)
-        self.assertIn("gitignore", fixes)
+        self.assertNotIn("gitignore", fixes)  # start excluded it
         self.assertNotIn("focus", fixes)
         self.assertNotIn("watch", fixes)
         self.bridge("hooks", "install")

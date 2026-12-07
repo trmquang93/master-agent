@@ -4,7 +4,7 @@
 Commands (start/stop/doctor/footer take [--notes N]: default <repo of the cwd>/.claude/session-bridge-notes)
   start [--title T] [--new] [--attach ID [--force]]
                                   become (or stay) the master of a focus: join or attach, register the
-                                  watch, check .gitignore and the hooks, render the open items. Ends with
+                                  watch, keep the notes out of git, check the hooks, render the open items. Ends with
                                   NEXT lines. ASK / NEW_NEEDS_TITLE: answer it, then run start again
   stop                            stop being a master: watch off, hooks inert for this session, waiter ended
   doctor                          one line per moving part: OK or the fix
@@ -180,6 +180,18 @@ def notes_ignored(notes):
     return r.returncode == 0
 
 
+def exclude(notes):
+    """Keep the notes out of git with the clone's own exclude file (untracked, nothing to commit)."""
+    repo = common.ensure_config(notes)["repo"]
+    found = subprocess.run(["git", "-C", repo, "rev-parse", "--git-common-dir"], capture_output=True, text=True)
+    path = os.path.join(repo, found.stdout.strip(), "info", "exclude")
+    entry = "/" + os.path.relpath(os.path.realpath(notes), os.path.realpath(repo)) + "/"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(f"\n# master-agent notes\n{entry}\n")
+    return f"{entry} added to {path}"
+
+
 def held(notes):
     return focus.held_by(focus.load_all(notes), common.identity()["host"])
 
@@ -203,8 +215,7 @@ def cmd_start(a):
         if code:
             return code
     if not notes_ignored(notes):
-        out("GITIGNORE", f"{notes} is not ignored by git: add `.claude/session-bridge-notes/` to .gitignore "
-                         "(ask the user first if .gitignore is tracked)")
+        out("EXCLUDED", exclude(notes))
     if not hooks_complete():
         out("HOOKS_MISSING", f"run `python3 -I {HERE}/bridge.py hooks install` (the user's go-ahead first)")
     mine = held(notes)
@@ -272,7 +283,7 @@ def cmd_doctor(a):
                        "ends the next turn (Stop hook); none yet is normal right after start"))
     checks.append(("sessions-cache", common.cached_sessions(notes) is not None,
                    "call List sessions (include_archived) once: the hook caches it"))
-    checks.append(("gitignore", notes_ignored(notes), "add .claude/session-bridge-notes/ to .gitignore"))
+    checks.append(("gitignore", notes_ignored(notes), f"python3 -I {HERE}/bridge.py start (adds it to .git/info/exclude)"))
     guards = os.environ.get("BRIDGE_GUARDS") == "warn" or os.path.exists(os.path.join(common.bridge_home(),
                                                                                        "guards-warn"))
     for name, ok, fix in checks:
