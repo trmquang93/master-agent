@@ -63,7 +63,7 @@ import focus  # noqa: E402
 import items  # noqa: E402
 
 POLL_MAX_AGE_S = 300
-NOTES_BODY_MAX = 120
+NOTES_BODY_MAX = common.NOTES_BODY_MAX
 SESSIONS_EVERY = 3  # part 2 (list_sessions) runs on every Nth sweep; the inbox watch covers the rest
 HERE = os.path.dirname(os.path.realpath(__file__))
 

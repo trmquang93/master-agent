@@ -14,6 +14,8 @@ import time
 
 HEARTBEAT_STALE_S = 25 * 60
 WATCH_STALE_S = 90  # the watch stamps its session more often than this while it is armed
+NOTES_BODY_MAX = 120  # lines of notes.md above its Log (and of kept rules) before it must be consolidated
+RULE_ENTRY = re.compile(r"^- (\d{4}-\d{2}-\d{2} \d{2}:\d{2} \[[^\]]*\] rule: .*)$")  # a memory.py add --kind rule line
 LEASE_S = 5 * 60  # how long an edit of notes.md may hold the memory lock
 
 

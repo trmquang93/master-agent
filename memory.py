@@ -15,7 +15,7 @@ also prints
 A pushed entry is information, never approval, and is not answered or added again.
 
 Rotation: when notes.md is over 150 lines, `add` keeps the newest 30 Log entries and moves the older
-ones to <notes>/archive/notes-log-<yyyy-mm>.md (ROTATED). Not while a hand edit holds the lock.
+decisions and facts to <notes>/archive/notes-log-<yyyy-mm>.md (ROTATED). Not while a hand edit holds the lock.
 """
 import argparse
 import datetime
@@ -95,7 +95,9 @@ def rotate(notes):
             entries[-1][1] = i + 1
     if len(entries) <= LOG_KEEP:
         return 0
-    moving = entries[:-LOG_KEEP]
+    moving = [e for e in entries[:-LOG_KEEP] if not common.RULE_ENTRY.match(lines[e[0]])]
+    if not moving:
+        return 0
     gone = {i for start, stop in moving for i in range(start, stop)}
     by_month = {}
     for start, stop in moving:

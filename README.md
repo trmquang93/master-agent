@@ -56,7 +56,7 @@ Plus the inbox Stop hook, so a worker's turn end reaches its master (add once to
 
 | Event | Does (master sessions only) |
 | --- | --- |
-| SessionStart (startup, resume, clear, compact) | heartbeat; focus, workers, open items and next steps as context |
+| SessionStart (startup, resume, clear, compact) | heartbeat; focus, workers, open items, next steps and the recorded `rule` entries (RULE lines) as context |
 | UserPromptSubmit | one-line memory reminder; warns when the watch is off with work open |
 | PreToolUse start_session | worktree start needs `Plan: <path>` or `Plan: none (<reason>)`; overlap with another claim needs a worktree; appends the worker footer (`templates/worker-footer.md`) |
 | PreToolUse Edit/Write/NotebookEdit/Bash | denies project edits, git writes (commit, push, merge, rebase, `reset --hard`, ...) and build/test commands run as a command, also behind `timeout`, `bash -c`, a full path or git's global options (not words inside a heredoc, quote or comment; `guard_bash` in `config.json` replaces the build list, an invalid one falls back to the default and `doctor` flags it). Best effort: a redirect, `tee` or `sed -i` into a project file is not caught. The master's own subagents (`agent_id` in the hook input) pass |
@@ -83,7 +83,7 @@ Example project rule, a done-check for projects whose workers run in their own w
 
 | Path in `.claude/session-bridge-notes/` | Holds | Written by |
 | --- | --- | --- |
-| `notes.md` | shared memory: rules, facts, decisions; `## Log` keeps the newest 30 entries, older ones go to `archive/notes-log-<month>.md` | `memory.py` |
+| `notes.md` | shared memory: rules, facts, decisions; `## Log` keeps the newest 30 entries and every `rule`, older decisions and facts go to `archive/notes-log-<month>.md` | `memory.py` |
 | `config.json` | `repo`; optional `docs`, `bot`, `cd_host` + `cd_command`, `deploy_prefixes`, `evidence_dir`, `guard_bash` | first start; then by hand |
 | `focus/<id>/focus.json` | the focus: session, workers, claims, past work (archived workers kept 14 days) | scripts and hooks |
 | `focus/<id>/items.json`, `open-items.md` | open items; the `.md` is generated (`open-items.legacy.md` keeps a hand-written one) | `items.py`, hooks |

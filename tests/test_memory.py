@@ -217,6 +217,15 @@ class RotateTest(MemoryCase):
         self.assertIn("entry 0\n", moved)
         self.assertEqual(moved.count("\n- "), 31)  # 61 entries, the newest 30 stay
 
+    def test_rotation_never_moves_a_rule_out_of_notes(self):
+        log = "- 2026-10-01 09:00 [main] rule: prices wait for the user\n  second line\n" + self.read("notes.md").split("## Log\n")[1]
+        self.write(self.top + "## Log\n" + log, "notes.md")
+        self.assertIn("ROTATED", self.memory("add", "--kind", "fact", "newest"))
+        text = self.notes_text()
+        self.assertIn("rule: prices wait for the user\n  second line\n", text)
+        self.assertNotIn("prices wait", self.read("archive", "notes-log-2026-11.md"))
+        self.assertFalse(os.path.exists(self.path("archive", "notes-log-2026-10.md")))
+
     def test_no_rotation_while_a_hand_edit_holds_the_lock(self):
         self.memory("lock")
         out = self.memory("add", "--kind", "fact", "during the edit")

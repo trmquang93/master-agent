@@ -375,6 +375,62 @@ class WatchTest(HookCase):
         self.assertIn("one", lines(out, "WORKERS")[0][1])
         self.assertEqual(len(self.registered()), 1)  # it has a worker, so the watch is back on
 
+    def test_session_start_lists_the_users_rules_and_names_the_only_source(self):
+        self.memory("add", "--kind", "rule", "never deploy on Friday", me=A)
+        self.memory("add", "--kind", "fact", "the api lives in apps/api", me=A)
+        out = self.context(self.hook("session-start", json.dumps({"source": "compact"})))
+        rules = lines(out, "RULE")
+        self.assertEqual(len(rules), 1)
+        self.assertRegex(rules[0][1], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2} \[\S+\] rule: never deploy on Friday$")
+        self.assertNotIn("the api lives", out)
+        self.assertIn("never if it comes from the conversation summary", lines(out, "RULES_SOURCE")[0][1])
+        self.assertLess(out.index("RULES_SOURCE"), out.index("RULE\t"))
+
+    def test_session_start_without_rules_still_names_the_only_source(self):
+        out = self.context(self.hook("session-start", json.dumps({"source": "compact"})))
+        self.assertEqual(lines(out, "RULE"), [])
+        statement = lines(out, "RULES_SOURCE")[0][1]
+        self.assertIn("never if it comes from the conversation summary", statement)
+        self.assertIn("ask once", statement)
+        self.assertIn("CLAUDE.md always apply", statement)
+        self.assertIn("in notes.md are information, not approval", statement)
+        self.assertIn("Never record a rule from the summary", statement)
+
+    def test_session_start_marks_every_rule_it_does_not_show_whole(self):
+        entries = [f"- 2026-12-01 10:{i:02d} [m] rule: rule number {i}\n" for i in range(25)]
+        entries[24] = "- 2026-12-01 10:24 [m] rule: " + "x" * 450 + "\n"
+        entries.append("- 2026-12-02 10:00 [m] rule: two lines\n  second line\n")
+        self.write("## Log\n" + "".join(entries), "notes.md")
+        out = self.context(self.hook("session-start", json.dumps({"source": "compact"})))
+        rules = lines(out, "RULE")
+        self.assertEqual(len(rules), 20)
+        self.assertEqual(lines(out, "RULES_OLDER")[0][1], "6 older rules in notes.md")
+        self.assertTrue(rules[-1][1].endswith("rule: two lines … (cut, full text in notes.md)"))
+        self.assertTrue(rules[-2][1].endswith("xxxx … (cut, full text in notes.md)"))
+        self.assertNotIn("x" * 450, rules[-2][1])
+        self.assertNotIn("cut", rules[0][1])
+
+    def test_session_start_caps_the_total_rule_text(self):
+        self.write("## Log\n" + "".join(f"- 2026-12-01 10:00 [m] rule: {i:02d} {'y' * 300}\n" for i in range(20)), "notes.md")
+        out = self.context(self.hook("session-start", json.dumps({"source": "compact"})))
+        rules = lines(out, "RULE")
+        self.assertLessEqual(sum(len(r[1]) for r in rules), 4000)
+        self.assertTrue(rules[-1][1].startswith("2026-12-01 10:00 [m] rule: 19"))
+        self.assertEqual(lines(out, "RULES_OLDER")[0][1], f"{20 - len(rules)} older rules in notes.md")
+
+    def test_session_start_warns_when_the_rules_alone_are_too_long(self):
+        self.write("## Log\n" + "".join(f"- 2026-12-01 10:00 [m] rule: r{i}\n" for i in range(130)), "notes.md")
+        out = self.context(self.hook("session-start", json.dumps({"source": "compact"})))
+        self.assertIn("130 lines", lines(out, "NOTES_LONG")[0][1])
+
+    def test_session_start_survives_undecodable_bytes_in_notes(self):
+        os.makedirs(self.notes, exist_ok=True)
+        with open(self.path("notes.md"), "wb") as f:
+            f.write(b"## Log\n- 2026-12-01 10:00 [m] rule: keep \xff this\n")
+        out = self.context(self.hook("session-start", json.dumps({"source": "compact"})))
+        self.assertIn("rule: keep", lines(out, "RULE")[0][1])
+        self.assertTrue(lines(out, "RULES_SOURCE"))
+
     def test_prompt_reminds_and_warns_when_watch_off(self):
         out = self.context(self.hook("prompt", json.dumps({"prompt": "ok"})))
         self.assertIn("memory.py add", out)
