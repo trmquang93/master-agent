@@ -58,6 +58,7 @@ Every new task starts with a planning session in the main checkout: its brief po
 - Read a worker's full latest turn (or its message to you) before relaying: per session `[title](#local_id)`, result first, verified or not. Never predict a running session's result; never poll.
 - A question from a worker is relayed to the user or answered from the brief, plan or code, never left silent.
 - Never claim "blocked" before a session tried; relay exact error text.
+- **Project done-checks.** Before relaying a worker's result or telling it to open a PR, run the checks `notes.md` lists for a finished worker (see `README.md` for an example). Read-only; never fix what one finds yourself: ask the session why.
 
 ## Acting on watch lines (judgment the `do` text cannot carry)
 | Line | Judgment |
