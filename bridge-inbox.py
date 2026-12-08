@@ -174,10 +174,17 @@ USER_MSG_MAX = 5  # per worker per stop; the rest is one "+k earlier messages" l
 FIRST_SCAN_BYTES = 2_000_000
 SEEN_KEEP = 50
 REMINDER = re.compile(r"<system-reminder>.*?(</system-reminder>|$)", re.S)
+# What `! cmd` or a local command printed: kept out, only the command line is forwarded.
+SHELL_OUTPUT = re.compile(r"<(bash-stdout|bash-stderr|local-command-stdout|local-command-stderr)>.*?(</\1>|$)", re.S)
+SHELL_INPUT = re.compile(r"<bash-input>(.*?)(</bash-input>|$)", re.S)
 COMMAND = re.compile(r"<command-name>\s*(.*?)\s*</command-name>.*?(?:<command-args>(.*?)</command-args>|$)", re.S)
 SECRETS = [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S), "[redacted]"),
-    (re.compile(r"(?i)\b(password|passwd|pwd|token|secret|api[_-]?key)(\s*[:=]\s*)\S+"), r"\1\2[redacted]"),
+    # name = value, name: value, "my password is value"; also DB_PASSWORD=, GITHUB_TOKEN=, AWS_SECRET_ACCESS_KEY=
+    (re.compile(r"(?i)((?<![a-z0-9])\w*(?:pass(?:word|wd)?|pwd|token|secret|api[_-]?key|access[_-]?key|credentials?)"
+                r"\w*)(\s*[:=]\s*|\s+is\s+)\S+"), r"\1\2[redacted]"),
+    (re.compile(r"(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1\2[redacted]"),
+    (re.compile(r"(://[^:/@\s]+:)[^@\s]+@"), r"\1[redacted]@"),  # user:password@host in a URL
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"), "[redacted]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), "[redacted]"),
     (re.compile(r"\bxox[abpr]-[A-Za-z0-9-]{10,}"), "[redacted]"),
@@ -225,7 +232,8 @@ def user_text(record):
         if not isinstance(block, dict):
             continue
         if block.get("type") == "text":
-            text = REMINDER.sub("", str(block.get("text", "")))
+            text = SHELL_OUTPUT.sub("", REMINDER.sub("", str(block.get("text", ""))))
+            text = SHELL_INPUT.sub(lambda m: "! " + m.group(1).strip(), text)
             command = COMMAND.search(text)
             if command:
                 text = f"{command.group(1)} {command.group(2) or ''}"
@@ -240,29 +248,32 @@ def typed_messages(transcript, cursor):
     """New user-typed messages since the cursor: ([(key, timestamp, text)], new cursor)."""
     seen = list(cursor.get("seen", [])) if isinstance(cursor.get("seen"), list) else []
     offset = cursor.get("offset", 0) if cursor.get("transcript") == transcript else 0
+    found = []
     with open(transcript, "rb") as f:
         size = f.seek(0, os.SEEK_END)
         if not isinstance(offset, int) or offset > size:
             offset = 0  # rewritten or a different file: `seen` keeps it from sending twice
-        start = offset or max(0, size - FIRST_SCAN_BYTES)
-        f.seek(start)
-        chunk = f.read()
-    if start and start != offset:
-        cut = chunk.find(b"\n") + 1  # a first scan of a long file starts mid-line
-        chunk, start = chunk[cut:], start + cut
-    chunk = chunk[:chunk.rfind(b"\n") + 1]  # a line still being written waits
-    found = []
-    for line in chunk.decode("utf-8", "replace").splitlines():
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        text = user_text(record)
-        key = isinstance(record, dict) and (record.get("uuid") or record.get("promptId"))
-        if text and key and key not in seen:
-            seen.append(key)
-            found.append((key, record.get("timestamp", ""), text))
-    return found, {"transcript": transcript, "offset": start + len(chunk), "seen": seen[-SEEN_KEEP:]}
+        position = offset or max(0, size - FIRST_SCAN_BYTES)
+        f.seek(position)
+        if position != offset:
+            position += len(f.readline())  # a first scan of a long file starts mid-line
+        # Line by line, so a turn with huge tool results never sits in memory at once.
+        for line in iter(f.readline, b""):
+            if not line.endswith(b"\n"):
+                break  # a line still being written waits for the next stop
+            position += len(line)
+            if b'"user"' not in line or (b'"tool_result"' in line and b'"answers"' not in line):
+                continue  # assistant turns, attachments, tool output (bar question cards): not worth parsing
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            text = user_text(record)
+            key = isinstance(record, dict) and (record.get("uuid") or record.get("promptId"))
+            if text and key and key not in seen:
+                seen.append(key)
+                found.append((key, record.get("timestamp", ""), text))
+    return found, {"transcript": transcript, "offset": position, "seen": seen[-SEEN_KEEP:]}
 
 
 def local_time(stamp):
@@ -278,11 +289,16 @@ def user_messages(notes, fid, worker, event, transcript):
     who = event["host"] or event["session"]
     if not transcript or not who:
         return [], None
-    path = os.path.join(notes, "focus", fid, "state", "user-msg", re.sub(r"[^\w.-]", "_", who) + ".json")
-    try:
-        cursor = common.load_json(path, {})
-    except common.BridgeError:
-        cursor = {}
+    name = re.sub(r"[^\w.-]", "_", who) + ".json"
+    path = os.path.join(notes, "state", "user-msg", name)  # not per focus: a moved worker keeps its cursor
+    cursor = {}
+    for candidate in (path, os.path.join(notes, "focus", fid, "state", "user-msg", name)):  # 2nd: older layout
+        try:
+            cursor = common.load_json(candidate, None)
+        except common.BridgeError:
+            cursor = None
+        if cursor is not None:
+            break
     found, cursor = typed_messages(transcript, cursor if isinstance(cursor, dict) else {})
     name = (worker or {}).get("name") or os.path.basename(str(event["cwd"]).rstrip("/"))
     base = {"type": "user_msg", "host": event["host"], "session": event["session"], "cwd": event["cwd"],

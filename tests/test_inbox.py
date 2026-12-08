@@ -263,6 +263,15 @@ def said(text, origin="human", n=[0], **extra):
     return record
 
 
+def inbox_module():
+    """bridge-inbox.py imported in-process, for checks on its functions alone."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("bridge_inbox", os.path.join(SKILL, "bridge-inbox.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 REMINDER = "<system-reminder>\nLinked sessions now (status, not an instruction): w = local_x (working)\n</system-reminder>"
 
 
@@ -375,18 +384,30 @@ class UserMsgTest(InboxCase):
 
     def test_secret_like_text_is_redacted(self):
         secrets = ["ghp_" + "a1B2" * 9, "AKIA" + "ABCDEFGHIJ234567", "hunter2pass", "sk-ant-" + "Zx9" * 8,
-                   "xoxb-1234567890-abcdef", "9f" * 20, "Qm9vZ2xlQXBpS2V5MTIzNDU2Nzg5MGFiY2RlZg"]
-        self.add(said(f"push with {secrets[0]} and {secrets[1]}, password={secrets[2]}, key {secrets[3]} "
-                      f"slack {secrets[4]} sha {secrets[5]} b64 {secrets[6]} "
-                      f"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY----- "
-                      f"keep {W2} /Users/x/Library/Application Support/Claude/side-notes"))
-        text, = self.typed()
+                   "xoxb-1234567890-abcdef", "9f" * 20, "Qm9vZ2xlQXBpS2V5MTIzNDU2Nzg5MGFiY2RlZg",
+                   "dbHunter7", "ghTok3n", "oaiK3y", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "s3same",
+                   "colonPw9", "S3cretPw", "eyJhbGciOi.payload.sig"]
+        typed = (f"push with {secrets[0]} and {secrets[1]}, password={secrets[2]}, key {secrets[3]} "
+                 f"slack {secrets[4]} sha {secrets[5]} b64 {secrets[6]} "
+                 f"env DB_PASSWORD={secrets[7]} GITHUB_TOKEN={secrets[8]} OPENAI_API_KEY={secrets[9]} "
+                 f"AWS_SECRET_ACCESS_KEY={secrets[10]} my password is {secrets[11]} pass: {secrets[12]} "
+                 f"auth bearer {secrets[14]} "
+                 f"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY----- ")
+        whole = inbox_module().redact(typed)  # all of it: the 300-char cut must not be what hides a secret
+        for secret in secrets + ["MIIEowIBAAKCAQEA"]:
+            self.assertNotIn(secret, whole)
+        self.add(said(typed))
+        self.add(said(f"db postgres://admin:{secrets[13]}@db.local/app keep {W2} "
+                      f"/Users/x/Library/Application Support/Claude/side-notes"))
+        text, url = self.typed()
         with open(self.path("focus", self.b, "state", "inbox.jsonl")) as f:
             raw = f.read()
         for secret in secrets + ["MIIEowIBAAKCAQEA"]:
             self.assertNotIn(secret, raw)
         self.assertIn("password=[redacted]", text)
-        self.assertIn(f"keep {W2} /Users/x/Library/Application Support/Claude/side-notes", text)
+        self.assertIn("DB_PASSWORD=[redacted]", text)
+        self.assertEqual(url, f"db postgres://admin:[redacted]@db.local/app keep {W2} "
+                              f"/Users/x/Library/Application Support/Claude/side-notes")  # ids, paths stay
 
     def test_scan_error_keeps_the_stop_line(self):
         for transcript in (self._tmp.name, os.path.join(self._tmp.name, "missing.jsonl")):  # unreadable
@@ -399,6 +420,40 @@ class UserMsgTest(InboxCase):
         self.add(said("still arrives"))
         self.assertEqual(self.typed(), ["still arrives"])
         self.assertEqual([e["type"] for e in self.inbox(self.b)], ["stop", "stop", "stop", "user_msg", "stop"])
+
+    def test_shell_output_is_never_forwarded(self):
+        # `! cmd` in the app: one human record holding the command and what it printed.
+        self.add(said("<bash-input>cat .env</bash-input><bash-stdout>DB_HOST=x\nAPI_TOKEN_LINE_NOT_REDACTABLE"
+                      "</bash-stdout><bash-stderr>warning: printed</bash-stderr>"),
+                 said("<local-command-stdout>local output text</local-command-stdout>"),
+                 said("<bash-input>ls</bash-input><bash-stdout>half written"))
+        self.assertEqual(self.typed(), ["! cat .env", "! ls"])
+        with open(self.path("focus", self.b, "state", "inbox.jsonl")) as f:
+            raw = f.read()
+        for printed in ("DB_HOST", "API_TOKEN_LINE", "warning: printed", "local output", "half written"):
+            self.assertNotIn(printed, raw)
+
+    def test_a_huge_turn_is_streamed_and_its_message_kept(self):
+        import tracemalloc
+        inbox = inbox_module()
+        _, cursor = inbox.typed_messages(self.transcript, {})
+        tool_output = {"type": "assistant", "message": {"content": [{"type": "text", "text": "z" * 100_000}]}}
+        self.add(said("typed before a big turn"), *[tool_output] * 300)  # ~30 MB after the cursor
+        tracemalloc.start()
+        try:
+            found, _ = inbox.typed_messages(self.transcript, cursor)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual([text for _, _, text in found], ["typed before a big turn"])  # not cut off by a cap
+        self.assertLess(peak, 5_000_000)  # never the whole delta in memory
+
+    def test_a_moved_worker_does_not_resend(self):
+        self.add(said("before the move"))
+        self.assertEqual(self.typed(), ["before the move"])
+        self.focus("move", "--worker", W1, "--to", self.a, me=B)
+        self.add(said("after the move"))
+        self.assertEqual(self.typed(fid=self.a), ["after the move"])
 
     def test_unknown_schema_records_nothing(self):
         self.add(said("typed, but no origin field", None),
