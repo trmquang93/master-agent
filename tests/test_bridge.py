@@ -5,6 +5,7 @@ import subprocess
 import unittest
 
 from helpers import A, W1, ProjectCase, lines
+import focus  # noqa: E402 (helpers puts the skill on sys.path)
 from test_hooks import HookCase, listed, row
 
 
@@ -64,6 +65,19 @@ class LifeCycleTest(HookCase):
         self.bridge("hooks", "install")
         self.assertNotIn("hooks", {l[1] for l in lines(self.bridge("doctor", "--notes", self.notes), "FIX")})
         self.assertEqual(lines(out, "GUARDS")[0][1], "deny")
+        self.assertNotIn("guard_bash", fixes)
+        self.write(json.dumps({"repo": self.repo, "guard_bash": ["(unclosed"]}), "config.json")
+        self.assertIn("guard_bash", {l[1] for l in lines(self.bridge("doctor", "--notes", self.notes), "FIX")})
+
+    def test_rendered_open_items_without_items_json_count_no_worker_rows(self):
+        fid = lines(self.bridge("start", "--notes", self.notes, "--title", "web", "--new"), "CREATED")[0][1]
+        self.focus("own", "--worker", W1)
+        self.bridge("start", "--notes", self.notes)  # renders the worker row
+        folder = os.path.join(self.notes, "focus", fid)
+        os.remove(os.path.join(folder, "items.json"))
+        with open(os.path.join(folder, "open-items.md")) as f:
+            self.assertIn(W1, f.read())
+        self.assertEqual(focus.open_items(self.notes, fid), 0)
 
     def test_footer_matches_what_the_hook_appends(self):
         fid = lines(self.bridge("start", "--notes", self.notes, "--title", "web", "--new"), "CREATED")[0][1]

@@ -52,14 +52,14 @@ Plus the inbox Stop hook, so a worker's turn end reaches its master (add once to
 { "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "python3 -I ~/.claude/skills/master-agent/bridge-inbox.py hook" } ] } ] } }
 ```
 
-`hooks install` adds separate, tagged entries to `~/.claude/settings.json` (a backup goes to `~/.claude/session-bridge/settings-backup-*.json` first; your other hooks are untouched; `hooks uninstall` removes only ours, byte for byte).
+`hooks install` adds separate, tagged entries to `~/.claude/settings.json` (a backup goes to `~/.claude/session-bridge/settings-backup-*.json` first; your other hooks are untouched). It refuses a `--skill-dir` without `bridge-hook.py` (default: the folder `bridge.py` was run from), and each hook command exits 0 when the script is gone, so a moved or unmounted skill folder never blocks a session. `hooks uninstall` removes only ours: byte for byte the pre-install file when nothing else changed it since, else only our entries and the containers install created. A write aborts when the file changed while it ran.
 
 | Event | Does (master sessions only) |
 | --- | --- |
 | SessionStart (startup, resume, clear, compact) | heartbeat; focus, workers, open items and next steps as context |
 | UserPromptSubmit | one-line memory reminder; warns when the watch is off with work open |
 | PreToolUse start_session | worktree start needs `Plan: <path>` or `Plan: none (<reason>)`; overlap with another claim needs a worktree; appends the worker footer (`templates/worker-footer.md`) |
-| PreToolUse Edit/Write/NotebookEdit/Bash | denies project edits, `git commit`/`git push` and build/test commands run as a command (not words inside a heredoc, quote or comment; `guard_bash` in `config.json` replaces the build list) |
+| PreToolUse Edit/Write/NotebookEdit/Bash | denies project edits, git writes (commit, push, merge, rebase, `reset --hard`, ...) and build/test commands run as a command, also behind `timeout`, `bash -c`, a full path or git's global options (not words inside a heredoc, quote or comment; `guard_bash` in `config.json` replaces the build list, an invalid one falls back to the default and `doctor` flags it). Best effort: a redirect, `tee` or `sed -i` into a project file is not caught. The master's own subagents (`agent_id` in the hook input) pass |
 | PostToolUse start/list/get/archive_session | owns started workers, caches the session list, prunes archived workers, records branch/worktree/PR, prints `READ` lines |
 | Stop (`asyncRewake`) | background waiter: drains the inbox, runs the sweep every 10 min, wakes the idle master with what to act on |
 

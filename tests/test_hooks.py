@@ -159,6 +159,7 @@ class InstallerTest(HookCase):
             "Stop": [{"hooks": [{"type": "command", "command": "python3 -I ~/x/bridge-inbox.py hook"}]}],
             "SessionStart": [{"matcher": "", "hooks": [{"type": "command", "command": "date.py"}]}],
             "Notification": [{"hooks": [{"type": "command", "command": "cc-status"}]}],
+            "PreCompact": [],
         },
         "model": "opus",
     }
@@ -166,7 +167,8 @@ class InstallerTest(HookCase):
     def setUp(self):
         super().setUp()
         self.settings = os.path.join(self._tmp.name, "settings.json")
-        self.original = json.dumps(self.FOREIGN, indent=2, ensure_ascii=False) + "\n"
+        # hand-formatted, not what install writes: 4-space indent, no trailing newline
+        self.original = json.dumps(self.FOREIGN, indent=4, ensure_ascii=False)
         with open(self.settings, "w") as f:
             f.write(self.original)
 
@@ -194,6 +196,51 @@ class InstallerTest(HookCase):
         self.assertEqual(len(ours), 5)
         self.assertTrue(all(g.get("matcher") != "*" for g in ours))
         self.assertIn("INSTALLED", self.bridge("hooks", "status").splitlines()[0])
+
+    def test_uninstall_after_other_edits_keeps_containers_it_did_not_create(self):
+        for before in ({"hooks": {}}, {"hooks": {"PreToolUse": []}}, {"hooks": {"Notification": []}}):
+            with open(self.settings, "w") as f:
+                f.write(json.dumps(before))
+            self.bridge("hooks", "install")
+            now = json.loads(self.current())
+            now["model"] = "opus"  # someone else changed the file meanwhile: no exact restore
+            with open(self.settings, "w") as f:
+                f.write(json.dumps(now))
+            self.bridge("hooks", "uninstall")
+            self.assertEqual(json.loads(self.current()), {**before, "model": "opus"}, before)
+
+    def test_missing_settings_file_comes_back_missing(self):
+        os.remove(self.settings)
+        self.bridge("hooks", "install")
+        self.assertIn("bridge-hook.py", self.current())
+        self.bridge("hooks", "uninstall")
+        self.assertFalse(os.path.exists(self.settings))
+
+    def test_backups_in_the_same_second_never_overwrite(self):
+        first = lines(self.bridge("hooks", "install"), "BACKUP")[0][1]
+        second = lines(self.bridge("hooks", "uninstall"), "BACKUP")[0][1]
+        self.assertNotEqual(first, second)
+        with open(first) as f:
+            self.assertEqual(f.read(), self.original)
+        self.assertEqual(self.current(), self.original)
+
+    def test_install_refuses_a_skill_dir_without_the_hook(self):
+        out = self.bridge("hooks", "install", "--skill-dir", os.path.join(self._tmp.name, "gone"), ok=False)
+        self.assertIn("--skill-dir", out)
+        self.assertEqual(self.current(), self.original)
+
+    def test_hook_command_is_quoted_and_a_moved_skill_never_blocks(self):
+        skill = os.path.join(self._tmp.name, "my skills", "master-agent")
+        os.makedirs(skill)
+        with open(os.path.join(skill, "bridge-hook.py"), "w") as f:
+            f.write("import sys; print('ran', sys.argv[1])")
+        self.bridge("hooks", "install", "--skill-dir", skill)
+        command = json.loads(self.current())["hooks"]["UserPromptSubmit"][-1]["hooks"][0]["command"]
+        r = subprocess.run(["sh", "-c", command], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "ran prompt"))
+        os.rename(skill, skill + "-moved")
+        r = subprocess.run(["sh", "-c", command], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
 
     def test_install_twice_adds_once(self):
         self.bridge("hooks", "install")
@@ -371,6 +418,38 @@ class GuardTest(HookCase):
         self.assertIn("never edit", out["permissionDecisionReason"])
         for allowed in (os.path.join(self.notes, "notes.md"), "/tmp/scratch.txt"):
             self.assertEqual(self.decision(pre("Write", {"file_path": allowed})), {}, allowed)
+
+    def test_stale_master_index_passes_edit_and_bash(self):
+        self.focus("attach", self.fid, "--force", me=B)  # A's index entry stays, A no longer holds the focus
+        for payload in (pre("Edit", {"file_path": os.path.join(self.repo, "app.swift")}),
+                        pre("Bash", {"command": "xcodebuild test"}), pre("Bash", {"command": "git commit -m x"})):
+            r = self.hook("pre-tool", payload, me=A)
+            self.assertEqual((r.returncode, r.stdout), (0, ""), payload)
+
+    def test_masters_own_subagent_passes_edit_and_bash(self):
+        for tool, given in (("Edit", {"file_path": os.path.join(self.repo, "app.swift")}),
+                            ("Bash", {"command": "npm test"})):
+            payload = json.loads(pre(tool, given))
+            payload.update(agent_id="a1b2", agent_type="general-purpose")
+            self.assertEqual(self.decision(json.dumps(payload)), {}, tool)
+
+    def test_bash_guard_sees_through_wrappers_paths_and_git_options(self):
+        for command in ("git --no-pager commit -m x", "/usr/bin/git commit -m x", "git -C app --no-pager push",
+                        "git --git-dir .git push", "bash -c \"git push\"", "sh -c 'cd app && make'",
+                        "/bin/zsh -lc 'npm test'", "timeout 600 xcodebuild test", "timeout -s KILL 5m cargo test",
+                        "{ make; }", "git merge main", "git reset --hard origin/main", "git rebase main",
+                        "./gradlew test", "/opt/homebrew/bin/pytest -q"):
+            out = self.decision(pre("Bash", {"command": command}))
+            self.assertEqual(out.get("permissionDecision"), "deny", command)
+        for command in ("git --no-pager log -3", "git reset HEAD file", "bash -c 'git status'", "timeout 5 ls",
+                        "/usr/bin/git diff", "git -C app fetch"):
+            self.assertEqual(self.decision(pre("Bash", {"command": command})), {}, command)
+
+    def test_invalid_guard_bash_config_falls_back_to_the_default_list(self):
+        for bad in (["(unclosed"], "make", [1]):
+            self.write(json.dumps({"repo": self.repo, "guard_bash": bad}), "config.json")
+            out = self.decision(pre("Bash", {"command": "npm test"}))
+            self.assertEqual(out.get("permissionDecision"), "deny", bad)
 
     def test_worker_edit_untouched(self):
         r = self.hook("pre-tool", pre("Edit", {"file_path": os.path.join(self.repo, "app.swift")}), me=W1)

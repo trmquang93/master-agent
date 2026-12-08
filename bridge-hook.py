@@ -4,7 +4,9 @@
 Usage (installed by `bridge.py hooks install`): bridge-hook.py <event>, the hook JSON on stdin.
   session-start   SessionStart: heartbeat, then the focus state and the next steps as context
   prompt          UserPromptSubmit: a stale-watch warning and a one-line memory reminder
-  pre-tool        PreToolUse: guards (start_session brief, master edits, git commit/push, builds)
+  pre-tool        PreToolUse: guards (start_session brief, master edits, git writes, builds). Best effort:
+                  they catch the usual forms, not every way a shell can write a file or run a tool.
+                  The master's own subagents (`agent_id` in the input) pass the edit and bash guards.
   post-tool       PostToolUse: start_session -> own the worker; list_sessions -> cache, prune,
                   record PRs and worktrees, READ lines; get_session -> worktree, branch, PR;
                   archive_session -> retire the worker and its claims
@@ -420,7 +422,8 @@ def prompt(payload):
 # -- pre-tool: guards ----------------------------------------------------------------
 FOOTER_MARK = "<!-- master-agent worker footer -->"
 PLAN_LINE = re.compile(r"^\s*Plan:\s*(.+?)\s*$", re.M)
-GIT_WRITE = r"git(\s+-[cC]\s+\S+)*\s+(commit|push)\b"
+GIT_WRITE = (r"git(?:\s+(?:-[cC]\s+\S+|--(?:git-dir|work-tree|namespace|exec-path|config-env)\s+\S+|--\S+|-[a-zA-Z]+))*"
+             r"\s+(commit|push|merge|rebase|cherry-pick|revert|am|reset\s+(?:\S+\s+)*--hard)\b")
 BUILD_TEST = [r"xcodebuild\b", r"swift\s+(build|test)\b", r"(npm|pnpm|yarn|bun)\s+(run\s+)?(build|test)\b",
               r"(npx\s+)?(jest|vitest|playwright|pytest)\b", r"python3?\s+(-\S+\s+)*-m\s+(pytest|unittest)\b",
               r"(\./)?gradlew?\b", r"make\b", r"(cargo|go)\s+(build|test)\b", r"flutter\s+(build|test)\b",
@@ -428,7 +431,10 @@ BUILD_TEST = [r"xcodebuild\b", r"swift\s+(build|test)\b", r"(npm|pnpm|yarn|bun)\
 HEREDOC = re.compile(r"<<(-?)\s*(?:'([^']*)'|\"([^\"]*)\"|\\?([A-Za-z_][\w.-]*))")
 # What may stand before the real command of a simple command: VAR=x, wrappers, shell keywords.
 COMMAND_PREFIX = re.compile(r"(?:\w+=\S*\s+|(?:sudo|env|command|exec|time|nohup|nice|xargs)\s+(?:-[ugUhpCDRT]\s+\S+\s+|-\S+\s+)*"
-                            r"|(?:if|then|do|else|elif|while|until|!)\s+)+")
+                            r"|timeout\s+(?:-[ks]\s+\S+\s+|-\S+\s+)*\S+\s+"
+                            r"|(?:if|then|do|else|elif|while|until|!|\{)\s+)+")
+COMMAND_PATH = re.compile(r"[^\s'\"]*/(?=[^\s/])")  # /usr/bin/git -> git
+SHELL_C = re.compile(r"(?:ba|z|da|k)?sh\s+(?:-\w+\s+)*-\w*c\s+(?:'([^']*)'|\"((?:[^\"\\]|\\.)*)\")")
 
 
 def guard_route():
@@ -532,19 +538,37 @@ def command_starts(command):
     return starts
 
 
-def guard_bash(given):
-    command = given.get("command") or ""
+def build_patterns():
+    """config.json `guard_bash` replaces the default list; a list that is not valid falls back to the default."""
     config = common.load_json(os.path.join(NOTES, "config.json"), {}) or {}
-    builds = config.get("guard_bash", BUILD_TEST)
+    patterns = config.get("guard_bash", BUILD_TEST)
+    try:
+        if not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
+            raise TypeError
+        return [re.compile(p) for p in patterns]
+    except (re.error, TypeError):
+        return [re.compile(p) for p in BUILD_TEST]
+
+
+def guard_bash(given, depth=0):
+    command = given.get("command") or ""
+    builds = build_patterns()
     for start in command_starts(command):
         rest = command[start:]
         prefix = COMMAND_PREFIX.match(rest)
         rest = rest[prefix.end():] if prefix else rest
+        path = COMMAND_PATH.match(rest)
+        rest = rest[path.end():] if path else rest
+        inner = SHELL_C.match(rest)
+        if inner and depth < 3:  # bash -c "git push": the quoted text is the command
+            found = guard_bash({"command": inner.group(1) if inner.group(1) is not None else inner.group(2)}, depth + 1)
+            if found:
+                return found
         if re.match(GIT_WRITE, rest):
             return ("Master sessions never commit or push. Relay it to the owning session (the user must have "
                     "asked for it). " + guard_route())
         for pattern in builds:
-            if re.match(pattern, rest):
+            if pattern.match(rest):
                 return ("Master sessions never build or run tests: that is the worker's job, with evidence back. "
                         "Message the owning session. " + guard_route())
     return None
@@ -621,10 +645,13 @@ def pre_tool(payload):
     updated = None
     if tool == TOOLS["start"]:
         reason, updated = guard_start(payload)
-    elif tool in ("Edit", "Write", "NotebookEdit"):
-        reason = guard_edit(given)
-    elif tool == "Bash":
-        reason = guard_bash(given)
+    elif tool in ("Edit", "Write", "NotebookEdit", "Bash"):
+        if payload.get("agent_id"):  # the master's own subagent (an Away-mode job, an audit): its work, not the master's
+            return None
+        with my_focus() as (_, mine):
+            if not mine:  # a stale index entry (taken over with attach --force): not a master any more
+                return None
+        reason = guard_bash(given) if tool == "Bash" else guard_edit(given)
     else:
         return None
     out = {"hookEventName": "PreToolUse"}
