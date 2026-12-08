@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -199,6 +201,129 @@ class WatchTest(InboxCase):
         self.assertEqual((stopped[2], stopped[4]), (W1, "second"))
         self.assertEqual(self.watch(), "")  # the offset moved
 
+    def item_rows(self, who=B):
+        return lines(self.tool("items.py", "list", "--notes", self.notes, me=who), "ITEM")
+
+    def pause(self, text, ts=None):
+        """The worker stops with `text` (at `ts`, local ISO, when given) and the watch reads it."""
+        ts = ts or time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        event = {"type": "stop", "ts": ts, "session": "cli-1", "host": W1, "cwd": self.repo, "text": text}
+        with open(self.path("focus", self.fid, "state", "inbox.jsonl"), "a") as f:
+            f.write(json.dumps(event) + "\n")
+        return self.watch()
+
+    def paused_worker(self):
+        a, b = self.two()
+        self.fid = b
+        self.focus("own", "--worker", W1, me=B)
+
+    def test_usage_limit_stop_is_paused_with_a_wait_item_due_at_the_reset(self):
+        self.paused_worker()
+        out = self.pause("Claude AI usage limit reached. Try again at 2031-05-06T15:30.")
+        paused, = lines(out, "PAUSED")
+        self.assertEqual((paused[2], paused[3]), (W1, "2031-05-06 15:30"))
+        self.assertEqual(lines(out, "STOPPED"), [])
+        item, = self.item_rows()
+        self.assertEqual(item[2:5], ["wait", "2031-05-06 15:30", W1])
+        self.assertIn("PAUSED", item[5])
+
+    def test_the_do_hint_for_a_pause_says_keep_the_session(self):
+        import bridge_common
+        hinted = bridge_common.with_do(["PAUSED\twt\tsid\t?\tYou've hit your limit"])
+        self.assertEqual(len(hinted), 2)
+        self.assertTrue(hinted[1].startswith("do PAUSED:"))
+        self.assertIn("never start a replacement", hinted[1])
+        self.assertIn("If your usage limit has reset, continue from where you stopped", hinted[1])
+
+    def test_reset_shapes_are_parsed_from_when_the_worker_stopped(self):
+        self.paused_worker()
+        shapes = (
+            ("You've hit your limit \u00b7 resets 3pm (Asia/Saigon)", "2031-05-06T14:50:00+0700", "2031-05-06 15:00"),
+            ("You've hit your limit \u00b7 resets 3pm (Asia/Saigon)", "2031-05-06T15:05:00+0700", "2031-05-07 15:00"),
+            ("Weekly limit reached \u2219 resets Dec 12, 3pm (Asia/Saigon)", "2031-05-06T15:05:00+0700", "2031-12-12 15:00"),
+            ("5-hour limit reached \u2219 resets at 15:00 (UTC)", "2031-05-06T10:00:00+0000", "2031-05-06 15:00"),
+        )
+        for text, stopped, due in shapes:
+            with self.subTest(text=text, stopped=stopped):
+                zone = text.rsplit("(", 1)[1].rstrip(")")
+                expected = self.in_local(due, zone)
+                self.pause(text, ts=stopped)
+                self.assertEqual(self.item_rows()[0][3], expected)
+        reset = 1765000000
+        self.pause(f"Claude AI usage limit reached|{reset}")
+        self.assertEqual(self.item_rows()[0][3], time.strftime("%Y-%m-%d %H:%M", time.localtime(reset)))
+
+    def in_local(self, due, zone):
+        import datetime
+        import zoneinfo
+        moment = datetime.datetime.strptime(due, "%Y-%m-%d %H:%M").replace(tzinfo=zoneinfo.ZoneInfo(zone))
+        return moment.astimezone().strftime("%Y-%m-%d %H:%M")
+
+    def test_no_reset_time_is_15_minutes_from_now(self):
+        self.paused_worker()
+        paused, = lines(self.pause("API Error: 429 rate limited, please wait"), "PAUSED")
+        self.assertEqual(paused[3], "?")
+        stamp = lambda seconds: time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + seconds))
+        self.assertTrue(stamp(840) <= self.item_rows()[0][3] <= stamp(960), self.item_rows())
+
+    def test_repeat_pause_replaces_the_item_so_its_due_fires_again(self):
+        self.paused_worker()
+        self.pause("Claude AI usage limit reached. Try again at 2031-05-06 15:00")
+        first, = self.item_rows()
+        self.pause("You've hit your limit \u00b7 resets at 2031-05-06 18:00")
+        second, = self.item_rows()
+        self.assertEqual(second[3], "2031-05-06 18:00")
+        self.assertNotEqual(first[1], second[1])
+
+    def test_a_report_that_mentions_a_limit_is_a_plain_stop(self):
+        self.paused_worker()
+        for text in ("Done. Added rate limit to /login; PR #12 open, CI green.",
+                     "Tests pass; the quota limit reached message resets at midnight in the fixture.",
+                     "Fixed the usage limit banner. API Error: 429 is now handled."):
+            with self.subTest(text=text):
+                out = self.pause(text)
+                self.assertEqual(lines(out, "PAUSED"), [])
+                self.assertEqual(len(lines(out, "STOPPED")), 1)
+        self.assertEqual(self.item_rows(), [])
+
+    def test_a_stuck_lock_gives_up_quickly_instead_of_stalling_the_watch(self):
+        import fcntl
+        import items
+        from bridge_common import BridgeError
+        self.paused_worker()
+        os.makedirs(self.path("state"), exist_ok=True)
+        with open(self.path("state", "focus.lock"), "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            started = time.time()
+            with self.assertRaises(BridgeError):
+                items.record_pause(self.notes, self.fid, W1, "2031-05-06 15:00")
+            event = {"type": "stop", "ts": "2031-05-06T15:00:00+0000", "session": "cli-1", "host": W1,
+                     "cwd": self.repo, "text": "You've hit your limit"}
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                self.inbox_module().print_events(json.dumps(event) + "\n", self.path("focus", self.fid, "state"))
+        self.assertLess(time.time() - started, 10)
+        self.assertEqual(self.item_rows(), [])
+        self.assertEqual(lines(printed.getvalue(), "PAUSED"), [])
+        self.assertEqual(len(lines(printed.getvalue(), "STOPPED")), 1)
+
+    def inbox_module(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("bridge_inbox", os.path.join(SKILL, "bridge-inbox.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_a_pause_never_hides_an_earlier_report_of_the_same_session(self):
+        self.paused_worker()
+        for text in ("PR #12 is open and CI is green.", "You've hit your limit"):
+            self.stop(W1, text=text)
+        out = self.watch()
+        order = [l[0] for l in lines(out, "STOPPED") + lines(out, "PAUSED")]
+        self.assertEqual(order, ["STOPPED", "PAUSED"])
+        self.assertIn("PR #12", lines(out, "STOPPED")[0][4])
+        self.assertTrue(out.index("STOPPED") < out.index("PAUSED"))
+
     def test_unowned_events_are_labelled(self):
         a, b = self.two()
         self.stop(USER)
@@ -246,6 +371,67 @@ class WatchTest(InboxCase):
         self.memory("add", "--kind", "fact", "live", me=A)
         self.assertIn("live", p.stdout.readline())
         self.assertLess(time.time() - started, 15)
+
+
+class StopFailureTest(InboxCase):
+    def failure(self, who, payload=None, raw=None):
+        data = payload if payload is not None else {"session_id": "cli-1", "cwd": self.repo,
+                                                    "hook_event_name": "StopFailure"}
+        return self.run_script("bridge-hook.py", ["stop-failure"], me=who, stdin=raw if raw is not None
+                               else json.dumps(data))
+
+    def watch(self):
+        return self.inbox_tool("watch", "--once", me=B, extra_env=FAST)
+
+    def items(self):
+        return lines(self.tool("items.py", "list", "--notes", self.notes, me=B), "ITEM")
+
+    def setUp(self):
+        super().setUp()
+        self.a, self.b = self.two()
+        self.focus("own", "--worker", W1, me=B)
+
+    def test_a_worker_failure_is_a_pause_with_the_reset_from_any_text_field(self):
+        r = self.failure(W1, {"session_id": "cli-1", "cwd": self.repo, "hook_event_name": "StopFailure",
+                              "error": "rate_limit", "error_details": {"message": "resets at 2031-05-06 15:00"}})
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        paused, = lines(self.watch(), "PAUSED")
+        self.assertEqual((paused[2], paused[3]), (W1, "2031-05-06 15:00"))
+        item, = self.items()
+        self.assertEqual(item[2:5], ["wait", "2031-05-06 15:00", W1])
+
+    def test_a_failure_without_a_reset_is_due_in_one_hour(self):
+        self.failure(W1)
+        paused, = lines(self.watch(), "PAUSED")
+        self.assertEqual(paused[3], "?")
+        self.assertEqual(len(self.items()), 1)
+
+    def test_a_session_no_master_owns_and_garbage_do_nothing(self):
+        for who, raw in ((USER, None), (W1, "not json"), (W1, "[]"), (W1, "{}"), (W1, '{"cwd": 3}')):
+            r = self.failure(who, raw=raw)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertEqual(self.inbox(self.b), [])
+        self.assertEqual(self.inbox(self.a), [])
+        self.assertEqual(self.watch(), "")
+
+    def test_stop_and_stop_failure_of_one_turn_make_one_item(self):
+        self.stop(W1, text="You've hit your limit")
+        self.failure(W1)
+        self.stop(W1, text="You've hit your limit")
+        self.assertEqual(len(lines(self.watch(), "PAUSED")), 1)
+        self.watch()
+        self.assertEqual(len(self.items()), 1)
+        first = self.items()[0][1]
+        self.failure(W1)
+        self.watch()
+        self.assertEqual([i[1] for i in self.items()], [first])
+
+    def test_off_switch_silences_it(self):
+        self.failure(W1)
+        self.assertEqual(self.inbox(self.b)[0]["limit"], True)
+        self.tool("bridge-hook.py", "stop-failure", me=W1, stdin=json.dumps({"session_id": "x", "cwd": self.repo}),
+                  extra_env={"BRIDGE_HOOKS": "off"})
+        self.assertEqual(len(self.inbox(self.b)), 1)
 
 
 class QuietTest(InboxCase):

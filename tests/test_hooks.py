@@ -193,7 +193,9 @@ class InstallerTest(HookCase):
         self.assertEqual({k: v for k, v in now.items() if k != "hooks"},
                          {k: v for k, v in self.FOREIGN.items() if k != "hooks"})
         ours = [g for groups in now["hooks"].values() for g in groups if "bridge-hook.py" in json.dumps(g)]
-        self.assertEqual(len(ours), 5)
+        self.assertEqual(len(ours), 6)
+        failure, = [g for g in ours if "stop-failure" in json.dumps(g)]
+        self.assertEqual(failure["matcher"], "rate_limit|billing_error")
         self.assertTrue(all(g.get("matcher") != "*" for g in ours))
         self.assertIn("INSTALLED", self.bridge("hooks", "status").splitlines()[0])
 

@@ -12,6 +12,7 @@ Commands (all take [--notes N]; the session must hold a focus)
   list                 ITEM <id> <kind> <due or -> <session or -> <text>
   render               rewrite open-items.md (creates items.json; from then on the hooks re-render)
 
+A worker that stops on a usage limit gets a wait item with --due at the reset time (watch: PAUSED).
 The sweep prints DUE <id> once its due time passes, and STALE_ITEM <id> once its session is archived.
 """
 import argparse
@@ -127,6 +128,33 @@ def cmd_add(a, notes, mine):
     data["items"].append(item)
     save(notes, mine["id"], data)
     out("ITEM", item["id"], item["kind"], item["due"] or "-", item["session"] or "-", text)
+
+
+def same_pause(item, due):
+    """The item was made seconds ago for (about) the same due: the second hook of one limit stop."""
+    if common.age_seconds(item["since"]) > 120:
+        return False
+    fmt = "%Y-%m-%d %H:%M"
+    gap = datetime.datetime.strptime(due, fmt) - datetime.datetime.strptime(item["due"], fmt)
+    return abs(gap.total_seconds()) <= 600
+
+
+def record_pause(notes, fid, session, due):
+    """The wait item of a worker paused on a usage limit, due at `due`. A repeat pause replaces the old
+    item with a new one: the sweep prints DUE once per item id, so a moved due needs a new id."""
+    text = f"PAUSED on a usage limit: tell worker {session} to continue once it has reset"
+    with common.locked(os.path.join(notes, "state", "focus.lock"), timeout=2):
+        data = load(notes, fid)
+        old = [i for i in data["items"] if i["kind"] == "wait" and i.get("session") == session
+               and i["text"].startswith("PAUSED")]
+        if old and same_pause(old[0], due):
+            return  # the Stop and the StopFailure hook of one turn: one item
+        data["items"] = [i for i in data["items"] if i not in old]
+        data["items"].append({"id": f"i{data['next']}", "kind": "wait", "text": text, "session": session,
+                              "since": common.now_iso(), "due": due})
+        data["next"] += 1
+        save(notes, fid, data)
+        render(notes, focus.load_all(notes)[fid])
 
 
 def cmd_done(a, notes, mine):

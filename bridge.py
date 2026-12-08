@@ -46,6 +46,7 @@ ENTRIES = (
     ("PreToolUse", "mcp__ccd_session__start_session|Edit|Write|NotebookEdit|Bash", "pre-tool", {"timeout": 5}),
     ("PostToolUse", SESSION_TOOLS, "post-tool", {"timeout": 10}),
     ("Stop", None, "wait", {"asyncRewake": True, "timeout": 86400}),
+    ("StopFailure", "rate_limit|billing_error", "stop-failure", {"timeout": 15}),
 )
 
 

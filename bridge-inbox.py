@@ -8,6 +8,8 @@ its master. A session that no focus owns goes to the duty focus. Master sessions
 
 Commands (the focus is the one this session holds)
   hook                        Stop hook entry (JSON on stdin). Always exits 0, prints nothing.
+                              (StopFailure with matcher rate_limit|billing_error runs the same code as
+                              `bridge-hook.py stop-failure`: a limit stop of an owned worker only.)
   register --notes N          Add this focus to the registry (repo from <notes>/config.json).
   unregister --notes N        This focus stops watching and gives up the duty.
   unregister --notes N --legacy
@@ -20,6 +22,8 @@ Commands (the focus is the one this session holds)
                               it runs sweep.py itself and prints what the sweep printed, nothing when
                               there is no change, so a quiet project costs the master no turn.
                               MEMORY from kind text | STOPPED|UNOWNED worktree session time text
+                              | PAUSED worktree session reset-or-? text (a usage-limit stop; also adds a
+                              wait item due at the reset, else in 15 minutes)
                               | the sweep's ACTION lines, SESSIONS, QUIET (only with SESSIONS)
                               Ends with ERROR TAKEN_OVER when another session takes the focus.
   quiet yes|no --notes N      Sweep bookkeeping. `yes` when the sweep printed QUIET and reports.py
@@ -34,6 +38,7 @@ Hook in ~/.claude/settings.json:
     "command": "python3 -I ~/.claude/skills/master-agent/bridge-inbox.py hook"}]}]
 """
 import argparse
+import datetime
 import json
 import os
 import subprocess
@@ -45,6 +50,7 @@ sys.dont_write_bytecode = True  # keep the skill folder clean
 try:
     import bridge_common as common  # noqa: E402
     import focus  # noqa: E402
+    import items  # noqa: E402
 except Exception:
     if sys.argv[1:2] == ["hook"]:
         sys.exit(0)  # a broken install must never get in a session's way
@@ -142,7 +148,7 @@ def owner_by_worktree(records, cwd):
     return None
 
 
-def route(notes, repo, root, ids, event):
+def route(notes, repo, root, ids, event, owned_only=False):
     """Drop the event into the inbox of the one focus of this project that should see it."""
     records = focus.load_all(notes)
     host = event["host"]
@@ -153,14 +159,41 @@ def route(notes, repo, root, ids, event):
     owner = focus.owner_of(records, host) if host else None
     fid = owner["id"] if owner else owner_by_worktree(records, event["cwd"])
     kind = "stop"
-    if not fid and root == repo:
+    if not fid and root == repo and not owned_only:
         fid, kind = focus.duty_focus(records), "unowned"
     if fid:
         common.append_line(os.path.join(notes, "focus", fid, "state", "inbox.jsonl"), {"type": kind, **event})
 
 
-def cmd_hook():
+FAILURE_SKIP_KEYS = {"session_id", "transcript_path", "cwd", "hook_event_name", "permission_mode"}
+
+
+def failure_text(data):
+    """The readable strings of a StopFailure payload (its fields beyond the common ones are not
+    documented, so every string value counts), one line."""
+    found = []
+
+    def walk(value, depth):
+        if isinstance(value, str):
+            found.append(value)
+        elif depth < 3 and isinstance(value, dict):
+            for key, inner in value.items():
+                if key not in FAILURE_SKIP_KEYS:
+                    walk(inner, depth + 1)
+        elif depth < 3 and isinstance(value, list):
+            for inner in value:
+                walk(inner, depth + 1)
+
+    walk(data, 0)
+    return one_line(" ".join(found)) or "usage limit (StopFailure hook, no text)"
+
+
+def cmd_hook(failure=False):
+    """Stop hook; with failure=True the StopFailure hook (matcher rate_limit|billing_error): the same
+    inbox line for a worker of a registered master, marked as a limit stop, and nothing for anyone else."""
     data = json.load(sys.stdin)
+    if not isinstance(data, dict) or (failure and not data.get("session_id")):
+        return
     bridges = load_registry()
     if not bridges:
         return
@@ -171,19 +204,21 @@ def cmd_hook():
     text = one_line(data.get("last_assistant_message")) or (last_text(transcript) if transcript else "")
     event = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "session": sid,
              "host": os.environ.get("CLAUDE_CODE_HOST_SESSION_ID", ""), "cwd": cwd, "text": text}
+    if failure:
+        event.update(text=failure_text(data), limit=True)
     root = repo_root(cwd)
     projects = {}
     for entry in bridges:
         try:
             if entry.get("focus"):
                 projects[entry["notes"]] = os.path.realpath(entry["repo"])
-            elif os.path.realpath(entry["repo"]) == root and entry.get("session") not in ids:
+            elif not failure and os.path.realpath(entry["repo"]) == root and entry.get("session") not in ids:
                 common.append_line(os.path.join(entry["notes"], "state", "inbox.jsonl"), event)
         except Exception:
             pass
     for notes, repo in projects.items():
         try:  # one broken project must not silence the others
-            route(notes, repo, root, ids, event)
+            route(notes, repo, root, ids, event, owned_only=failure)
         except Exception:
             pass
 
@@ -250,21 +285,60 @@ def read_offset(path):
         return 0  # nothing read yet: events from before the first watch count
 
 
-def print_events(chunk):
+def stopped_at(event):
+    """The moment the worker stopped, from the event's own stamp (now when it has none)."""
+    try:
+        return datetime.datetime.strptime(event.get("ts", ""), "%Y-%m-%dT%H:%M:%S%z")
+    except ValueError:
+        return datetime.datetime.now().astimezone()
+
+
+def pause_due(event):
+    """(due string for items.py, reset to show): the parsed reset time, else 15 minutes from now."""
+    reset = common.parse_reset(event["text"], stopped_at(event))
+    if reset:
+        due = reset.strftime("%Y-%m-%d %H:%M")
+        return due, due
+    later = datetime.datetime.now() + datetime.timedelta(minutes=common.PAUSE_DEFAULT_MINUTES)
+    return later.strftime("%Y-%m-%d %H:%M"), "?"
+
+
+def is_limit_stop(event):
+    return event.get("type") != "unowned" and bool(event.get("limit") or common.is_usage_limit(event.get("text")))
+
+
+def print_events(chunk, state):
+    """`state` is <notes>/focus/<id>/state, the folder of the inbox being drained. A session that
+    stopped twice prints its last stop; a pause never hides an earlier normal stop, which prints first."""
     stopped = {}
+    earlier = []
     for line in chunk.splitlines():
         try:
             event = json.loads(line)
             if event.get("type") == "memory":
                 out("MEMORY", event.get("from", ""), event.get("kind", ""), one_line(event.get("text"), 2000))
             else:
-                stopped[event.get("host") or event.get("session") or event.get("cwd")] = event
+                key = event.get("host") or event.get("session") or event.get("cwd")
+                before = stopped.get(key)
+                if before and is_limit_stop(event) and not is_limit_stop(before):
+                    earlier.append(before)
+                stopped[key] = event
         except (ValueError, AttributeError):
             continue
-    for event in stopped.values():
+    for event in earlier + list(stopped.values()):
+        worktree = os.path.basename(str(event.get("cwd", "?")).rstrip("/"))
+        if is_limit_stop(event):
+            due, shown = pause_due(event)
+            fid = os.path.basename(os.path.dirname(state))
+            notes = os.path.dirname(os.path.dirname(os.path.dirname(state)))
+            try:
+                items.record_pause(notes, fid, event.get("host") or event.get("session", ""), due)
+                out("PAUSED", worktree, event.get("host", ""), shown, event["text"])
+                continue
+            except Exception:
+                pass  # no item, no PAUSED: the master sees the plain STOPPED
         out("UNOWNED" if event.get("type") == "unowned" else "STOPPED",
-            os.path.basename(str(event.get("cwd", "?")).rstrip("/")), event.get("host", ""),
-            event.get("ts", ""), event.get("text", ""))
+            worktree, event.get("host", ""), event.get("ts", ""), event.get("text", ""))
 
 
 def drain(inbox, offset_path, quiet_s):
@@ -289,7 +363,7 @@ def drain(inbox, offset_path, quiet_s):
     chunk = chunk[:chunk.rfind(b"\n") + 1]  # a line still being written waits
     if not chunk:
         return
-    print_events(chunk.decode("utf-8", "replace"))
+    print_events(chunk.decode("utf-8", "replace"), os.path.dirname(inbox))
     with open(offset_path, "w") as f:
         f.write(str(offset + len(chunk)))
 

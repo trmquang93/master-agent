@@ -10,6 +10,8 @@ Usage (installed by `bridge.py hooks install`): bridge-hook.py <event>, the hook
   post-tool       PostToolUse: start_session -> own the worker; list_sessions -> cache, prune,
                   record PRs and worktrees, READ lines; get_session -> worktree, branch, PR;
                   archive_session -> retire the worker and its claims
+  stop-failure    StopFailure (rate_limit|billing_error): runs in WORKER sessions too; writes the inbox line
+                  of a limit stop (the watch prints PAUSED) for a worker of a registered master, else nothing
   wait            Stop with asyncRewake: background waiter; exits 2 with the lines to act on
                   (wakes the idle master), 0 when there is nothing to watch
 
@@ -38,6 +40,27 @@ def master_notes():
         return None
     return notes if isinstance(notes, str) and notes else None
 
+
+def stop_failure():
+    """StopFailure runs in a worker, so it passes Gate 1 by registry (in bridge-inbox.py), not by masters.json."""
+    if os.environ.get("BRIDGE_HOOKS") == "off" or os.path.exists(os.path.join(HOME, "hooks-off")):
+        return
+    here = os.path.dirname(os.path.realpath(__file__))
+    sys.path.insert(0, here)
+    sys.dont_write_bytecode = True
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("bridge_inbox", os.path.join(here, "bridge-inbox.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.cmd_hook(failure=True)
+
+
+if sys.argv[1:2] == ["stop-failure"]:
+    try:
+        stop_failure()
+    except BaseException:  # silent and fast, whatever the payload or the install looks like
+        pass
+    sys.exit(0)
 
 NOTES = master_notes()
 if not NOTES:
