@@ -67,7 +67,7 @@ Plus the inbox Stop hook, so a worker's turn end reaches its master (add once to
 
 The inbox Stop hook (`bridge-inbox.py hook`) runs after **every** session, appends one line to a local inbox file when the session belongs to a registered master, and always exits 0. No hook makes network calls.
 
-For a worker a focus owns, the same hook also forwards what **you typed in that worker's own chat** (and question cards you answered there), so the master sees it as `USER_MSG <worker> <session> <time> <text>` before the worker's `STOPPED` line. It reads only transcript records the app marks `turnOrigin: human` since the last stop: briefs, master and peer messages, notifications, compaction summaries and interrupts are left out, and app reminders are stripped. Each message is cut to 300 characters, at most 5 per stop, with best-effort redaction of secret-looking text (keys, tokens, `password=…`, long hex or base64 runs). Sessions no focus owns, duty-focus strays and masters record nothing.
+For a worker a focus owns, the same hook also forwards what **you typed in that worker's own chat** (and question cards you answered there), so the master sees it as `USER_MSG <worker> <session> <time> <text>` before the worker's `STOPPED` line. It reads only transcript records the app marks `turnOrigin: human` since the last stop: briefs, master and peer messages, notifications, compaction summaries, interrupts and the output of `!` shell commands are left out (only `! <command>` is forwarded), and app reminders are stripped. Each message is cut to 300 characters, at most 5 per stop, with best-effort redaction of secret-looking text (keys, tokens, `password=…`, long hex or base64 runs). Sessions no focus owns, duty-focus strays and masters record nothing.
 
 ## Use
 
