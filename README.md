@@ -67,6 +67,8 @@ Plus the inbox Stop hook, so a worker's turn end reaches its master (add once to
 
 The inbox Stop hook (`bridge-inbox.py hook`) runs after **every** session, appends one line to a local inbox file when the session belongs to a registered master, and always exits 0. No hook makes network calls.
 
+For a worker a focus owns, the same hook also forwards what **you typed in that worker's own chat** (and question cards you answered there), so the master sees it as `USER_MSG <worker> <session> <time> <text>` before the worker's `STOPPED` line. It reads only transcript records the app marks `turnOrigin: human` since the last stop: briefs, master and peer messages, notifications, compaction summaries and interrupts are left out, and app reminders are stripped. Each message is cut to 300 characters, at most 5 per stop, with best-effort redaction of secret-looking text (keys, tokens, `password=…`, long hex or base64 runs). Sessions no focus owns, duty-focus strays and masters record nothing.
+
 ## Use
 
 Say "act as the master agent" (or run `/master-agent`) in a session. It runs `bridge.py start`, reads the notes, and from then on starts planning sessions for new tasks and relays between you and its workers. `bridge.py stop` ends it; `bridge.py doctor` checks every moving part.
@@ -101,6 +103,7 @@ Example project rule, a done-check for projects whose workers run in their own w
 | `ERROR NOT_ATTACHED: not a notes folder` | run `bridge.py start` from inside the project, or pass `--notes <project>/.claude/session-bridge-notes` (absolute; the only form a new notes folder is created at) |
 | `NEED_SESSIONS` | call List sessions once: the hook caches it |
 | Auto mode: "a hook changed this call's input" on a start | expected once per start (the footer was added): resend the call with exactly the input it quotes |
+| `USER_MSG` missing | `bridge.py doctor`; the worker must be owned (`focus.py own`) and the text typed in its chat by you: a message sent by a session is never a `USER_MSG`. It arrives at that worker's next turn end |
 | Watch silent | `bridge.py doctor` (watch, waiter); in a harness without async Stop hooks run `bridge-inbox.py watch` as a background process |
 
 ## Away mode
