@@ -58,9 +58,11 @@ Plus the inbox Stop hook, so a worker's turn end reaches its master (add once to
 | --- | --- |
 | SessionStart (startup, resume, clear, compact) | heartbeat; focus, workers, open items and next steps as context |
 | UserPromptSubmit | one-line memory reminder; warns when the watch is off with work open |
-| PreToolUse start_session | worktree start needs `Plan: <path>` or `Plan: none (<reason>)`; overlap with another claim needs a worktree; appends the worker footer (`templates/worker-footer.md`) |
+| PreToolUse start_session | worktree start needs `Plan: <path>` of a plan approved with `plan.py` and unchanged since (sha256), or `Plan: none (<reason>)`; a shared-checkout start that looks like planning (`PLANNING ONLY`, a `Plan:` title, a `-plan` name) needs `Plan output: <path>` or `Plan output: none (<reason>)`; overlap with another claim needs a worktree; appends the worker footer (`templates/worker-footer.md`) |
+| PreToolUse archive_session/delete_session | denies archiving or deleting a planning session of this focus while its plan is `open` or `revising`: approve it (`plan.py approve <sid>`) or drop it with the user's reason (`plan.py drop <sid> --reason …`). `stop_session` and the sidebar are not gated |
 | PreToolUse Edit/Write/NotebookEdit/Bash | denies project edits, git writes (commit, push, merge, rebase, `reset --hard`, ...) and build/test commands run as a command, also behind `timeout`, `bash -c`, a full path or git's global options (not words inside a heredoc, quote or comment; `guard_bash` in `config.json` replaces the build list, an invalid one falls back to the default and `doctor` flags it). Best effort: a redirect, `tee` or `sed -i` into a project file is not caught. The master's own subagents (`agent_id` in the hook input) pass |
-| PostToolUse start/list/get/archive_session | owns started workers, caches the session list, prunes archived workers, records branch/worktree/PR, prints `READ` lines |
+| PostToolUse start/list/get/archive_session | owns started workers (a brief with `Plan output: <path>` marks a planning session: `PLAN_OPEN`), caches the session list, prunes archived workers, records branch/worktree/PR, prints `READ` lines |
+| PostToolUse SendMessage/send_message | a message to a planning session (the user's answers) sets its plan to `revising`: `plan.py approve` waits until the plan file is newer (`--as-is "<why>"` when the answers did not change it) |
 | Stop (`asyncRewake`) | background waiter: drains the inbox, runs the sweep every 10 min, wakes the idle master with what to act on |
 
 **Isolation.** The hooks run for every session, but act only for a session listed in `~/.claude/session-bridge/masters.json` that still holds its focus (`bridge.py start` adds it, `bridge.py stop` removes it). Every other session: exit 0, no output, no file read beyond that index (~25 ms). Off switches: `BRIDGE_HOOKS=off`, or the file `~/.claude/session-bridge/hooks-off`. Guards deny by default; `BRIDGE_GUARDS=warn` or the file `~/.claude/session-bridge/guards-warn` turns them into warnings.
@@ -90,6 +92,7 @@ Example project rule, a done-check for projects whose workers run in their own w
 | `focus/<id>/focus.json` | the focus: session, workers, claims, past work (archived workers kept 14 days) | scripts and hooks |
 | `focus/<id>/items.json`, `open-items.md` | open items; the `.md` is generated (`open-items.legacy.md` keeps a hand-written one) | `items.py`, hooks |
 | `focus/<id>/briefs/`, `agents/` | briefs and plans; worker question files | master, workers |
+| `focus/<id>/plans.json` | per plan file: planning worker, state (`open`, `revising`, `approved`, `dropped`), sha256 at approval; approved and dropped entries kept 60 days. SessionStart and each prompt list the pending ones as `PLAN_PENDING` | `plan.py`, hooks |
 | `state/sessions.json` | session list cache (fresh 10 min) | PostToolUse hook |
 
 `bridge.py start` adds the folder to `.git/info/exclude` when git does not ignore it yet (no `.git` in the project: it says `EXCLUDE_SKIPPED` and writes nothing). A project without git still works: pass `--notes <project>/.claude/session-bridge-notes`, the only path form `start` creates.
@@ -104,6 +107,8 @@ Example project rule, a done-check for projects whose workers run in their own w
 | `NEED_SESSIONS` | call List sessions once: the hook caches it |
 | Auto mode: "a hook changed this call's input" on a start | expected once per start (the footer was added): resend the call with exactly the input it quotes |
 | `USER_MSG` missing | `bridge.py doctor`; the worker must be owned (`focus.py own`) and the text typed in its chat by you: a message sent by a session is never a `USER_MSG`. It arrives at that worker's next turn end |
+| Archive denied: "is a planning session and its plan … is not approved yet" | the user approved it: `plan.py approve <sid>`; refused with "not rewritten since the answers" means the planning session has not rewritten the plan after the relayed answers (have it do so, or `--as-is "<why>"`); the user dropped it: `plan.py drop <sid> --reason "<their words>"` |
+| `Plan:` start denied: "no approval recorded" or "plan changed after approval" | `plan.py approve --path <file>` (hand-written plan) or approve again after showing the user the new version |
 | Watch silent | `bridge.py doctor` (watch, waiter); in a harness without async Stop hooks run `bridge-inbox.py watch` as a background process |
 
 ## Away mode
