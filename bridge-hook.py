@@ -4,12 +4,14 @@
 Usage (installed by `bridge.py hooks install`): bridge-hook.py <event>, the hook JSON on stdin.
   session-start   SessionStart: heartbeat, then the focus state and the next steps as context
   prompt          UserPromptSubmit: a stale-watch warning and a one-line memory reminder
-  pre-tool        PreToolUse: guards (start_session brief, master edits, git writes, builds). Best effort:
+  pre-tool        PreToolUse: guards (start_session brief, master edits, git writes, builds; archive or delete of
+                  a planning session whose plan is not approved). Best effort:
                   they catch the usual forms, not every way a shell can write a file or run a tool.
                   The master's own subagents (`agent_id` in the input) pass the edit and bash guards.
   post-tool       PostToolUse: start_session -> own the worker; list_sessions -> cache, prune,
                   record PRs and worktrees, READ lines; get_session -> worktree, branch, PR;
-                  archive_session -> retire the worker and its claims
+                  archive_session -> retire the worker and its claims; a brief with `Plan output: <path>` marks
+                  a planning session (plan.py); SendMessage/send_message to it -> its plan is `revising`
   wait            Stop with asyncRewake: background waiter; exits 2 with the lines to act on
                   (wakes the idle master), 0 when there is nothing to watch
 
@@ -56,6 +58,7 @@ sys.dont_write_bytecode = True
 import bridge_common as common  # noqa: E402
 import focus  # noqa: E402
 import items  # noqa: E402
+import plan  # noqa: E402
 import reports  # noqa: E402
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -70,7 +73,12 @@ TOOLS = {
     "list": "mcp__ccd_session_mgmt__list_sessions",
     "get": "mcp__ccd_session_mgmt__get_session",
     "archive": "mcp__ccd_session_mgmt__archive_session",
+    "delete": "mcp__ccd_session_mgmt__delete_session",
+    "send": "SendMessage",
+    "send_old": "mcp__ccd_session_mgmt__send_message",
 }
+PLAN_OUTPUT = re.compile(r"^\s*Plan output:\s*(.+?)\s*$", re.M)
+NONE_REASON = re.compile(r"none\s*\(.*\S.*\)", re.I)  # `none (reason)`, then anything: a full stop, a note
 
 
 # -- helpers -------------------------------------------------------------------
@@ -162,11 +170,17 @@ def after_start(payload):
         for claim in mine["claims"]:  # claimed by name before the session existed
             if name and claim["name"] == name and not claim["worker"]:
                 claim["worker"] = sid
+        output = plan_output(given)
+        if output:
+            worker["plan"] = output
+            plan.register(NOTES, mine["id"], output, sid, name)
         inbox = inbox_module()
         if not registered(inbox, mine["id"]):
             register(inbox, mine)  # back on: there is work again
         save(mine)
         lines = [f"OWNED\t{sid}\t{name}\t(recorded by the hook: no focus.py own needed)"]
+        if output:
+            lines.append(f"PLAN_OPEN\t{sid}\t{name}\t{output}")
         if new:
             lines += quietly(focus.deliver_early_stop, NOTES, records, mine, sid)
     return lines
@@ -218,8 +232,36 @@ def after_archive(payload):
     return [f"REMOVED\t{sid}\t{worker['name']}\t(archived: worker and claims released by the hook)"]
 
 
+def plan_output(given):
+    """The absolute plan path of a `Plan output: <path>` brief line; None for none or no line."""
+    found = PLAN_OUTPUT.search(given.get("prompt") or "")
+    if not found or re.match(r"none\b", found.group(1), re.I):
+        return None
+    return plan.resolve(NOTES, found.group(1))
+
+
+def send_target(mine, target):
+    """My worker a message goes to: by session id, or by name (the app may add `-<n>` or ` [ref]`)."""
+    target = re.sub(r"\s*\[[^\]]*\]$", "", (target or "").strip())
+    for worker in mine["workers"]:
+        name = worker.get("name") or ""
+        if worker["id"] == target or (name and re.fullmatch(re.escape(name) + r"(-\d+)?", target)):
+            return worker
+    return None
+
+
+def after_send(payload):
+    """Bookkeeping only: answers relayed to a planning session mean its plan must be rewritten."""
+    given = payload.get("tool_input") or {}
+    with my_focus() as (records, mine):
+        worker = send_target(mine, given.get("to") or given.get("session_id")) if mine else None
+        if worker and worker.get("plan"):
+            plan.relayed(NOTES, mine["id"], worker["plan"])
+    return []
+
+
 AFTER = {TOOLS["start"]: after_start, TOOLS["list"]: after_list, TOOLS["get"]: after_get,
-         TOOLS["archive"]: after_archive}
+         TOOLS["archive"]: after_archive, TOOLS["send"]: after_send, TOOLS["send_old"]: after_send}
 
 
 def post_tool(payload):
@@ -397,14 +439,21 @@ def session_start(payload):
         watch = "on (re-armed by the Stop hook at every turn end)" if registered(inbox, mine["id"]) else "off"
         names = ", ".join(w["name"] or w["id"] for w in mine["workers"]) or "none"
         fid = mine["id"]
+        waiting = plan_pending(mine)
     lines = [f"MASTER\tYou are the master-agent session of focus {fid} (\"{mine['title']}\"), notes {NOTES}. "
              "Follow the master-agent skill.",
              f"WORKERS\t{len(mine['workers'])}: {names}",
              f"OPEN_ITEMS\t{focus.open_items(NOTES, fid)} in {NOTES}/focus/{fid}/open-items.md",
              f"WATCH\t{watch}",
              f"NEXT\tread {NOTES}/notes.md (top) and the open items; after a restart run "
-             f"`python3 -I {HERE}/sweep.py --notes {NOTES} --all` once"]
+             f"`python3 -I {HERE}/sweep.py --notes {NOTES} --all` once"] + waiting
     return context("SessionStart", lines)
+
+
+def plan_pending(mine):
+    """PLAN_PENDING name path state, per plan of my focus the owner has not approved or dropped yet."""
+    return [f"PLAN_PENDING\t{e.get('name') or e.get('worker') or '-'}\t{path}\t{e['state']}"
+            for path, e in plan.pending(NOTES, mine["id"])]
 
 
 def prompt(payload):
@@ -416,6 +465,7 @@ def prompt(payload):
                  "an answer to an open item -> close it."]
         if has_work(mine) and not registered(inbox, mine["id"]):
             lines.append(f"WATCH_OFF with open work: run `python3 -I {HERE}/bridge.py start`")
+        lines += plan_pending(mine)
     return context("UserPromptSubmit", lines)
 
 
@@ -583,16 +633,45 @@ def plan_problem(given, cwd):
         return ("Implementation starts follow a plan. Add a line `Plan: <path to the confirmed plan>` to the brief, "
                 "or `Plan: none (<reason>)` when the user waived it or the change is trivial.")
     value = found.group(1)
-    if re.match(r"none\s*\(.*\S.*\)", value, re.I):  # `none (reason)`, then anything: a full stop, a note
+    if NONE_REASON.match(value):
         return None
     if re.match(r"none\b", value, re.I):
         return f"`Plan: {value}`: put the reason in parentheses, `Plan: none (<reason>)`, or point it at the confirmed plan."
-    path = os.path.expanduser(value.strip("`'\""))
-    if not os.path.isabs(path):
-        path = os.path.join(cwd or common.ensure_config(NOTES)["repo"], path)
-    if os.path.isfile(path):
+    path = plan.resolve(NOTES, value, cwd)
+    if not os.path.isfile(path):
+        return f"`Plan: {value}`: no such file. Point it at the confirmed plan, or write `Plan: none (<reason>)`."
+    _, entry = plan.lookup(NOTES, path)
+    if not entry:
+        return (f"`Plan: {value}`: no approval recorded for {path}. On the owner's ok run "
+                f"`plan.py approve --path {path}`, then start again.")
+    state = entry.get("state")
+    if state == "approved" and entry.get("sha") == plan.sha(path):
         return None
-    return f"`Plan: {value}`: no such file. Point it at the confirmed plan, or write `Plan: none (<reason>)`."
+    if state == "approved":
+        return (f"`Plan: {value}`: plan changed after approval. Show the owner the new version, then on their ok "
+                f"`plan.py approve {entry.get('worker') or '--path ' + path}` again.")
+    if state == "dropped":
+        return f"`Plan: {value}`: that plan was dropped ({entry.get('reason') or 'no reason'})."
+    return (f"`Plan: {value}`: not approved yet (state `{state}`). On the owner's ok run "
+            f"`plan.py approve {entry.get('worker') or '--path ' + path}`.")
+
+
+def planning_nudge(given):
+    """A shared-checkout start that looks like planning needs the `Plan output:` marker (or `none (<reason>)`)."""
+    if given.get("use_worktree"):
+        return None
+    found = PLAN_OUTPUT.search(given["prompt"])
+    if found:
+        value = found.group(1)
+        if re.match(r"none\b", value, re.I) and not NONE_REASON.match(value):
+            return f"`Plan output: {value}`: put the reason in parentheses, `Plan output: none (<reason>)`."
+        return None
+    title, name = given.get("title") or "", given.get("name") or ""
+    if (re.search(r"\bPLAN(NING)? ONLY\b", given["prompt"], re.I) or re.match(r"Plan[: ]", title)
+            or name.endswith("-plan")):
+        return ("Planning session? Add a brief line `Plan output: <path of the plan file it writes>` (the hooks then "
+                "keep it until the owner approves). Not one: `Plan output: none (<reason>)`.")
+    return None
 
 
 def overlap_problem(given, records, mine):
@@ -630,7 +709,8 @@ def guard_start(payload):
     with my_focus() as (records, mine):
         if not mine:
             return None, None
-        problem = plan_problem(given, payload.get("cwd")) or overlap_problem(given, records, mine)
+        problem = (plan_problem(given, payload.get("cwd")) or planning_nudge(given)
+                   or overlap_problem(given, records, mine))
         if problem:
             return problem, None
         if FOOTER_MARK in given["prompt"]:
@@ -639,12 +719,29 @@ def guard_start(payload):
         return None, given
 
 
+def guard_archive(payload):
+    """Archive or delete of my planning session before its plan is approved or dropped."""
+    given = payload.get("tool_input") or {}
+    ids = given.get("session_ids") if payload.get("tool_name") == TOOLS["delete"] else [given.get("session_id")]
+    with my_focus() as (records, mine):
+        if not mine or not isinstance(ids, list):
+            return None
+        for sid in ids:
+            worker = worker_of(mine, sid)
+            problem = plan.gate_problem(NOTES, mine["id"], worker) if worker else None
+            if problem:
+                return problem
+    return None
+
+
 def pre_tool(payload):
     tool = payload.get("tool_name")
     given = payload.get("tool_input") or {}
     updated = None
     if tool == TOOLS["start"]:
         reason, updated = guard_start(payload)
+    elif tool in (TOOLS["archive"], TOOLS["delete"]):
+        reason = guard_archive(payload)
     elif tool in ("Edit", "Write", "NotebookEdit", "Bash"):
         if payload.get("agent_id"):  # the master's own subagent (an Away-mode job, an audit): its work, not the master's
             return None
@@ -670,7 +767,7 @@ def pre_tool(payload):
 def context(event, lines):
     if not lines:
         return None
-    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": "\n".join(lines)}}
+    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": "\n".join(common.with_do(lines))}}
 
 
 HANDLERS = {"pre-tool": pre_tool, "post-tool": post_tool, "wait": wait, "session-start": session_start, "prompt": prompt}

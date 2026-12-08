@@ -38,12 +38,14 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 TAG = "bridge-hook.py"
 DEFAULT_SKILL_DIR = os.path.dirname(os.path.abspath(__file__))  # the path it was run by (a symlink stays one)
 SESSION_TOOLS = ("mcp__ccd_session__start_session|mcp__ccd_session_mgmt__list_sessions"
-                 "|mcp__ccd_session_mgmt__get_session|mcp__ccd_session_mgmt__archive_session")
+                 "|mcp__ccd_session_mgmt__get_session|mcp__ccd_session_mgmt__archive_session"
+                 "|SendMessage|mcp__ccd_session_mgmt__send_message")
 # (event, matcher, hook argument, extra fields). Exact tool names only, never `*`.
 ENTRIES = (
     ("SessionStart", "startup|resume|clear|compact", "session-start", {"timeout": 10}),
     ("UserPromptSubmit", None, "prompt", {"timeout": 5}),
-    ("PreToolUse", "mcp__ccd_session__start_session|Edit|Write|NotebookEdit|Bash", "pre-tool", {"timeout": 5}),
+    ("PreToolUse", "mcp__ccd_session__start_session|mcp__ccd_session_mgmt__archive_session"
+                   "|mcp__ccd_session_mgmt__delete_session|Edit|Write|NotebookEdit|Bash", "pre-tool", {"timeout": 5}),
     ("PostToolUse", SESSION_TOOLS, "post-tool", {"timeout": 10}),
     ("Stop", None, "wait", {"asyncRewake": True, "timeout": 86400}),
 )
@@ -231,23 +233,30 @@ def cmd_uninstall(a):
 
 
 def installed_args(data):
+    """(event, matcher, hook argument) of our entries: an install from an older version has other matchers."""
     found = set()
     for event, groups in (data.get("hooks") or {}).items():
         for group in groups if isinstance(groups, list) else []:
             for hook in group.get("hooks", []) if isinstance(group, dict) else []:
                 if is_ours(hook):
-                    found.add((event, str(hook["command"]).rsplit(" ", 1)[-1]))  # the event argument
+                    found.add((event, group.get("matcher") or "", str(hook["command"]).rsplit(" ", 1)[-1]))
     return found
+
+
+def needed():
+    return {(event, matcher or "", arg) for event, matcher, arg, _ in ENTRIES}
 
 
 def cmd_status(a):
     data, _ = read_settings(settings_path())
     found = installed_args(data)
-    need = {(event, arg) for event, _, arg, _ in ENTRIES}
+    need = needed()
     state = "INSTALLED" if need <= found else "PARTIAL" if found else "NOT_INSTALLED"
     out(state, settings_path())
-    for event, arg in sorted(need):
-        out("HOOK", event, arg, "yes" if (event, arg) in found else "no")
+    present = {(event, arg) for event, _, arg in found}
+    for event, matcher, arg in sorted(need):
+        ok = "yes" if (event, matcher, arg) in found else "stale (run hooks install)" if (event, arg) in present else "no"
+        out("HOOK", event, arg, ok)
 
 
 # -- master life cycle ----------------------------------------------------------
@@ -356,7 +365,7 @@ def hooks_complete():
         data, _ = read_settings(settings_path())
     except common.BridgeError:
         return False
-    return {(event, arg) for event, _, arg, _ in ENTRIES} <= installed_args(data)
+    return needed() <= installed_args(data)
 
 
 def guard_bash_ok(patterns):
