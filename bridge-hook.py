@@ -47,6 +47,7 @@ import contextlib  # noqa: E402
 import importlib.util  # noqa: E402
 import io  # noqa: E402
 import re  # noqa: E402
+import shlex  # noqa: E402
 import signal  # noqa: E402
 import subprocess  # noqa: E402
 import time  # noqa: E402
@@ -619,7 +620,7 @@ def footer(mine, name):
     with open(os.path.join(HERE, "templates", "worker-footer.md"), encoding="utf-8") as f:
         text = f.read()
     agents = os.path.join(NOTES, "focus", mine["id"], "agents", f"{slug(name)}.md")
-    return text.replace("{master}", HOST).replace("{agents}", agents).rstrip()
+    return text.replace("{master}", HOST).replace("{agents}", agents).replace("{skill}", shlex.quote(HERE)).rstrip()
 
 
 def guard_start(payload):

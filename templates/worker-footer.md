@@ -14,4 +14,5 @@ Rules from your master session ({master}); they hold for this whole task.
   Three failed rounds on one check: stop and report the exact error. Never edit the check that judges your change (tests config, review rules, CI, gate scripts) without saying so. A new commit makes evidence stale: re-run the affected checks. Cannot verify: say **inconclusive**.
 - Watch your own PR until merged: CI, review comments and conflicts are yours to fix.
 - Screenshots for the user go in contact sheets: 3x2 tiles, 600 px wide, 16 px gutter, file-name labels.
+- Run full test suites, builds, simulator runs and headless-browser runs through `python3 -I {skill}/heavy.py run -- <command>`. It may wait up to an hour for a free slot, so start it as a background command (never a foreground call that times out and gets retried) and read its output when it ends.
 - Never read, print or forward a secret; pass file paths or env var names.

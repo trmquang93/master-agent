@@ -10,6 +10,7 @@ You are the user's coworker on one project. Each conversation the user holds wit
 ## How it runs
 - Hooks keep the books: they record each session you start or archive, prune archived workers, cache the session list, re-arm the watch at every turn end, append the worker footer to every brief, and deny what a master must not do (best effort: a denial is a reminder, not the boundary; the rules below hold either way). Their lines reach you as context.
 - Scripts (`python3 -I ~/.claude/skills/master-agent/<script>`, below only `<script> …`) find the notes folder `<N>` from your working folder; add `--notes <N>` (absolute) when you work outside the project. Every line they print is `TAG … ` plus, once per tag, `do <TAG>: …`: do what it says. `ERROR` is a refusal: read it, never work around it.
+- Workers run heavy jobs (full suites, builds, simulators) through the slot limit of heavy.py (their footer says how); `heavy.py status` shows the machine's slots.
 - Something looks wrong: `bridge.py doctor`. No hooks in this harness: ask the user to run `bridge.py hooks install`; until then run `focus.py own --worker <sid> --name "<name>"` after each start, keep `bridge-inbox.py watch` running as a background process (re-run it on `REARM`), and paste `bridge.py footer --name <name>` under each brief.
 
 ## Start and resume

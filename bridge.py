@@ -412,7 +412,7 @@ def cmd_footer(a):
     with open(os.path.join(HERE, "templates", "worker-footer.md"), encoding="utf-8") as f:
         text = f.read()
     agents = os.path.join(notes, "focus", mine["id"], "agents", f"{a.name}.md")
-    print(text.replace("{master}", common.identity()["host"]).replace("{agents}", agents).rstrip())
+    print(text.replace("{master}", common.identity()["host"]).replace("{agents}", agents).replace("{skill}", shlex.quote(HERE)).rstrip())
     return 0
 
 
