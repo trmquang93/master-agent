@@ -32,6 +32,7 @@ class ProjectCase(unittest.TestCase):
             "PATH": os.environ["PATH"],
             "HOME": self._tmp.name,
             "BRIDGE_REGISTRY": self.registry,
+            "BRIDGE_ORPHAN_PS": os.devnull,
             "CLAUDE_CODE_SESSION_ID": cli or "cli-" + (me or "none")[6:10],
             "CLAUDE_CODE_EXECPATH": f"/Users/x/Library/Application Support/{app}/claude-code/1/x/claude",
         }

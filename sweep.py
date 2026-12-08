@@ -21,6 +21,9 @@ Actions (one per line, tab separated: ACTION, subject, detail):
   EVIDENCE       pr      evidence folders copied to the main checkout
   CD_ALERT       cd      paused, failed run, or the poller is silent (duty only)
   NOTES_LONG     notes   notes.md above its Log is over 120 lines (duty only, once a day)
+  ORPHANS        <n>     n processes left behind by finished sessions were stopped (duty only)
+  ORPHAN_SUSPECT pid     a leftover-looking process, 1 h or older, that a live session may still own:
+                         not stopped; tell the user once (duty only)
   DUE            item    an items.py entry's due time has passed (once)
   STALE_ITEM     item    an items.py entry's session is archived (once)
   WAIT           name    a refused start still waits for the user (info)
@@ -44,7 +47,17 @@ are printed only with `--verbose`: the master has nothing to do with them.
 Usage: sweep.py --notes N [--all] [--init] [--verbose]   (--init: treat merged PRs as already handled)
 <notes>/config.json: repo (required); optional docs (docs repo), bot (review bot login),
 cd_host + cd_command (run over ssh, prints the CD status; both or none), deploy_prefixes
-(paths whose merge deploys), evidence_dir (default qa/evidence).
+(paths whose merge deploys), evidence_dir (default qa/evidence), orphan_cleanup (false = never stop
+or report leftover processes).
+Orphans: a process of this user with parent pid 1, running 1 h or more, that is headless Chrome, a
+vitest/tinypool worker, or a Python process in a Claude temp folder. One older than every running claude
+process by more than an hour belongs to a finished session and gets SIGTERM (Chrome and workers only;
+Python is always only reported), a younger one is only reported, and with no claude process found nothing
+is stopped. Chrome means a Chrome/Chromium binary with --headless; a worker
+is node running vitest/tinypool.
+Tests replace the process list with BRIDGE_ORPHAN_PS (a file of `ps -axo pid=,ppid=,user=,etime=,command=`
+output), the working folders with BRIDGE_ORPHAN_CWD (lines `pid<TAB>folder`) and set BRIDGE_ORPHAN_KILLED
+(a file) to log the pids instead of stopping them.
 State: <notes>/focus/<id>/state/sweep-state.json, <notes>/state/duty-sweep-state.json.
 """
 import argparse
@@ -52,7 +65,10 @@ import contextlib
 import datetime
 import json
 import os
+import pwd
+import re
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -65,15 +81,184 @@ import items  # noqa: E402
 POLL_MAX_AGE_S = 300
 NOTES_BODY_MAX = 120
 SESSIONS_EVERY = 3  # part 2 (list_sessions) runs on every Nth sweep; the inbox watch covers the rest
+ORPHAN_MIN_AGE_S = 3600
+CLAUDE_TEMP_PREFIXES = ("/private/tmp/claude-", "/tmp/claude-")
+CHROME_PROGRAMS = ("google chrome", "google chrome for testing", "chromium", "chrome", "chrome-headless-shell",
+                   "headless_shell")
+VITEST_WORKER = re.compile(r"vitest|tinypool")
+PYTHON_PROGRAM = re.compile(r"python[0-9.]*$")
+CLAUDE_COMMAND = re.compile(r"(^|/)claude( |$)|claude-code/cli\.js|/claude/versions/")
+LSOF_TIMEOUT_S = 5
+MAX_CWD_LOOKUPS = 20
+PID_RECHECK_SLACK_S = 120
+ORPHAN_MARGIN_S = 3600
 HERE = os.path.dirname(os.path.realpath(__file__))
 
 
 def run(cmd, cwd=None, timeout=90):
     try:
-        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=timeout)
         return r.returncode, r.stdout.strip(), r.stderr.strip()
     except (subprocess.TimeoutExpired, OSError) as e:
         return 1, "", str(e)
+
+
+def etime_seconds(text):
+    """ps etime ([[dd-]hh:]mm:ss) in seconds."""
+    days = 0
+    if "-" in text:
+        day_text, text = text.split("-", 1)
+        days = int(day_text)
+    numbers = [int(part) for part in text.split(":")]
+    while len(numbers) < 3:
+        numbers.insert(0, 0)
+    hours, minutes, seconds = numbers
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def list_processes():
+    """[(pid, ppid, user, age in seconds, command)] of every process."""
+    fake = os.environ.get("BRIDGE_ORPHAN_PS")
+    if fake:
+        with open(fake, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    else:
+        code, text, _ = run(["ps", "-axo", "pid=,ppid=,user=,etime=,command="], timeout=30)
+        if code != 0:
+            return []
+    result = []
+    for line in text.splitlines():
+        row = parse_process_row(line)
+        if row:
+            result.append(row)
+    return result
+
+
+def parse_process_row(line):
+    parts = line.split(None, 4)
+    if len(parts) < 5:
+        return None
+    try:
+        return (int(parts[0]), int(parts[1]), parts[2], etime_seconds(parts[3]), parts[4])
+    except ValueError:
+        return None
+
+
+def process_cwds(pids):
+    """pid -> working folder, for the pids that could be read."""
+    fake = os.environ.get("BRIDGE_ORPHAN_CWD")
+    found = {}
+    if fake:
+        with open(fake, encoding="utf-8", errors="replace") as f:
+            for line in f.read().splitlines():
+                head, _, folder = line.partition("\t")
+                if head.isdigit() and int(head) in pids:
+                    found[int(head)] = folder
+        return found
+    missing = []
+    for pid in pids:
+        try:
+            found[pid] = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            missing.append(pid)
+    if not missing or os.path.isdir("/proc/self"):
+        return found
+    listed = ",".join(str(pid) for pid in missing)
+    _, out, _ = run(["lsof", "-b", "-w", "-a", "-d", "cwd", "-p", listed, "-Fpn"], timeout=LSOF_TIMEOUT_S)
+    pid = None
+    for line in out.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith("n") and pid is not None:
+            found[pid] = line[1:]
+    return found
+
+
+def current_row(pid):
+    fake = os.environ.get("BRIDGE_ORPHAN_PS")
+    if fake:
+        for row in list_processes():
+            if row[0] == pid:
+                return row
+        return None
+    code, out, _ = run(["ps", "-o", "pid=,ppid=,user=,etime=,command=", "-p", str(pid)], timeout=10)
+    return parse_process_row(out) if code == 0 else None
+
+
+def kill_process(pid, age, command):
+    """SIGTERM, but only when the pid still is the process that was judged (a pid may be reused)."""
+    row = current_row(pid)
+    if row is None or row[4] != command or not 0 <= row[3] - age <= PID_RECHECK_SLACK_S:
+        return False
+    log = os.environ.get("BRIDGE_ORPHAN_KILLED")
+    if log:
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(f"{pid}\n")
+        return True
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return False
+    return True
+
+
+def orphan_kind(command):
+    """'browser' (headless Chrome), 'worker' (vitest/tinypool under node), 'python', or ''."""
+    words = command.split()
+    if not words:
+        return ""
+    first = words[0].rsplit("/", 1)[-1].lower()
+    head = command.split(" --", 1)[0]
+    program = head.rsplit("/", 1)[-1].strip().lower()
+    headless = any(word == "--headless" or word.startswith("--headless=") for word in words)
+    if headless and program in CHROME_PROGRAMS:
+        return "browser"
+    if first == "node" and VITEST_WORKER.search(command):
+        return "worker"
+    if PYTHON_PROGRAM.match(first):
+        return "python"
+    return ""
+
+
+def find_orphans(processes, user, cwds_of):
+    """(pids to stop, [(pid, age, what)] suspects).
+
+    Candidates have parent pid 1 and run 1 h or more: headless Chrome, a vitest/tinypool worker under
+    node, or Python in a Claude temp folder (cwds_of(pids) -> {pid: folder}). A job can only have been
+    started by a claude process alive at its start, so Chrome or a worker older than every claude process
+    running now by more than ORPHAN_MARGIN_S (a resumed session starts a new claude process but keeps its
+    old jobs) belongs to a session that is gone and is stopped. Anything else is only a suspect, and
+    Python is always only a suspect: a resumed session still uses the server it started. With no claude
+    process found nothing is known, so nothing is stopped."""
+    claude_ages = [age for _, _, who, age, command in processes if who == user and CLAUDE_COMMAND.search(command)]
+    oldest_claude = max(claude_ages) if claude_ages else None
+    me = os.getpid()
+    candidates = []
+    for pid, ppid, who, age, command in processes:
+        if ppid == 1 and who == user and pid != me and age >= ORPHAN_MIN_AGE_S:
+            kind = orphan_kind(command)
+            if kind:
+                candidates.append((pid, age, command, kind))
+    python_pids = [pid for pid, _, _, kind in candidates if kind == "python"][:MAX_CWD_LOOKUPS]
+    folders = cwds_of(python_pids) if python_pids else {}
+    stop, suspects = [], []
+    for pid, age, command, kind in candidates:
+        what = command[:80]
+        if kind == "python":
+            what = folders.get(pid, "")
+            if not what.startswith(CLAUDE_TEMP_PREFIXES):
+                continue
+        if kind != "python" and oldest_claude is not None and age > oldest_claude + ORPHAN_MARGIN_S:
+            stop.append(pid)
+        else:
+            suspects.append((pid, age, what))
+    return stop, suspects
+
+
+def age_text(seconds):
+    if seconds >= 86400:
+        return f"{seconds // 86400}d{seconds % 86400 // 3600}h"
+    return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m"
 
 
 def gh_json(args, cwd):
@@ -96,6 +281,7 @@ def load_state(path):
     state.setdefault("ticks", 0)        # sweeps so far: gates the SESSIONS line
     state.setdefault("questions", {})   # agents/<name>.md -> mtime already reported
     state.setdefault("notes_long", "")  # day NOTES_LONG was last printed (duty)
+    state.setdefault("orphan_suspects", [])  # pids already reported as ORPHAN_SUSPECT (duty)
     return state, fresh
 
 
@@ -225,6 +411,7 @@ class Sweep:
         self.cd_configured = bool(self.cd_host and self.cd_command)
         self.prefixes = tuple(config.get("deploy_prefixes") or ())
         self.evidence = config.get("evidence_dir") or "qa/evidence"
+        self.orphan_cleanup = config.get("orphan_cleanup", True) is not False
         self.actions, self.infos = [], []
         self.mine_path = os.path.join(notes, "focus", fid, "state", "sweep-state.json")
         self.duty_path = os.path.join(notes, "state", "duty-sweep-state.json")
@@ -259,6 +446,8 @@ class Sweep:
         self.open_items()
         if self.duty:
             self.notes_long()
+            if self.orphan_cleanup:
+                self.orphans()
         # The first sweeps after a start are by hand or just after a check, so the first SESSIONS is the 3rd.
         self.sessions_due = self.mine["ticks"] % SESSIONS_EVERY == SESSIONS_EVERY - 1
         self.mine["ticks"] += 1
@@ -413,6 +602,33 @@ class Sweep:
         if body > NOTES_BODY_MAX and (self.show_all or self.unowned["notes_long"] != today):
             self.unowned["notes_long"] = today
             self.actions.append(("NOTES_LONG", "notes.md", f"{body} lines above ## Log (budget {NOTES_BODY_MAX})"))
+
+    def orphans(self):
+        """Stop what finished sessions left behind (headless Chrome, test workers, old temp-folder Python);
+        report, never stop, a process a live session may own. A failure here never stops the sweep."""
+        try:
+            self.stop_orphans()
+        except Exception as e:  # noqa: BLE001 - the rest of the sweep matters more than this step
+            self.actions.append(("ERROR", "orphans", " ".join(f"{type(e).__name__}: {e}".split())[:200]))
+
+    def stop_orphans(self):
+        try:
+            user = pwd.getpwuid(os.getuid()).pw_name
+        except KeyError:
+            user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+        if not user:
+            return
+        processes = list_processes()
+        by_pid = {row[0]: row for row in processes}
+        stop, suspects = find_orphans(processes, user, process_cwds)
+        stopped = [pid for pid in stop if kill_process(pid, by_pid[pid][3], by_pid[pid][4])]
+        if stopped:
+            self.actions.append(("ORPHANS", str(len(stopped)), "killed"))
+        seen = self.unowned["orphan_suspects"]
+        for pid, age, what in suspects:
+            if self.show_all or pid not in seen:
+                self.actions.append(("ORPHAN_SUSPECT", str(pid), f"{age_text(age)} {what}"))
+        self.unowned["orphan_suspects"] = [pid for pid, _, _ in suspects]
 
     def questions(self):
         """A worker's written question or handoff note: <notes>/focus/<id>/agents/<name>.md.

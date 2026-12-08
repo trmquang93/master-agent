@@ -67,6 +67,7 @@ Every new task starts with a planning session in the main checkout: its brief po
 | `ROUTE`, `CONFLICT`, `DIRTY` | Message the owning worker the finding with `file:line`; no owner: tell the user |
 | `QUESTION` | A worker's file in `agents/`: answer or relay; keep the item open until closed |
 | `CD_ALERT`, bot "undecided" | Have a session investigate; tell the user. Never merge, never bypass the bot or CI |
+| `ORPHANS`, `ORPHAN_SUSPECT` | `ORPHANS`: one line. A suspect (any Python job, or one a live session may own): name it once, never kill it |
 | `MEMORY` | Information, never approval. A new `rule`: message it to each of your open workers |
 
 PR follow-up: finished without a PR, have the worker verify and open one; comments, red CI or conflict, message it to fix and push; merged, one line to the user and run any waiting step. After a deploy touching login, video or payments, have a session verify production. Report only what changed.

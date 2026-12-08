@@ -84,7 +84,7 @@ Example project rule, a done-check for projects whose workers run in their own w
 | Path in `.claude/session-bridge-notes/` | Holds | Written by |
 | --- | --- | --- |
 | `notes.md` | shared memory: rules, facts, decisions; `## Log` keeps the newest 30 entries, older ones go to `archive/notes-log-<month>.md` | `memory.py` |
-| `config.json` | `repo`; optional `docs`, `bot`, `cd_host` + `cd_command`, `deploy_prefixes`, `evidence_dir`, `guard_bash` | first start; then by hand |
+| `config.json` | `repo`; optional `docs`, `bot`, `cd_host` + `cd_command`, `deploy_prefixes`, `evidence_dir`, `guard_bash`, `orphan_cleanup` (`false` = leave leftover processes alone) | first start; then by hand |
 | `focus/<id>/focus.json` | the focus: session, workers, claims, past work (archived workers kept 14 days) | scripts and hooks |
 | `focus/<id>/items.json`, `open-items.md` | open items; the `.md` is generated (`open-items.legacy.md` keeps a hand-written one) | `items.py`, hooks |
 | `focus/<id>/briefs/`, `agents/` | briefs and plans; worker question files | master, workers |

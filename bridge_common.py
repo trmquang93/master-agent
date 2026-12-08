@@ -225,6 +225,9 @@ DO = {
     "MEMORY": "shared memory changed: use it; no reply, do not record it again",
     "SESSIONS": "call List sessions (include_archived true, limit 200): the hook prints READ lines",
     "NOTES_LONG": "notes.md is long: memory.py lock, archive the stale parts, rewrite it short, unlock",
+    "ORPHANS": "one line to the user",
+    "ORPHAN_SUSPECT": "tell the user once what it is (pid, age, folder) and that you left it running; "
+                      "never kill it yourself",
     "DUE": "the open item's time has come: do it, or move its date (items.py)",
     "STALE_ITEM": "the open item's session is archived: close it (items.py done) or reword it",
     "ERROR": "a script failed: read the line; if it repeats, tell the user",
