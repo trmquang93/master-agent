@@ -10,6 +10,9 @@ import unittest
 from helpers import A, B, C, SKILL, W1, W2, ProjectCase, lines
 
 EVENTS = ("session-start", "prompt", "pre-tool", "post-tool", "wait")
+# SendMessage as the app records it (transcript of 2026-12-08): {to, message, summary} in, a JSON body in a text block out.
+SENT = [{"type": "text", "text": json.dumps({"success": True, "message": "Forwarded to Claude Desktop's session messaging: "
+         "Message delivered to session local_… (\"x\"); its turn has started on it. (delivery: delivered; message_id: m1)"})}]
 
 
 def blocks(text):
@@ -103,7 +106,7 @@ class IsolationTest(HookCase):
         self.focus("own", "--worker", W1, "--name", "x-plan", me=A)
         payloads = (pre("mcp__ccd_session_mgmt__archive_session", {"session_id": W1}),
                     pre("mcp__ccd_session_mgmt__delete_session", {"session_ids": [W1]}),
-                    post("SendMessage", {"to": W1, "message": "answers"}, "sent"),
+                    post("SendMessage", {"to": W1, "message": "answers", "summary": "relay"}, SENT),
                     post("mcp__ccd_session_mgmt__send_message", {"session_id": W1, "message": "a"}, blocks("ok")))
         for me in (None, B):
             for event in EVENTS[:4]:
@@ -693,7 +696,7 @@ class PlanGateTest(HookCase):
         self.start_planning()
         old = time.time() - 60
         os.utime(self.plan_file, (old, old))
-        relay = post("SendMessage", {"to": "x-plan-1", "message": "Owner: option 2 only."}, "Message sent")
+        relay = post("SendMessage", {"to": "x-plan-1", "message": "Owner: option 2 only.", "summary": "answers"}, SENT)
         self.assertEqual(self.context(self.hook("post-tool", relay)), "")  # bookkeeping only
         self.assertEqual(self.entry()["state"], "revising")
         out = self.plan("approve", W1, ok=False)
