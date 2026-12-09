@@ -21,6 +21,8 @@ Commands:
   add <name> <brief-file> [title...]          record a refused start (checks = 0)
   tick                                        a sweep ran with no user message (counts pending starts and open asks)
   owner                                       the user wrote: pending -> SESSION, ask sweeps reset, Away off
+  reset-asks                                  the user wrote in a worker's chat (USER_MSG; the watch runs it
+                                              itself): ask sweeps reset, Away off if only an ask turned it on
   done <name>                                 started (session or agent): remove from pending
   agent-start <name> <branch> <brief-file>    record a running agent (also removes it from pending)
   agent-done <name>                           the agent finished or was replaced: remove from the ledger
@@ -205,6 +207,8 @@ def run(state, cmd, args):
         save(away_path, {"on": False, "asks": {}})
         lines.append("AWAY        off")
         print("\n".join(lines))
+    elif cmd == "reset-asks":
+        print("AWAY        off" if common.reset_asks(state) else "none")
     elif cmd == "done" and len(args) == 1:
         if pending.pop(args[0], None) is None:
             sys.exit(f"unknown pending start: {args[0]}")

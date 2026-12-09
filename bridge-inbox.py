@@ -417,13 +417,15 @@ def read_offset(path):
 
 
 def print_events(chunk):
-    stopped = {}
+    """Print the events; True when one of them was something the user typed (USER_MSG)."""
+    stopped, typed = {}, False
     for line in chunk.splitlines():
         try:
             event = json.loads(line)
             if event.get("type") == "memory":
                 out("MEMORY", event.get("from", ""), event.get("kind", ""), one_line(event.get("text"), 2000))
             elif event.get("type") == "user_msg":  # every one, in order: unlike stops, none replaces another
+                typed = True
                 out("USER_MSG", event.get("name", ""), event.get("host", ""), event.get("ts", ""),
                     one_line(event.get("text"), 2 * USER_MSG_CHARS))
             else:
@@ -434,6 +436,7 @@ def print_events(chunk):
         out("UNOWNED" if event.get("type") == "unowned" else "STOPPED",
             os.path.basename(str(event.get("cwd", "?")).rstrip("/")), event.get("host", ""),
             event.get("ts", ""), event.get("text", ""))
+    return typed
 
 
 def drain(inbox, offset_path, quiet_s):
@@ -458,7 +461,15 @@ def drain(inbox, offset_path, quiet_s):
     chunk = chunk[:chunk.rfind(b"\n") + 1]  # a line still being written waits
     if not chunk:
         return
-    print_events(chunk.decode("utf-8", "replace"))
+    if print_events(chunk.decode("utf-8", "replace")):
+        # The user wrote in a worker's chat: asks they left open have not gone unanswered since.
+        state = os.path.dirname(os.path.abspath(inbox))  # <notes>/focus/<id>/state
+        try:
+            with common.locked(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(state))), "state",
+                                            "focus.lock")):
+                common.reset_asks(state)
+        except (OSError, common.BridgeError):
+            pass
     with open(offset_path, "w") as f:
         f.write(str(offset + len(chunk)))
 

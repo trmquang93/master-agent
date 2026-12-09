@@ -309,6 +309,29 @@ class UserMsgTest(InboxCase):
         self.assertEqual(self.inbox(self.a), [])
         self.assertIn("do USER_MSG:", "\n".join(bridge_common.with_do(out.splitlines())))
 
+    def test_typed_message_resets_the_ask_sweeps_and_an_away_an_ask_caused(self):
+        away = {"on": True, "since": "2026-12-08T00:00:00+00:00", "by_ask": True, "asks": {"i1": 3}}
+        self.write(json.dumps(away), "focus", self.b, "state", "away-state.json")
+        self.add(said("use blue"))
+        self.stop(W1, transcript=self.transcript, text="switched to blue")
+        self.inbox_tool("watch", "--once", me=B, extra_env=FAST)
+        self.assertEqual(self.data("focus", self.b, "state", "away-state.json"), {"on": False, "asks": {}})
+
+    def test_typed_message_keeps_an_away_a_refused_start_caused_but_resets_ask_sweeps(self):
+        away = {"on": True, "since": "2026-12-08T00:00:00+00:00", "by_ask": False, "asks": {"i1": 1}}
+        self.write(json.dumps(away), "focus", self.b, "state", "away-state.json")
+        self.add(said("use blue"))
+        self.stop(W1, transcript=self.transcript, text="switched to blue")
+        self.inbox_tool("watch", "--once", me=B, extra_env=FAST)
+        self.assertEqual(self.data("focus", self.b, "state", "away-state.json"), dict(away, asks={}))
+
+    def test_no_typed_message_leaves_the_away_state_alone(self):
+        away = {"on": True, "since": "2026-12-08T00:00:00+00:00", "by_ask": True, "asks": {"i1": 3}}
+        self.write(json.dumps(away), "focus", self.b, "state", "away-state.json")
+        self.stop(W1, transcript=self.transcript, text="done")
+        self.inbox_tool("watch", "--once", me=B, extra_env=FAST)
+        self.assertEqual(self.data("focus", self.b, "state", "away-state.json"), away)
+
     def test_brief_peer_task_and_side_events_are_not_user_messages(self):
         self.add(said("Another Claude session sent a message: <cross-session-message>go</cross-session-message>",
                       "peer", isMeta=True, promptSource="system"),

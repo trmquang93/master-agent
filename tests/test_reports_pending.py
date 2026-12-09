@@ -169,6 +169,27 @@ class PendingTest(ProjectCase):
             self.pending(A, "tick")
         self.assertFalse(self.away()["on"])
 
+    def test_reset_asks_restarts_the_count_and_ends_an_away_an_ask_caused(self):
+        self.create("web", me=A)
+        self.ask(A, "merge PR 7?")
+        self.pending(A, "tick")
+        self.pending(A, "tick")
+        self.assertTrue(self.away()["on"])
+        self.assertIn("AWAY        off", self.pending(A, "reset-asks"))
+        self.assertEqual(self.away(), {"on": False, "asks": {}})
+        self.pending(A, "tick")
+        self.assertFalse(self.away()["on"])  # one sweep after the reset is not enough
+        self.pending(A, "tick")
+        self.assertTrue(self.away()["on"])
+
+    def test_reset_asks_keeps_away_from_a_refused_start(self):
+        self.create("web", me=A)
+        self.pending(A, "add", "job", "/a.md")
+        self.pending(A, "tick")
+        self.pending(A, "tick")
+        self.assertEqual(self.pending(A, "reset-asks").strip(), "none")
+        self.assertTrue(self.away()["on"])
+
     def test_replacing_a_held_ask_keeps_away_on(self):
         self.create("web", me=A)
         first = self.ask(A, "merge PR 7?")
