@@ -2,7 +2,7 @@
 import os
 import unittest
 
-from helpers import A, W1, ProjectCase, lines
+from helpers import A, W1, W2, ProjectCase, lines
 
 
 class PlanTest(ProjectCase):
@@ -27,6 +27,80 @@ class PlanTest(ProjectCase):
         out = self.plan("drop", "x-plan", "--reason", "owner: other way")
         self.assertEqual(lines(out, "PLAN_DROPPED")[0][1:4], [W1, "x-plan", os.path.realpath(self.file)])
         self.assertEqual(self.state(), "dropped")
+
+
+class AttachTest(ProjectCase):
+    """A planning worker that chose its own file: a placeholder entry until `plan.py attach`."""
+
+    def setUp(self):
+        super().setUp()
+        self.fid = self.create("web", me=A)
+        self.focus("own", "--worker", W1, "--name", "x-plan")
+        self.plan("mark", W1)  # `Plan output:` with no value
+        self.elsewhere = os.path.join(self._tmp.name, "anywhere", "x-plan.md")
+        os.makedirs(os.path.dirname(self.elsewhere))
+        with open(self.elsewhere, "w") as f:
+            f.write("# plan\n")
+
+    def plan(self, *args, ok=True):
+        return self.tool("plan.py", *args, "--notes", self.notes, ok=ok)
+
+    def plans(self):
+        return self.data("focus", self.fid, "plans.json")["plans"]
+
+    def worker(self):
+        return next(w for w in self.record(self.fid)["workers"] if w["id"] == W1)
+
+    def test_placeholder_is_listed_as_not_reported(self):
+        self.assertEqual(lines(self.plan("list"), "PLAN")[0][1:], ["open", W1, "x-plan", "<not reported>"])
+        self.assertEqual(list(self.plans()), ["pending:" + W1])
+        self.assertEqual(self.worker()["plan"], "pending:" + W1)
+
+    def test_attach_sets_the_key_and_keeps_identity(self):
+        before = self.plans()["pending:" + W1]
+        out = self.plan("attach", W1, "--path", self.elsewhere)
+        path = os.path.realpath(self.elsewhere)
+        self.assertEqual(lines(out, "PLAN_ATTACHED")[0][1:4], [W1, "x-plan", path])
+        self.assertEqual(list(self.plans()), [path])
+        entry = self.plans()[path]
+        for key in ("worker", "name", "state", "since"):
+            self.assertEqual(entry[key], before[key], key)
+        self.assertEqual(self.worker()["plan"], path)
+
+    def test_attach_moves_an_entry_registered_at_a_wrong_path(self):
+        wrong = os.path.join(self.notes, "focus", self.fid, "briefs", "x-plan.md")
+        self.focus("own", "--worker", W2, "--name", "y-plan")
+        self.plan("mark", W2, "--path", wrong)
+        self.plan("attach", "y-plan", "--path", self.elsewhere)
+        entry = self.plans()[os.path.realpath(self.elsewhere)]
+        self.assertEqual((entry["worker"], entry["name"], entry["state"]), (W2, "y-plan", "open"))
+        self.assertNotIn(os.path.realpath(wrong), self.plans())
+
+    def test_attach_refuses_a_missing_or_relative_path(self):
+        out = self.plan("attach", W1, "--path", os.path.join(self._tmp.name, "nope.md"), ok=False)
+        self.assertIn("no plan file", out)
+        out = self.plan("attach", W1, "--path", "anywhere/x-plan.md", ok=False)
+        self.assertIn("absolute", out)
+        self.assertEqual(list(self.plans()), ["pending:" + W1])
+
+    def test_attach_refuses_an_approved_plan(self):
+        self.plan("attach", W1, "--path", self.elsewhere)
+        self.plan("approve", W1)
+        self.assertIn("reopen", self.plan("attach", W1, "--path", self.elsewhere, ok=False))
+
+    def test_approve_before_attach_prints_the_hint_and_records_nothing(self):
+        out = self.plan("approve", W1, ok=False)
+        self.assertIn("no plan file reported yet", out)
+        self.assertIn(f"plan.py attach {W1} --path", out)
+        self.assertEqual(self.plans()["pending:" + W1]["state"], "open")
+        self.assertEqual(self.plans()["pending:" + W1]["sha"], "")
+
+    def test_attach_then_approve_records_the_sha(self):
+        self.plan("attach", W1, "--path", self.elsewhere)
+        self.assertIn("PLAN_APPROVED", self.plan("approve", W1))
+        entry = self.plans()[os.path.realpath(self.elsewhere)]
+        self.assertEqual(entry["state"], "approved")
+        self.assertEqual(len(entry["sha"]), 64)
 
 
 if __name__ == "__main__":

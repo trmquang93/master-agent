@@ -614,8 +614,8 @@ class PlanGateTest(HookCase):
     def plan(self, *args, ok=True):
         return self.tool("plan.py", *args, "--notes", self.notes, ok=ok)
 
-    def start_planning(self, sid=W1, name="x-plan"):
-        brief = f"Write the plan. PLANNING ONLY.\nPlan output: {self.plan_file}"
+    def start_planning(self, sid=W1, name="x-plan", marker=None):
+        brief = f"Write the plan. PLANNING ONLY.\n{marker if marker is not None else 'Plan output: ' + self.plan_file}"
         payload = post("mcp__ccd_session__start_session", {"initiation": "user_asked", "title": "Plan: x",
                                                             "name": name, "prompt": brief},
                        blocks(f'Started session "Plan: x" (session_id: {sid}, name: {name}-1). It runs on its own.'))
@@ -641,6 +641,57 @@ class PlanGateTest(HookCase):
         worker = next(w for w in self.record(self.fid)["workers"] if w["id"] == W1)
         self.assertEqual(worker["plan"], os.path.realpath(self.plan_file))
         self.assertEqual((self.entry()["state"], self.entry()["worker"]), ("open", W1))
+
+    def empty_entry(self):
+        return self.data("focus", self.fid, "plans.json")["plans"]["pending:" + W1]
+
+    def test_empty_marker_does_not_take_the_next_line_as_the_path(self):
+        out = self.start_planning(marker="Plan output:\nWrite it where you can.\nPlan: " + self.plan_file)
+        self.assertEqual(lines(out, "PLAN_OPEN")[0][1:4], [W1, "x-plan", "<not reported>"])
+        self.assertEqual(list(self.data("focus", self.fid, "plans.json")["plans"]), ["pending:" + W1])
+        worker = next(w for w in self.record(self.fid)["workers"] if w["id"] == W1)
+        self.assertEqual(worker["plan"], "pending:" + W1)
+        self.assertEqual((self.empty_entry()["state"], self.empty_entry()["worker"]), ("open", W1))
+
+    def test_empty_marker_passes_the_planning_nudge_and_is_not_none(self):
+        for prompt in ("PLANNING ONLY.\nPlan output:\nmore", "PLANNING ONLY.\nPlan output:   "):
+            out = self.decision(start_input(prompt, name="login-plan"))
+            self.assertNotIn("permissionDecision", out, prompt)
+            self.assertIn("updatedInput", out, prompt)
+        out = self.decision(start_input("PLANNING ONLY.", name="login-plan"))
+        self.assertIn("`Plan output:`", out["permissionDecisionReason"])
+
+    def test_unreported_plan_gates_archive_and_delete_and_shows_pending(self):
+        self.start_planning(marker="Plan output:")
+        for payload in (self.archive(), self.delete(W1)):
+            out = self.decision(payload)
+            self.assertEqual(out.get("permissionDecision"), "deny", payload)
+            self.assertIn("not reported yet", out["permissionDecisionReason"])
+            self.assertIn(f"plan.py approve {W1}", out["permissionDecisionReason"])
+        ctx = self.context(self.hook("prompt", json.dumps({"prompt": "hi"})))
+        self.assertEqual(lines(ctx, "PLAN_PENDING")[0][1:], ["x-plan", "<not reported>", "open"])
+
+    def test_attach_then_approve_lets_the_plan_start_and_edits_deny(self):
+        self.start_planning(marker="Plan output:")
+        self.plan("approve", W1, ok=False)
+        self.assertEqual(self.decision(self.archive()).get("permissionDecision"), "deny")
+        self.plan("attach", W1, "--path", self.plan_file)
+        self.plan("approve", W1)
+        self.assertEqual(self.decision(self.archive()), {})  # approved: the planning session may go
+        self.assertNotIn("permissionDecision",
+                         self.decision(start_input(f"Build it.\nPlan: {self.plan_file}", use_worktree=True)))
+        with open(self.plan_file, "a") as f:
+            f.write("one more option\n")
+        out = self.decision(start_input(f"Build it.\nPlan: {self.plan_file}", use_worktree=True))
+        self.assertEqual(out.get("permissionDecision"), "deny")
+        self.assertIn("plan changed after approval", out["permissionDecisionReason"])
+
+    def test_path_marker_of_the_old_layout_behaves_as_before(self):
+        out = self.start_planning()
+        self.assertEqual(lines(out, "PLAN_OPEN")[0][3], os.path.realpath(self.plan_file))
+        self.assertEqual(self.entry()["worker"], W1)
+        self.plan("attach", W1, "--path", self.plan_file)  # moving to the same file changes nothing
+        self.assertEqual(self.entry()["state"], "open")
 
     def test_plan_like_start_without_marker_is_denied(self):
         for kw in ({"prompt": "Write the plan. PLANNING ONLY, no edits."}, {"prompt": "x", "title": "Plan: login"},
