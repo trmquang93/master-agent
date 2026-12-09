@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
-"""Pending starts and Away-mode agents of one focus.
+"""Pending starts, unanswered asks and Away-mode agents of one focus.
 
 A start the app refused on an automated turn waits here. The user may be away (Away mode is opt-in):
   - the user writes next             -> the bridge starts it as a SESSION (user_asked)
   - 2 sweeps pass with no user message -> Away mode: the bridge starts it as a background AGENT
     (agents die with the engine process that hosts them, so every
     agent is also recorded in a ledger and a dead one is re-dispatched from its branch)
+Away mode also turns on when something needs the user and they do not act: an open items.py entry of
+kind ask (a question, an approval such as a PR merge) that stays open for 2 sweeps with no user message.
+Then the master stops repeating it and goes on with everything that needs no user; merges, deletes,
+credentials and third-party approvals stay held. The user writing (owner) turns Away off.
 
 Usage: pending-start.py --notes N <command> (--notes may also follow the command). State in <notes>/focus/<this session's focus>/state:
   pending-starts.json   name -> {brief, title, checks}
   agent-ledger.json     name -> {brief, branch, started, host_pid, host_started}
-  away-state.json       {"on": bool, "since": iso}   Away mode flag
+  away-state.json       {"on": bool, "since": iso, "asks": {item id: sweeps open}, "by_ask": bool}   Away mode flag;
+                        by_ask = it was turned on by an unanswered ask (it then also turns off when no ask is open any more)
 
 Commands:
   add <name> <brief-file> [title...]          record a refused start (checks = 0)
-  tick                                        a sweep ran with no user message
-  owner                                       the user wrote: pending -> SESSION, Away off
+  tick                                        a sweep ran with no user message (counts pending starts and open asks)
+  owner                                       the user wrote: pending -> SESSION, ask sweeps reset, Away off
+  reset-asks                                  the user wrote in a worker's chat (USER_MSG; the watch runs it
+                                              itself): ask sweeps reset, Away off if only an ask turned it on
   done <name>                                 started (session or agent): remove from pending
   agent-start <name> <branch> <brief-file>    record a running agent (also removes it from pending)
   agent-done <name>                           the agent finished or was replaced: remove from the ledger
@@ -27,6 +34,8 @@ tick and owner print one line per item:
   SESSION     <name> brief=<file>                          (user) start_session user_asked now, then done
   RUNNING     <name> branch=<b> age=<h>h                   agent recorded and its host process is alive
   REDISPATCH  <name> branch=<b> brief=<file>               agent's host process is gone: continue from the branch
+  HOLD        <id> <text>                                  (tick) an ask just reached 2 unanswered sweeps: Away is on
+  HELD        <id> sweeps=<n> <text>                       an ask waiting on the user (tick: from the sweep after HOLD; owner: the list of what waited)
   AWAY        on|off                                       Away mode flag (tick prints on; the owner command prints off)
 Prints "none" when there is nothing to report.
 """
@@ -42,6 +51,20 @@ import bridge_common as common  # noqa: E402
 import focus  # noqa: E402
 
 AWAY_AFTER_CHECKS = 2
+
+
+def open_asks(state):
+    """id -> text of the open items of kind ask in this focus (items.py), the ones that wait on the user.
+    An ask whose session is archived is skipped: nobody can answer it (the sweep reports it as STALE_ITEM)."""
+    try:
+        data = common.load_json(os.path.join(os.path.dirname(state), "items.json"), {"items": []})
+    except common.BridgeError:
+        return {}  # a corrupt items file must not stop pending starts or the owner reset
+    notes = os.path.dirname(os.path.dirname(os.path.dirname(state)))  # <notes>/focus/<id>/state
+    rows = common.cached_sessions(notes, max_age=24 * 3600) or []
+    archived = {s.get("sessionId") for s in rows if s.get("isArchived")}
+    return {i["id"]: i["text"] for i in data.get("items", [])
+            if i.get("kind") == "ask" and i.get("session") not in archived}
 
 
 def now():
@@ -146,14 +169,29 @@ def run(state, cmd, args):
         print(f"WAIT        {args[0]} checks=0 brief={args[1]}")
     elif cmd == "tick":
         lines = []
+        asks = open_asks(state)
+        # sweeps each ask has been open with no user message; a closed ask drops out
+        counts = {i: away.get("asks", {}).get(i, 0) + 1 for i in asks}
+        held = [i for i, n in counts.items() if n >= AWAY_AFTER_CHECKS]
+        away = dict(away, asks=counts)
         for name, item in pending.items():
             item["checks"] += 1
             if item["checks"] >= AWAY_AFTER_CHECKS:
                 if not away.get("on"):
-                    away = {"on": True, "since": now().isoformat(timespec="seconds")}
+                    away = dict(away, on=True, since=now().isoformat(timespec="seconds"), by_ask=False)
+                away["by_ask"] = False
                 lines.append(f"AGENT       {name} brief={item['brief']}")
             else:
                 lines.append(f"WAIT        {name} checks={item['checks']} brief={item['brief']}")
+        if held and not away.get("on"):
+            away = dict(away, on=True, since=now().isoformat(timespec="seconds"), by_ask=True)
+        elif away.get("on") and away.get("by_ask") and not counts:
+            away = {"on": False, "asks": counts}  # the asks were answered or closed: nothing waits any more
+        for i in held:
+            if counts[i] == AWAY_AFTER_CHECKS:
+                lines.append(f"HOLD        {i} {asks[i]}")
+            else:
+                lines.append(f"HELD        {i} sweeps={counts[i]} {asks[i]}")
         save(pending_path, pending)
         save(away_path, away)
         lines += ledger_lines(ledger)
@@ -161,11 +199,16 @@ def run(state, cmd, args):
             lines.append("AWAY        on since " + away.get("since", "?"))
         print("\n".join(lines) if lines else "none")
     elif cmd == "owner":
+        asks = open_asks(state)
+        waited = {i: n for i, n in away.get("asks", {}).items() if i in asks and n >= AWAY_AFTER_CHECKS}
         lines = [f"SESSION     {name} brief={item['brief']}" for name, item in pending.items()]
+        lines += [f"HELD        {i} sweeps={n} {asks[i]}" for i, n in waited.items()]
         lines += ledger_lines(ledger)
-        save(away_path, {"on": False})
+        save(away_path, {"on": False, "asks": {}})
         lines.append("AWAY        off")
         print("\n".join(lines))
+    elif cmd == "reset-asks":
+        print("AWAY        off" if common.reset_asks(state) else "none")
     elif cmd == "done" and len(args) == 1:
         if pending.pop(args[0], None) is None:
             sys.exit(f"unknown pending start: {args[0]}")

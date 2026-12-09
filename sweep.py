@@ -28,7 +28,10 @@ Actions (one per line, tab separated: ACTION, subject, detail):
                          as a background agent now, then `pending-start.py agent-start`
   REDISPATCH     name    Away mode: the process hosting a background agent is gone (restart);
                          start a new agent from the branch and the handoff note, then agent-start
-  RUNNING / AWAY         info: recorded agents that are alive, and the Away flag
+  HOLD           item    Away mode: an `ask` item (a question, an approval such as a merge) stayed open for
+                         2 sweeps with no user message; Away is on. Once per ask: one status line, never
+                         re-ask it, go on with what needs no user, keep user-only steps held
+  RUNNING / HELD / AWAY  info: recorded agents that are alive, asks still waiting on the user, the Away flag
   (no output)            nothing to do: silence means no change
   SESSIONS               every 3rd sweep: run part 2 (list_sessions + reports.py). Part 2 is the
                          fallback when the inbox watch is down; a STOPPED watch event runs it at once
@@ -38,7 +41,7 @@ Actions (one per line, tab separated: ACTION, subject, detail):
 
 Output is minimal: the actions, QUIET and SESSIONS when they apply, and nothing at all when there is
 no change.
-The waiting lines (WAIT, RUNNING, AWAY), the CD status and the `--- focus <id> duty=yes|no` footer
+The waiting lines (WAIT, RUNNING, HELD, AWAY), the CD status and the `--- focus <id> duty=yes|no` footer
 are printed only with `--verbose`: the master has nothing to do with them.
 
 Usage: sweep.py --notes N [--all] [--init] [--verbose]   (--init: treat merged PRs as already handled)
@@ -377,7 +380,10 @@ class Sweep:
                 # that hosted a background agent is gone (REDISPATCH). Printed on every sweep
                 # until the master records it (pending-start.py agent-start / agent-done).
                 self.actions.append((kind, subject, detail))
-            elif kind in ("WAIT", "RUNNING", "AWAY"):
+            elif kind == "HOLD":
+                # An ask reached 2 unanswered sweeps (printed once per ask): Away mode is on.
+                self.actions.append((kind, subject, detail))
+            elif kind in ("WAIT", "RUNNING", "HELD", "AWAY"):
                 self.infos.append((kind, subject, detail))
 
     def open_items(self):
@@ -451,8 +457,8 @@ class Sweep:
             if cd:
                 print(f"--- cd: staging {staging[:8]} production {production[:8]} running={cd.get('running', '?')}")
         # Nothing open for this focus. The Away flag alone is not work: Away with nothing pending
-        # and no agent is quiet too.
-        waiting = [i for i in self.infos if i[0] != "AWAY"]
+        # and no agent is quiet too. A HELD ask is the user's to answer, not work to watch either.
+        waiting = [i for i in self.infos if i[0] not in ("AWAY", "HELD")]
         cd_idle = not (self.duty and self.cd_configured) or bool(cd and str(cd.get("running", "")).startswith("no"))
         if not self.actions and not waiting and cd_idle:
             print("QUIET")

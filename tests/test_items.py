@@ -72,7 +72,7 @@ class ItemsSweepTest(SweepCase):
         common_rows = [{"sessionId": W2, "isArchived": True}]
         self.write(json.dumps({"at": common.now_iso(), "sessions": common_rows}), "state", "sessions.json")
         self.assertEqual(self.actions(self.sweep(A)), [("STALE_ITEM", "i1")])
-        self.assertEqual(self.actions(self.sweep(A)), [])
+        self.assertEqual(self.actions(self.sweep(A)), [])  # an ask nobody can answer never reaches HOLD
 
 
 if __name__ == "__main__":
