@@ -2,6 +2,7 @@ import json
 import os
 import unittest
 
+import bridge_common as common
 from helpers import A, B, W1, W2, ProjectCase, lines
 
 
@@ -141,7 +142,7 @@ class PendingTest(ProjectCase):
         self.pending(A, "tick")
         self.assertFalse(self.away()["on"])
 
-    def test_the_ask_stays_in_the_list_after_away_goes_off_only_while_open(self):
+    def test_owner_lists_only_still_open_asks(self):
         self.create("web", me=A)
         item = self.ask(A, "merge PR 7?")
         self.pending(A, "tick")
@@ -158,6 +159,29 @@ class PendingTest(ProjectCase):
         out = self.pending(A, "tick")
         self.assertNotIn("AWAY", out)
         self.assertFalse(self.away()["on"])
+
+    def test_ask_of_an_archived_session_never_turns_away_on(self):
+        self.create("web", me=A)
+        self.ask(A, "mockup?", "--session", W1)
+        self.write(json.dumps({"at": common.now_iso(), "sessions": [{"sessionId": W1, "isArchived": True}]}),
+                   "state", "sessions.json")
+        for _ in range(3):
+            self.pending(A, "tick")
+        self.assertFalse(self.away()["on"])
+
+    def test_pending_start_crossing_while_away_by_ask_keeps_away_after_the_ask_closes(self):
+        self.create("web", me=A)
+        item = self.ask(A, "merge PR 7?")
+        self.pending(A, "tick")
+        self.pending(A, "tick")
+        self.assertTrue(self.away()["by_ask"])
+        self.pending(A, "add", "job", "/a.md")
+        self.pending(A, "tick")
+        self.assertIn("AGENT", self.pending(A, "tick"))
+        self.assertFalse(self.away()["by_ask"])
+        self.tool("items.py", "done", "--notes", self.notes, item, me=A)
+        self.pending(A, "tick")
+        self.assertTrue(self.away()["on"])
 
     def test_away_from_a_pending_start_does_not_end_without_asks(self):
         self.create("web", me=A)

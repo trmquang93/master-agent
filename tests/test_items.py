@@ -71,10 +71,8 @@ class ItemsSweepTest(SweepCase):
         self.items("add", "--kind", "ask", "--session", W2, "Answer the mockup question")
         common_rows = [{"sessionId": W2, "isArchived": True}]
         self.write(json.dumps({"at": common.now_iso(), "sessions": common_rows}), "state", "sessions.json")
-        def stale():  # the open ask also reaches HOLD on its 2nd sweep (Away mode); this test is about STALE_ITEM
-            return [a for a in self.actions(self.sweep(A)) if a[0] != "HOLD"]
-        self.assertEqual(stale(), [("STALE_ITEM", "i1")])
-        self.assertEqual(stale(), [])
+        self.assertEqual(self.actions(self.sweep(A)), [("STALE_ITEM", "i1")])
+        self.assertEqual(self.actions(self.sweep(A)), [])  # an ask nobody can answer never reaches HOLD
 
 
 if __name__ == "__main__":

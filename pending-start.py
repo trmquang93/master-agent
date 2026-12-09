@@ -33,7 +33,7 @@ tick and owner print one line per item:
   RUNNING     <name> branch=<b> age=<h>h                   agent recorded and its host process is alive
   REDISPATCH  <name> branch=<b> brief=<file>               agent's host process is gone: continue from the branch
   HOLD        <id> <text>                                  (tick) an ask just reached 2 unanswered sweeps: Away is on
-  HELD        <id> sweeps=<n> <text>                       an ask waiting on the user (tick: sweeps >= 2; owner: the list of what waited)
+  HELD        <id> sweeps=<n> <text>                       an ask waiting on the user (tick: from the sweep after HOLD; owner: the list of what waited)
   AWAY        on|off                                       Away mode flag (tick prints on; the owner command prints off)
 Prints "none" when there is nothing to report.
 """
@@ -52,9 +52,14 @@ AWAY_AFTER_CHECKS = 2
 
 
 def open_asks(state):
-    """id -> text of the open items of kind ask in this focus (items.py), the ones that wait on the user."""
+    """id -> text of the open items of kind ask in this focus (items.py), the ones that wait on the user.
+    An ask whose session is archived is skipped: nobody can answer it (the sweep reports it as STALE_ITEM)."""
     data = common.load_json(os.path.join(os.path.dirname(state), "items.json"), {"items": []})
-    return {i["id"]: i["text"] for i in data.get("items", []) if i.get("kind") == "ask"}
+    notes = os.path.dirname(os.path.dirname(os.path.dirname(state)))  # <notes>/focus/<id>/state
+    rows = common.cached_sessions(notes, max_age=24 * 3600) or []
+    archived = {s.get("sessionId") for s in rows if s.get("isArchived")}
+    return {i["id"]: i["text"] for i in data.get("items", [])
+            if i.get("kind") == "ask" and i.get("session") not in archived}
 
 
 def now():
