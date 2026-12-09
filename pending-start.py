@@ -15,7 +15,7 @@ Usage: pending-start.py --notes N <command> (--notes may also follow the command
   pending-starts.json   name -> {brief, title, checks}
   agent-ledger.json     name -> {brief, branch, started, host_pid, host_started}
   away-state.json       {"on": bool, "since": iso, "asks": {item id: sweeps open}, "by_ask": bool}   Away mode flag;
-                        by_ask = it was turned on by an unanswered ask (it then also turns off when no ask is held)
+                        by_ask = it was turned on by an unanswered ask (it then also turns off when no ask is open any more)
 
 Commands:
   add <name> <brief-file> [title...]          record a refused start (checks = 0)
@@ -54,7 +54,10 @@ AWAY_AFTER_CHECKS = 2
 def open_asks(state):
     """id -> text of the open items of kind ask in this focus (items.py), the ones that wait on the user.
     An ask whose session is archived is skipped: nobody can answer it (the sweep reports it as STALE_ITEM)."""
-    data = common.load_json(os.path.join(os.path.dirname(state), "items.json"), {"items": []})
+    try:
+        data = common.load_json(os.path.join(os.path.dirname(state), "items.json"), {"items": []})
+    except common.BridgeError:
+        return {}  # a corrupt items file must not stop pending starts or the owner reset
     notes = os.path.dirname(os.path.dirname(os.path.dirname(state)))  # <notes>/focus/<id>/state
     rows = common.cached_sessions(notes, max_age=24 * 3600) or []
     archived = {s.get("sessionId") for s in rows if s.get("isArchived")}
@@ -163,7 +166,7 @@ def run(state, cmd, args):
         save(pending_path, pending)
         print(f"WAIT        {args[0]} checks=0 brief={args[1]}")
     elif cmd == "tick":
-        lines, was_on = [], bool(away.get("on"))
+        lines = []
         asks = open_asks(state)
         # sweeps each ask has been open with no user message; a closed ask drops out
         counts = {i: away.get("asks", {}).get(i, 0) + 1 for i in asks}
@@ -180,7 +183,7 @@ def run(state, cmd, args):
                 lines.append(f"WAIT        {name} checks={item['checks']} brief={item['brief']}")
         if held and not away.get("on"):
             away = dict(away, on=True, since=now().isoformat(timespec="seconds"), by_ask=True)
-        elif away.get("on") and away.get("by_ask") and not held:
+        elif away.get("on") and away.get("by_ask") and not counts:
             away = {"on": False, "asks": counts}  # the asks were answered or closed: nothing waits any more
         for i in held:
             if counts[i] == AWAY_AFTER_CHECKS:

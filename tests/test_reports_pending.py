@@ -169,6 +169,23 @@ class PendingTest(ProjectCase):
             self.pending(A, "tick")
         self.assertFalse(self.away()["on"])
 
+    def test_replacing_a_held_ask_keeps_away_on(self):
+        self.create("web", me=A)
+        first = self.ask(A, "merge PR 7?")
+        self.pending(A, "tick")
+        self.pending(A, "tick")
+        self.tool("items.py", "done", "--notes", self.notes, first, me=A)
+        self.ask(A, "merge PR 8?")
+        self.pending(A, "tick")
+        self.assertTrue(self.away()["on"])  # no off-and-on flap while a new ask waits
+
+    def test_corrupt_items_file_does_not_break_tick_or_owner(self):
+        self.create("web", me=A)
+        self.pending(A, "add", "job", "/a.md")
+        self.write("{nope", "focus", "web-aaaa", "items.json")
+        self.assertIn("WAIT", self.pending(A, "tick"))
+        self.assertIn("AWAY        off", self.pending(A, "owner"))
+
     def test_pending_start_crossing_while_away_by_ask_keeps_away_after_the_ask_closes(self):
         self.create("web", me=A)
         item = self.ask(A, "merge PR 7?")
