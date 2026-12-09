@@ -10,7 +10,7 @@ Usage (installed by `bridge.py hooks install`): bridge-hook.py <event>, the hook
                   The master's own subagents (`agent_id` in the input) pass the edit and bash guards.
   post-tool       PostToolUse: start_session -> own the worker; list_sessions -> cache, prune,
                   record PRs and worktrees, READ lines; get_session -> worktree, branch, PR;
-                  archive_session -> retire the worker and its claims; a brief with `Plan output: <path>` marks
+                  archive_session -> retire the worker and its claims; a brief with a `Plan output:` line marks
                   a planning session (plan.py); SendMessage/send_message to it -> its plan is `revising`
   wait            Stop with asyncRewake: background waiter; exits 2 with the lines to act on
                   (wakes the idle master), 0 when there is nothing to watch
@@ -77,7 +77,7 @@ TOOLS = {
     "send": "SendMessage",
     "send_old": "mcp__ccd_session_mgmt__send_message",
 }
-PLAN_OUTPUT = re.compile(r"^\s*Plan output:\s*(.+?)\s*$", re.M)
+PLAN_OUTPUT = re.compile(r"^[ \t]*Plan output:[ \t]*(.*?)[ \t]*$", re.M)  # [ \t], not \s: an empty value must not take the next line
 NONE_REASON = re.compile(r"none\s*\(.*\S.*\)", re.I)  # `none (reason)`, then anything: a full stop, a note
 
 
@@ -170,7 +170,7 @@ def after_start(payload):
         for claim in mine["claims"]:  # claimed by name before the session existed
             if name and claim["name"] == name and not claim["worker"]:
                 claim["worker"] = sid
-        output = plan_output(given)
+        output = plan_output(given, sid)
         if output:
             worker["plan"] = output
             plan.register(NOTES, mine["id"], output, sid, name)
@@ -180,7 +180,7 @@ def after_start(payload):
         save(mine)
         lines = [f"OWNED\t{sid}\t{name}\t(recorded by the hook: no focus.py own needed)"]
         if output:
-            lines.append(f"PLAN_OPEN\t{sid}\t{name}\t{output}")
+            lines.append(f"PLAN_OPEN\t{sid}\t{name}\t{plan.shown(output)}")
         if new:
             lines += quietly(focus.deliver_early_stop, NOTES, records, mine, sid)
     return lines
@@ -232,12 +232,13 @@ def after_archive(payload):
     return [f"REMOVED\t{sid}\t{worker['name']}\t(archived: worker and claims released by the hook)"]
 
 
-def plan_output(given):
-    """The absolute plan path of a `Plan output: <path>` brief line; None for none or no line."""
+def plan_output(given, sid):
+    """The plan key of a `Plan output:` brief line: the absolute path, or the placeholder when the line has no value
+    (the worker chooses; `plan.py attach` registers its file); None for `none (...)` or no line."""
     found = PLAN_OUTPUT.search(given.get("prompt") or "")
     if not found or re.match(r"none\b", found.group(1), re.I):
         return None
-    return plan.resolve(NOTES, found.group(1))
+    return plan.resolve(NOTES, found.group(1)) if found.group(1) else plan.pending_key(sid)
 
 
 def send_target(mine, target):
@@ -452,7 +453,7 @@ def session_start(payload):
 
 def plan_pending(mine):
     """PLAN_PENDING name path state, per plan of my focus the owner has not approved or dropped yet."""
-    return [f"PLAN_PENDING\t{e.get('name') or e.get('worker') or '-'}\t{path}\t{e['state']}"
+    return [f"PLAN_PENDING\t{e.get('name') or e.get('worker') or '-'}\t{plan.shown(path)}\t{e['state']}"
             for path, e in plan.pending(NOTES, mine["id"])]
 
 
@@ -669,8 +670,9 @@ def planning_nudge(given):
     title, name = given.get("title") or "", given.get("name") or ""
     if (re.search(r"\bPLAN(NING)? ONLY\b", given["prompt"], re.I) or re.match(r"Plan[: ]", title)
             or name.endswith("-plan")):
-        return ("Planning session? Add a brief line `Plan output: <path of the plan file it writes>` (the hooks then "
-                "keep it until the owner approves). Not one: `Plan output: none (<reason>)`.")
+        return ("Planning session? Add a brief line `Plan output:` (no value: the worker writes the plan where it can "
+                "and reports the path; or a path) and the hooks keep it until the owner approves. "
+                "Not one: `Plan output: none (<reason>)`.")
     return None
 
 

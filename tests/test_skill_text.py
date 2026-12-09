@@ -1,4 +1,5 @@
 """SKILL.md is what the master follows: every command in it must exist and run as written."""
+import ast
 import os
 import re
 import shlex
@@ -76,6 +77,65 @@ class SkillTextTest(ProjectCase):
         description = TEXT.split("\ndescription: ", 1)[1].split("\n", 1)[0]
         self.assertNotIn(": ", description)  # unquoted YAML: a second colon breaks the front matter
         self.assertLessEqual(len(description), 1024)
+
+
+# Shipped text names no machine, user, project, harness or app: the planning worker chooses where its plan goes.
+SPECIFIC = re.compile(r"Application Support|side-session-notes|/Users/|/Volumes/|\.claude/plans|quangtran|unitvn|pivo|"
+                      r"tour28|ma-plan", re.I)
+SCRATCH = "scratch_dirs"  # the hook's allow-list of an app's scratch folders: out of scope (left as it is)
+
+
+def files(*names):
+    for name in names:
+        path = os.path.join(SKILL, name)
+        if os.path.isdir(path):
+            for entry in sorted(os.listdir(path)):
+                yield os.path.join(name, entry)
+        else:
+            yield name
+
+
+def strings(path):
+    """Docstrings and string constants of a script, minus the scratch-folder allow-list."""
+    with open(os.path.join(SKILL, path), encoding="utf-8") as handle:
+        tree = ast.parse(handle.read())
+    skip = {id(n) for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.name == SCRATCH for n in ast.walk(f)}
+    return [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+            and id(n) not in skip]
+
+
+class GeneralTextTest(unittest.TestCase):
+    def test_no_specific_text_in_shipped_files(self):
+        for path in files("SKILL.md", "README.md", "templates"):
+            with open(os.path.join(SKILL, path), encoding="utf-8") as handle:
+                for number, line in enumerate(handle, 1):
+                    self.assertIsNone(SPECIFIC.search(line), f"{path}:{number}: {line.strip()}")
+
+    def test_no_specific_text_in_script_docstrings_and_hints(self):
+        # bridge_common also holds the code that recognizes the host app: only its DO hints are text to read
+        for path in ("plan.py", "bridge-hook.py"):
+            for text in strings(path):
+                for line in text.splitlines():
+                    self.assertIsNone(SPECIFIC.search(line), f"{path}: {line.strip()}")
+
+    def test_no_specific_text_in_do_hints(self):
+        import bridge_common
+        for tag, hint in bridge_common.DO.items():
+            self.assertIsNone(SPECIFIC.search(hint), f"{tag}: {hint}")
+
+    def test_scan_catches_what_it_should(self):
+        for bad in ("~/Library/Application Support/x", "side-session-notes", "/Users/me/plan.md", "tour28-plan"):
+            self.assertIsNotNone(SPECIFIC.search(bad), bad)
+
+
+class FooterTest(unittest.TestCase):
+    def test_planning_line_names_location_and_contents(self):
+        with open(os.path.join(SKILL, "templates", "worker-footer.md"), encoding="utf-8") as handle:
+            text = handle.read()
+        line = next(l for l in text.splitlines() if l.startswith("- Planning session"))
+        for needed in ("any file you can write", "<name>-plan.md", "exact absolute path", "the goal", "the steps",
+                       "open decisions", "numbered", "default", "rewrite the plan file"):
+            self.assertIn(needed, line)
 
 
 if __name__ == "__main__":
