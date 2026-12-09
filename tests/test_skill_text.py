@@ -56,7 +56,7 @@ class SkillTextTest(ProjectCase):
                        "memory.py add", "memory.py lock", "memory.py unlock", "items.py add", "items.py done",
                        "bridge-inbox.py watch", "pending-start.py owner", "pending-start.py add",
                        "pending-start.py agent-start", "pending-start.py agent-done", "pending-start.py done",
-                       "plan.py approve", "plan.py drop", "plan.py list"):
+                       "plan.py approve", "plan.py attach", "plan.py drop", "plan.py list"):
             self.assertIn(needed, found)
 
     def test_short_enough_to_follow(self):
