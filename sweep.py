@@ -14,6 +14,8 @@ Actions (one per line, tab separated: ACTION, subject, detail):
   WAIT_BOT       pr      ready, the bot has not reviewed the current head (info)
   DRAFT          pr      still a draft (info)
   MERGE_DOCS     docs-pr docs PR out of draft: the master merges it (gh pr merge N --squash)
+  DOCS_MERGED    docs-pr a docs PR this focus followed (reported as MERGE_DOCS or owned) is merged, by
+                         anyone: any step that waited on it can run (once)
   MERGED         pr      merged since the last sweep; says whether a deploy is expected
   DEPLOYED       pr      its commit is live on staging and production
   ARCHIVE_READY  pr      merged, deployed if needed, worktree clean, evidence copied: archive the session
@@ -92,6 +94,7 @@ def load_state(path):
     state.setdefault("conflict", {})    # pr -> head sha already reported
     state.setdefault("merged", {})      # pr -> {sha, deploy, deployed, closed}
     state.setdefault("docs", {})        # docs pr -> reported
+    state.setdefault("docs_merged", {})  # docs pr -> merge sha already reported (or silently recorded)
     state.setdefault("cd_alert", "")
     state.setdefault("ticks", 0)        # sweeps so far: gates the SESSIONS line
     state.setdefault("questions", {})   # agents/<name>.md -> mtime already reported
@@ -245,6 +248,7 @@ class Sweep:
         self.open_prs(trees)
         if self.docs:
             self.docs_prs()
+            self.docs_merged()
         cd, cd_raw = cd_status(self.cd_host, self.cd_command) if self.cd_configured else (None, "")
         staging = live_sha(cd.get("staging", "")) if cd else ""
         production = live_sha(cd.get("production", "")) if cd else ""
@@ -310,6 +314,25 @@ class Sweep:
                 self.actions.append(("MERGE_DOCS", label, f"mergeable={pr.get('mergeable')}; a spec that leads "
                                      "merges now, a guide for a code change merges after its code PR"))
                 state["docs"][n] = True
+
+    def docs_merged(self):
+        """A docs PR this focus followed is merged: say so once (the user or a worker may have merged it)."""
+        merged = gh_json(["pr", "list", "--state", "merged", "--limit", "20", "--json",
+                          "number,title,mergeCommit"], self.docs)
+        for pr in merged:
+            n = str(pr["number"])
+            owner, _ = find_owner(self.records, self.repo, pr["number"], key="docs_prs")
+            if owner is None and self.mine["docs"].get(n):
+                owner = self.fid  # reported to this focus as MERGE_DOCS while no worker held it
+            state = self.state_for(owner)
+            if state is None or n in state["docs_merged"]:
+                continue
+            if owner is None and not state["docs"].get(n):
+                continue  # an unowned PR the duty never reported is not news
+            sha = (pr.get("mergeCommit") or {}).get("oid", "")
+            state["docs_merged"][n] = sha
+            if not self.init:
+                self.actions.append(("DOCS_MERGED", f"docs#{n} {pr['title'][:70]}", sha[:8]))
 
     def merged_prs(self, trees, staging, production):
         merged = gh_json(["pr", "list", "--state", "merged", "--limit", "20", "--json",

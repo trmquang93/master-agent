@@ -121,6 +121,39 @@ class OwnershipTest(SweepCase):
         self.assertEqual(self.actions(self.sweep(A)), [])
         self.assertEqual(self.actions(self.sweep(B)), [("MERGE_DOCS", "docs#3")])
 
+    def test_followed_docs_pr_merged_is_reported_once(self):
+        self.full_config()
+        self.own(B, W1, "--docs-pr", "3")
+        doc = {"number": 3, "title": "guide", "isDraft": False, "mergeable": "MERGEABLE"}
+        self.github[self.docs]["open"] = [doc]
+        self.assertEqual(self.actions(self.sweep(B)), [("MERGE_DOCS", "docs#3")])
+        # the user merges it by hand: it leaves `open` and shows up in `merged`
+        self.github[self.docs].update(open=[], merged=[{"number": 3, "title": "guide", "mergeCommit": {"oid": "d" * 40}}])
+        out = self.sweep(B)
+        self.assertEqual(self.actions(out), [("DOCS_MERGED", "docs#3")])
+        self.assertIn("dddddddd", out)
+        self.assertEqual(self.actions(self.sweep(B)), [])
+        self.assertEqual(self.actions(self.sweep(A)), [])  # another focus never hears it
+
+    def test_unowned_docs_pr_merged_after_the_duty_reported_it(self):
+        self.full_config()
+        self.github[self.docs]["open"] = [{"number": 4, "title": "spec", "isDraft": False, "mergeable": "MERGEABLE"}]
+        self.assertEqual(self.actions(self.sweep(A)), [("MERGE_DOCS", "docs#4")])
+        self.github[self.docs].update(open=[], merged=[{"number": 4, "title": "spec", "mergeCommit": {"oid": "e" * 40}}])
+        self.assertEqual(self.actions(self.sweep(A)), [("DOCS_MERGED", "docs#4")])
+        self.assertEqual(self.actions(self.sweep(A)), [])
+
+    def test_docs_merged_has_a_do_hint(self):
+        sys.path.insert(0, SKILL)
+        import bridge_common
+        self.assertIn("do DOCS_MERGED:", "\n".join(bridge_common.with_do(["DOCS_MERGED\tdocs#3 x\tabc"])))
+
+    def test_old_unfollowed_docs_merge_is_not_news(self):
+        self.full_config()
+        self.github[self.docs]["merged"] = [{"number": 1, "title": "old", "mergeCommit": {"oid": "f" * 40}}]
+        self.assertEqual(self.actions(self.sweep(A)), [])
+        self.assertEqual(self.actions(self.sweep(B)), [])
+
     def test_owned_pr_merged_before_the_first_sweep_is_reported(self):
         self.full_config()
         self.own(B, W1, "--pr", "9")

@@ -210,6 +210,8 @@ DO = {
     "CONFLICT": "message the owning worker: rebase and push",
     "DIRTY": "message the owning session (match the worktree to its cwd)",
     "MERGE_DOCS": "merge it per the docs rule in notes.md",
+    "DOCS_MERGED": "one line to the user; run any step that waited on this docs PR (e.g. a code PR waiting on "
+                   "its docs)",
     "MERGED": "one line to the user; run any step that waited on this merge",
     "DEPLOYED": "one line to the user",
     "EVIDENCE": "one line to the user",
