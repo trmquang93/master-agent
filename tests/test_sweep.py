@@ -161,6 +161,24 @@ class OwnershipTest(SweepCase):
         self.sweep(B)
         self.assertEqual(self.actions(self.sweep(B)), [("AGENT", "job")])
 
+    def test_unanswered_ask_turns_away_on_through_the_sweep(self):
+        self.full_config()
+        self.tool("items.py", "add", "--notes", self.notes, "--kind", "ask", "merge PR 7?", me=B)
+        self.assertEqual(self.actions(self.sweep(B)), [])
+        self.assertEqual(self.actions(self.sweep(B)), [("HOLD", "i1")])
+        out = self.sweep(B, "--verbose")
+        self.assertEqual(self.actions(out), [])  # said once, no repeat
+        self.assertIn("HELD", out)
+        self.assertIn("AWAY", out)
+        self.assertTrue(self.data("focus", self.b, "state", "away-state.json")["on"])
+
+    def test_away_with_only_a_held_ask_is_quiet(self):
+        self.full_config()
+        self.tool("items.py", "add", "--notes", self.notes, "--kind", "ask", "merge PR 7?", me=B)
+        self.sweep(B)
+        self.sweep(B)
+        self.assertIn("QUIET", self.sweep(B))
+
     def test_sweep_is_a_heartbeat_and_stops_after_takeover(self):
         self.full_config()
         self.age(self.b, 60)

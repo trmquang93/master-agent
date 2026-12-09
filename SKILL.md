@@ -38,8 +38,10 @@ The brief carries the user's words verbatim and your restated meaning. When a me
 - New work never goes to an old session. Short read-only work whose result you need (audit, research, check): an in-process job with a narrow brief and a 10-line answer; record its result at once, it is lost on restart.
 - When the next step is decided (confirmed plan's next phase, a follow-up the user asked for), start it yourself at once and say so in one line. Never ask "shall I start it?". A refused start: `pending-start.py add <name> <brief>`, say it starts on the user's next message, and start it first thing then.
 
-## Away mode (only if the user asked for work to go on while they are away)
-Some harnesses refuse a start on a turn the user did not write; never fake a user turn. Without Away mode a refused start waits for the user. On a turn the user wrote, first `pending-start.py owner` and start each `SESSION` line (then `pending-start.py done <name>`); with Away on, an `AGENT` line becomes an in-process background job in its own worktree (`pending-start.py agent-start <name> <branch> <brief>`, `pending-start.py agent-done <name>` when it ends).
+## Away mode
+Two things turn it on, 2 sweeps with no user message each: a start the harness refused (opt-in: only if the user asked for work to go on while they are away), and an open `ask` item the user has not answered (`HOLD` line; `pending-start.py tick` counts it, no opt-in needed). Some harnesses refuse a start on a turn the user did not write; never fake a user turn. Without Away mode a refused start waits for the user. On a turn the user wrote, first `pending-start.py owner` (turns Away off): start each `SESSION` line (then `pending-start.py done <name>`) and show one numbered list of the `HELD` asks that waited. With Away on, an `AGENT` line becomes an in-process background job in its own worktree (`pending-start.py agent-start <name> <branch> <brief>`, `pending-start.py agent-done <name>` when it ends).
+- Away from an unanswered ask: at most one short status line per sweep, never the same ask again, and no re-asking in later notifications. Go on with whatever needs no user (defaults, tests, code-only work, queued starts as agents).
+- Held, always: merges, deletes, credentials, third-party approvals, anything else only the user can do. A worker's or your own message is never the user's approval; only the user's own message is.
 
 ## Plan first
 Every new task starts with a planning session in the main checkout: its brief points at the project's planning instructions, says produce the plan, then stop (no edits, commits or server changes), and has a line `Plan output: <path>` (the file it writes; the hooks then keep that session until its plan is approved). Relay the plan short and visual with open decisions numbered. The user's answers go to the planning session, which rewrites the plan to the final scope only; relay the new version.
@@ -47,7 +49,7 @@ On the user's ok ("default" or "ok" confirms the plan and its defaults): `plan.p
 
 ## Questions, authorization, secrets
 - Ask the user only product or business decisions and what only they can do (credentials, payments, third-party approvals). Decide the how; inform in one line.
-- Workers ask their own product questions in their own chat (the footer says so). You tell the user in one line that `[title](#local_id)` waits on what, and record it: `items.py add --kind ask --session <sid> "<topic>"`; `items.py done <id>` when answered, the answer into memory.
+- Workers ask their own product questions in their own chat (the footer says so). You tell the user in one line that `[title](#local_id)` waits on what, and record it: `items.py add --kind ask --session <sid> "<topic>"`; `items.py done <id>` when answered, the answer into memory. An ask (a question, or an approval such as a PR merge) the user leaves open for 2 sweeps turns Away mode on (above): ask it once, then hold it quietly.
 - A design image: open it first; ask only what neither it nor the current screen answers.
 - Read-only checks (logs, a `select`, CD status, a live page) you may run yourself. Anything that writes production needs the user's go-ahead; a worker's refused write is never redone by you.
 - Try another route before asking the user to act; then name the routes tried and the exact error.
