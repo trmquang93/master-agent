@@ -5,6 +5,8 @@ Why: the app continues a session only when NO session it started is still workin
 reports queue up unread. A Stop hook (every Claude Code session runs it) drops a line into the
 inbox of the focus that owns the stopping session; that focus's Monitor prints it, which wakes
 its master. A session that no focus owns goes to the duty focus. Master sessions are ignored.
+For an owned worker it also forwards what the user typed in that worker's own chat: transcript
+records with turnOrigin "human" (and question-card answers) since the last stop, read at the Stop.
 
 Commands (the focus is the one this session holds)
   hook                        Stop hook entry (JSON on stdin). Always exits 0, prints nothing.
@@ -20,6 +22,8 @@ Commands (the focus is the one this session holds)
                               it runs sweep.py itself and prints what the sweep printed, nothing when
                               there is no change, so a quiet project costs the master no turn.
                               MEMORY from kind text | STOPPED|UNOWNED worktree session time text
+                              | USER_MSG worker session time text (what the user typed in an owned
+                              worker's own chat, 300 chars, secrets redacted; before its STOPPED)
                               | the sweep's ACTION lines, SESSIONS, QUIET (only with SESSIONS)
                               Ends with ERROR TAKEN_OVER when another session takes the focus.
   quiet yes|no --notes N      Sweep bookkeeping. `yes` when the sweep printed QUIET and reports.py
@@ -34,8 +38,10 @@ Hook in ~/.claude/settings.json:
     "command": "python3 -I ~/.claude/skills/master-agent/bridge-inbox.py hook"}]}]
 """
 import argparse
+import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -143,20 +149,166 @@ def owner_by_worktree(records, cwd):
 
 
 def route(notes, repo, root, ids, event):
-    """Drop the event into the inbox of the one focus of this project that should see it."""
+    """The one focus of this project that should see the event: (focus id, "stop"|"unowned", worker
+    record or None), or (None, None, None) for a master session or a session nobody here owns."""
     records = focus.load_all(notes)
     host = event["host"]
     for record in records.values():
         masters = record["past_sessions"] + ([record["session"]] if record["session"] else [])
         if any((host and m["host"] == host) or m.get("cli") in ids for m in masters):
-            return
+            return None, None, None
     owner = focus.owner_of(records, host) if host else None
-    fid = owner["id"] if owner else owner_by_worktree(records, event["cwd"])
-    kind = "stop"
-    if not fid and root == repo:
-        fid, kind = focus.duty_focus(records), "unowned"
+    if owner:
+        return owner["id"], "stop", next(w for w in owner["workers"] if w["id"] == host)
+    fid = owner_by_worktree(records, event["cwd"])
     if fid:
-        common.append_line(os.path.join(notes, "focus", fid, "state", "inbox.jsonl"), {"type": kind, **event})
+        return fid, "stop", None
+    if root == repo:
+        return focus.duty_focus(records), "unowned", None
+    return None, None, None
+
+
+# -- what the user typed in a worker's own chat (USER_MSG) -------------------------------------
+USER_MSG_CHARS = 300
+USER_MSG_MAX = 5  # per worker per stop; the rest is one "+k earlier messages" line
+FIRST_SCAN_BYTES = 2_000_000
+SEEN_KEEP = 50
+REMINDER = re.compile(r"<system-reminder>.*?(</system-reminder>|$)", re.S)
+# What `! cmd` or a local command printed: kept out, only the command line is forwarded.
+SHELL_OUTPUT = re.compile(r"<(bash-stdout|bash-stderr|local-command-stdout|local-command-stderr)>.*?(</\1>|$)", re.S)
+SHELL_INPUT = re.compile(r"<bash-input>(.*?)(</bash-input>|$)", re.S)
+COMMAND = re.compile(r"<command-name>\s*(.*?)\s*</command-name>.*?(?:<command-args>(.*?)</command-args>|$)", re.S)
+SECRETS = [
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)", re.S), "[redacted]"),
+    # name = value, name: value, "my password is value"; also DB_PASSWORD=, GITHUB_TOKEN=, AWS_SECRET_ACCESS_KEY=
+    (re.compile(r"(?i)((?<![a-z0-9])\w*(?:pass(?:word|wd)?|pwd|token|secret|api[_-]?key|access[_-]?key|credentials?)"
+                r"\w*)(\s*[:=]\s*|\s+is\s+)\S+"), r"\1\2[redacted]"),
+    (re.compile(r"(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1\2[redacted]"),
+    (re.compile(r"(://[^:/@\s]+:)[^@\s]+@"), r"\1[redacted]@"),  # user:password@host in a URL
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"), "[redacted]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), "[redacted]"),
+    (re.compile(r"\bxox[abpr]-[A-Za-z0-9-]{10,}"), "[redacted]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[redacted]"),
+    (re.compile(r"\b[0-9a-fA-F]{32,}\b"), "[redacted]"),
+    # A long run of mixed case and digits (base64-like). '/' is left out so paths stay readable.
+    (re.compile(r"(?<![A-Za-z0-9+=_-])(?=[A-Za-z0-9+=_-]*[0-9])(?=[A-Za-z0-9+=_-]*[a-z])"
+                r"(?=[A-Za-z0-9+=_-]*[A-Z])[A-Za-z0-9+=_-]{32,}"), "[redacted]"),
+]
+
+
+def redact(text):
+    """Best effort: blank out what looks like a key, token or password."""
+    for pattern, repl in SECRETS:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def excerpt(text):
+    text = redact(one_line(text, 4 * USER_MSG_CHARS))
+    return text if len(text) <= USER_MSG_CHARS else text[:USER_MSG_CHARS - 1] + "…"
+
+
+def user_text(record):
+    """What the user typed into this transcript record, or None when the record is not that."""
+    if not isinstance(record, dict) or record.get("type") != "user":
+        return None
+    if any(record.get(k) for k in ("isCompactSummary", "isVisibleInTranscriptOnly", "isMeta", "isSidechain")):
+        return None
+    answered = record.get("toolUseResult")
+    if isinstance(answered, dict) and isinstance(answered.get("answers"), dict) and "questions" in answered:
+        pairs = [f'"{q}" = "{a}"' for q, a in answered["answers"].items()]  # a question card the user answered
+        return "answered: " + "; ".join(pairs) if pairs else None
+    origin = record.get("turnOrigin")
+    if origin is None and isinstance(record.get("origin"), dict):
+        origin = record["origin"].get("kind")
+    if origin != "human":  # a brief, a session's message, a notification, or a schema we do not know
+        return None
+    content = record.get("message", {}).get("content")
+    blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+    if not isinstance(blocks, list):
+        return None
+    parts = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text":
+            text = SHELL_OUTPUT.sub("", REMINDER.sub("", str(block.get("text", ""))))
+            text = SHELL_INPUT.sub(lambda m: "! " + m.group(1).strip(), text)
+            command = COMMAND.search(text)
+            if command:
+                text = f"{command.group(1)} {command.group(2) or ''}"
+            parts.append(text.strip())
+        elif block.get("type") == "image":
+            parts.append("[image]")
+    text = " ".join(p for p in parts if p)
+    return text or None
+
+
+def typed_messages(transcript, cursor):
+    """New user-typed messages since the cursor: ([(key, timestamp, text)], new cursor)."""
+    seen = list(cursor.get("seen", [])) if isinstance(cursor.get("seen"), list) else []
+    offset = cursor.get("offset", 0) if cursor.get("transcript") == transcript else 0
+    found = []
+    with open(transcript, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        if not isinstance(offset, int) or offset > size:
+            offset = 0  # rewritten or a different file: `seen` keeps it from sending twice
+        position = offset or max(0, size - FIRST_SCAN_BYTES)
+        f.seek(position)
+        if position != offset:
+            position += len(f.readline())  # a first scan of a long file starts mid-line
+        # Line by line, so a turn with huge tool results never sits in memory at once.
+        for line in iter(f.readline, b""):
+            if not line.endswith(b"\n"):
+                break  # a line still being written waits for the next stop
+            position += len(line)
+            if b'"user"' not in line or (b'"tool_result"' in line and b'"answers"' not in line):
+                continue  # assistant turns, attachments, tool output (bar question cards): not worth parsing
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            text = user_text(record)
+            key = isinstance(record, dict) and (record.get("uuid") or record.get("promptId"))
+            if text and key and key not in seen:
+                seen.append(key)
+                found.append((key, record.get("timestamp", ""), text))
+    return found, {"transcript": transcript, "offset": position, "seen": seen[-SEEN_KEEP:]}
+
+
+def local_time(stamp):
+    try:
+        return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone().strftime(
+            "%Y-%m-%dT%H:%M:%S%z")
+    except (AttributeError, ValueError):
+        return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def user_messages(notes, fid, worker, event, transcript):
+    """The user_msg inbox events of this stop and the cursor to save once they are written."""
+    who = event["host"] or event["session"]
+    if not transcript or not who:
+        return [], None
+    name = re.sub(r"[^\w.-]", "_", who) + ".json"
+    path = os.path.join(notes, "state", "user-msg", name)  # not per focus: a moved worker keeps its cursor
+    cursor = {}
+    for candidate in (path, os.path.join(notes, "focus", fid, "state", "user-msg", name)):  # 2nd: older layout
+        try:
+            cursor = common.load_json(candidate, None)
+        except common.BridgeError:
+            cursor = None
+        if cursor is not None:
+            break
+    found, cursor = typed_messages(transcript, cursor if isinstance(cursor, dict) else {})
+    name = (worker or {}).get("name") or os.path.basename(str(event["cwd"]).rstrip("/"))
+    base = {"type": "user_msg", "host": event["host"], "session": event["session"], "cwd": event["cwd"],
+            "name": name}
+    events = [{**base, "ts": local_time(ts), "prompt_id": key, "text": excerpt(text)} for key, ts, text in found]
+    if len(events) > USER_MSG_MAX:
+        more = len(events) - USER_MSG_MAX
+        events = [{**base, "ts": events[0]["ts"], "prompt_id": "",
+                   "text": f"+{more} earlier messages: read the worker's turn"}] + events[-USER_MSG_MAX:]
+    return events, (path, cursor)
 
 
 def cmd_hook():
@@ -183,7 +335,21 @@ def cmd_hook():
             pass
     for notes, repo in projects.items():
         try:  # one broken project must not silence the others
-            route(notes, repo, root, ids, event)
+            fid, kind, worker = route(notes, repo, root, ids, event)
+            if not fid:
+                continue
+            inbox = os.path.join(notes, "focus", fid, "state", "inbox.jsonl")
+            typed, cursor = [], None
+            if kind == "stop":
+                try:  # what the user typed in the worker; never at the cost of the stop line
+                    typed, cursor = user_messages(notes, fid, worker, event, transcript)
+                except Exception:
+                    typed, cursor = [], None
+            for line in typed:  # before the stop line: a drain never sees the stop without them
+                common.append_line(inbox, line)
+            common.append_line(inbox, {"type": kind, **event})
+            if cursor:
+                common.write_json(*cursor)
         except Exception:
             pass
 
@@ -257,6 +423,9 @@ def print_events(chunk):
             event = json.loads(line)
             if event.get("type") == "memory":
                 out("MEMORY", event.get("from", ""), event.get("kind", ""), one_line(event.get("text"), 2000))
+            elif event.get("type") == "user_msg":  # every one, in order: unlike stops, none replaces another
+                out("USER_MSG", event.get("name", ""), event.get("host", ""), event.get("ts", ""),
+                    one_line(event.get("text"), 2 * USER_MSG_CHARS))
             else:
                 stopped[event.get("host") or event.get("session") or event.get("cwd")] = event
         except (ValueError, AttributeError):

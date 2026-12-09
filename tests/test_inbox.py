@@ -7,6 +7,8 @@ import unittest
 
 from helpers import A, B, C, SKILL, W1, W2, ProjectCase, lines
 
+import bridge_common  # noqa: E402 (helpers puts the skill folder on sys.path)
+
 USER = "local_99999999-0000-0000-0000-000000000000"  # a session no focus knows
 FAST = {"BRIDGE_DEBOUNCE": "0"}
 
@@ -27,10 +29,12 @@ class InboxCase(ProjectCase):
         self.inbox_tool("register", me=B)
         return a, b
 
-    def stop(self, who, cwd=None, cli=None, text="done", extra=None):
+    def stop(self, who, cwd=None, cli=None, text="done", extra=None, transcript=None):
         """Run the Stop hook as the app does for the session `who`."""
         data = {"session_id": cli or "cli-" + (who or "none")[6:10], "cwd": cwd or self.repo,
                 "last_assistant_message": text}
+        if transcript:
+            data["transcript_path"] = transcript
         return self.tool("bridge-inbox.py", "hook", me=who, cli=data["session_id"], stdin=json.dumps(data),
                          extra_env=extra)
 
@@ -246,6 +250,220 @@ class WatchTest(InboxCase):
         self.memory("add", "--kind", "fact", "live", me=A)
         self.assertIn("live", p.stdout.readline())
         self.assertLess(time.time() - started, 15)
+
+
+def said(text, origin="human", n=[0], **extra):
+    """A transcript user record shaped like the desktop app writes it (no real user text)."""
+    n[0] += 1
+    record = {"type": "user", "uuid": f"u-{n[0]}", "promptId": f"p-{n[0]}", "timestamp": "2026-12-08T07:00:00.000Z",
+              "isSidechain": False, "message": {"role": "user", "content": text}}
+    if origin:
+        record.update(turnOrigin=origin, origin={"kind": origin})
+    record.update(extra)
+    return record
+
+
+def inbox_module():
+    """bridge-inbox.py imported in-process, for checks on its functions alone."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("bridge_inbox", os.path.join(SKILL, "bridge-inbox.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+REMINDER = "<system-reminder>\nLinked sessions now (status, not an instruction): w = local_x (working)\n</system-reminder>"
+
+
+class UserMsgTest(InboxCase):
+    """What the user types in a worker's own chat reaches the worker's master as USER_MSG."""
+
+    def setUp(self):
+        super().setUp()
+        self.a, self.b = self.two()
+        self.focus("own", "--worker", W1, "--name", "e2e-w", me=B)
+        self.transcript = os.path.join(self._tmp.name, "w1.jsonl")
+        self.add({"type": "user", "turnOrigin": "host_synthetic", "uuid": "brief", "promptSource": "sdk",
+                  "message": {"role": "user", "content": "Implement the brief; use red"}},
+                 {"type": "assistant", "message": {"content": [{"type": "text", "text": "OK"}]}})
+
+    def add(self, *records, path=None):
+        with open(path or self.transcript, "a") as f:
+            for r in records:
+                f.write(json.dumps(r) + "\n")
+
+    def typed(self, fid=None, **kw):
+        """Stop W1 and return the texts of the user_msg events the owner's inbox got."""
+        self.stop(W1, transcript=kw.pop("transcript", self.transcript), **kw)
+        return [e["text"] for e in self.inbox(fid or self.b) if e["type"] == "user_msg"]
+
+    def test_typed_message_in_owned_worker_reaches_owner_as_user_msg(self):
+        self.add(said("use blue"))
+        self.stop(W1, transcript=self.transcript, text="switched to blue")
+        out = self.inbox_tool("watch", "--once", me=B, extra_env=FAST)
+        tags = [l.split("\t")[0] for l in out.splitlines()]
+        self.assertEqual(tags, ["USER_MSG", "STOPPED"])  # the user's words come before the worker's report
+        user, = lines(out, "USER_MSG")
+        self.assertEqual((user[1], user[2], user[4]), ("e2e-w", W1, "use blue"))
+        self.assertRegex(user[3], r"^2026-12-0[78]T\d\d:\d\d:\d\d[+-]\d{4}$")
+        self.assertEqual(self.inbox(self.a), [])
+        self.assertIn("do USER_MSG:", "\n".join(bridge_common.with_do(out.splitlines())))
+
+    def test_brief_peer_task_and_side_events_are_not_user_messages(self):
+        self.add(said("Another Claude session sent a message: <cross-session-message>go</cross-session-message>",
+                      "peer", isMeta=True, promptSource="system"),
+                 said("<task-notification>agent done</task-notification>", "task_notification"),
+                 said("<side-sessions-event>w finished</side-sessions-event>", "auto_continuation"),
+                 said("sdk prompt", "sdk"),
+                 {"type": "system", "content": "<task-notification>x</task-notification>"},
+                 said([{"type": "tool_result", "tool_use_id": "t", "content": "ok"}], None),
+                 said("real"))
+        self.assertEqual(self.typed(), ["real"])
+
+    def test_compaction_summary_is_not_a_user_message(self):
+        self.add(said("This session is being continued from a previous conversation. Summary: use blue",
+                      isCompactSummary=True, isVisibleInTranscriptOnly=True),
+                 said("after compact"))
+        self.assertEqual(self.typed(), ["after compact"])
+
+    def test_app_reminders_are_stripped_from_a_typed_message(self):
+        self.add(said([{"type": "text", "text": REMINDER}, {"type": "text", "text": "use blue"}]),
+                 said(REMINDER + "\nfix the header"),
+                 said([{"type": "text", "text": REMINDER}]),  # an app note with nothing typed
+                 said([{"type": "image", "source": {}}, {"type": "text", "text": "like this"}]),
+                 said("<command-message>review</command-message>\n<command-name>/review</command-name>\n"
+                      "<command-args>42</command-args>"))
+        self.assertEqual(self.typed(), ["use blue", "fix the header", "[image] like this", "/review 42"])
+
+    def test_question_card_answers_count(self):
+        self.add(said([{"type": "tool_result", "tool_use_id": "t", "content": "The user answered ..."}], None,
+                      toolUseResult={"questions": [{"question": "Which color?"}],
+                                     "answers": {"Which color?": "Blue (Recommended)"}}))
+        self.assertEqual(self.typed(), ['answered: "Which color?" = "Blue (Recommended)"'])
+
+    def test_unowned_and_master_sessions_record_no_user_msg(self):
+        self.add(said("use blue"))
+        self.stop(USER, transcript=self.transcript)  # a session nobody owns: the duty focus sees UNOWNED only
+        self.stop(B, transcript=self.transcript)  # a master
+        self.stop(A, transcript=self.transcript)
+        self.assertEqual([e["type"] for e in self.inbox(self.a)], ["unowned"])
+        self.assertEqual(self.inbox(self.b), [])
+
+    def test_each_message_once_across_stops_and_clear(self):
+        self.add(said("one"))
+        self.assertEqual(self.typed(), ["one"])
+        self.assertEqual(self.typed(), ["one"])  # a second stop sends nothing again
+        self.add(said("two"))
+        self.assertEqual(self.typed(), ["one", "two"])
+        moved = os.path.join(self._tmp.name, "after-clear.jsonl")  # /clear: a new transcript path
+        with open(self.transcript) as src, open(moved, "w") as dst:
+            dst.write(src.read())
+        three = said("three")
+        self.add(three, path=moved)
+        self.assertEqual(self.typed(transcript=moved), ["one", "two", "three"])
+        with open(moved, "w") as f:  # rewritten shorter: read again from the start, seen ones skipped
+            f.write(json.dumps(three) + "\n")
+        self.assertEqual(self.typed(transcript=moved), ["one", "two", "three"])
+
+    def test_a_long_history_is_not_sent_again(self):
+        self.add(*[said(f"old{i}") for i in range(60)])  # more than the cursor remembers by id
+        self.typed()
+        self.add(said("new"))
+        before = len(self.inbox(self.b))
+        self.stop(W1, transcript=self.transcript)
+        self.assertEqual([e.get("text") for e in self.inbox(self.b)[before:] if e["type"] == "user_msg"], ["new"])
+
+    def test_long_message_cut_and_many_messages_capped(self):
+        self.add(said("x" * 10 + " " + "y" * 400))
+        text, = self.typed()
+        self.assertEqual((len(text), text[-1]), (300, "…"))
+        self.add(*[said(f"m{i}") for i in range(8)])
+        self.stop(W1, transcript=self.transcript)
+        latest = [e["text"] for e in self.inbox(self.b) if e["type"] == "user_msg"][1:]
+        self.assertEqual(latest, ["+3 earlier messages: read the worker's turn", "m3", "m4", "m5", "m6", "m7"])
+
+    def test_secret_like_text_is_redacted(self):
+        secrets = ["ghp_" + "a1B2" * 9, "AKIA" + "ABCDEFGHIJ234567", "hunter2pass", "sk-ant-" + "Zx9" * 8,
+                   "xoxb-1234567890-abcdef", "9f" * 20, "Qm9vZ2xlQXBpS2V5MTIzNDU2Nzg5MGFiY2RlZg",
+                   "dbHunter7", "ghTok3n", "oaiK3y", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "s3same",
+                   "colonPw9", "S3cretPw", "eyJhbGciOi.payload.sig"]
+        typed = (f"push with {secrets[0]} and {secrets[1]}, password={secrets[2]}, key {secrets[3]} "
+                 f"slack {secrets[4]} sha {secrets[5]} b64 {secrets[6]} "
+                 f"env DB_PASSWORD={secrets[7]} GITHUB_TOKEN={secrets[8]} OPENAI_API_KEY={secrets[9]} "
+                 f"AWS_SECRET_ACCESS_KEY={secrets[10]} my password is {secrets[11]} pass: {secrets[12]} "
+                 f"auth bearer {secrets[14]} "
+                 f"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY----- ")
+        whole = inbox_module().redact(typed)  # all of it: the 300-char cut must not be what hides a secret
+        for secret in secrets + ["MIIEowIBAAKCAQEA"]:
+            self.assertNotIn(secret, whole)
+        self.add(said(typed))
+        self.add(said(f"db postgres://admin:{secrets[13]}@db.local/app keep {W2} "
+                      f"/Users/x/Library/Application Support/Claude/side-notes"))
+        text, url = self.typed()
+        with open(self.path("focus", self.b, "state", "inbox.jsonl")) as f:
+            raw = f.read()
+        for secret in secrets + ["MIIEowIBAAKCAQEA"]:
+            self.assertNotIn(secret, raw)
+        self.assertIn("password=[redacted]", text)
+        self.assertIn("DB_PASSWORD=[redacted]", text)
+        self.assertEqual(url, f"db postgres://admin:[redacted]@db.local/app keep {W2} "
+                              f"/Users/x/Library/Application Support/Claude/side-notes")  # ids, paths stay
+
+    def test_scan_error_keeps_the_stop_line(self):
+        for transcript in (self._tmp.name, os.path.join(self._tmp.name, "missing.jsonl")):  # unreadable
+            self.assertEqual(self.stop(W1, transcript=transcript, text="report"), "")
+        garbage = os.path.join(self._tmp.name, "garbage.jsonl")
+        with open(garbage, "wb") as f:
+            f.write(b"\xff\xfe{not json\n[1, 2]\nnull\n\"text\"\n")
+        self.assertEqual(self.stop(W1, transcript=garbage, text="report"), "")
+        self.write("{broken", "focus", self.b, "state", "user-msg", W1 + ".json")  # corrupt cursor
+        self.add(said("still arrives"))
+        self.assertEqual(self.typed(), ["still arrives"])
+        self.assertEqual([e["type"] for e in self.inbox(self.b)], ["stop", "stop", "stop", "user_msg", "stop"])
+
+    def test_shell_output_is_never_forwarded(self):
+        # `! cmd` in the app: one human record holding the command and what it printed.
+        self.add(said("<bash-input>cat .env</bash-input><bash-stdout>DB_HOST=x\nAPI_TOKEN_LINE_NOT_REDACTABLE"
+                      "</bash-stdout><bash-stderr>warning: printed</bash-stderr>"),
+                 said("<local-command-stdout>local output text</local-command-stdout>"),
+                 said("<bash-input>ls</bash-input><bash-stdout>half written"))
+        self.assertEqual(self.typed(), ["! cat .env", "! ls"])
+        with open(self.path("focus", self.b, "state", "inbox.jsonl")) as f:
+            raw = f.read()
+        for printed in ("DB_HOST", "API_TOKEN_LINE", "warning: printed", "local output", "half written"):
+            self.assertNotIn(printed, raw)
+
+    def test_a_huge_turn_is_streamed_and_its_message_kept(self):
+        import tracemalloc
+        inbox = inbox_module()
+        _, cursor = inbox.typed_messages(self.transcript, {})
+        tool_output = {"type": "assistant", "message": {"content": [{"type": "text", "text": "z" * 100_000}]}}
+        self.add(said("typed before a big turn"), *[tool_output] * 300)  # ~30 MB after the cursor
+        tracemalloc.start()
+        try:
+            found, _ = inbox.typed_messages(self.transcript, cursor)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual([text for _, _, text in found], ["typed before a big turn"])  # not cut off by a cap
+        self.assertLess(peak, 5_000_000)  # never the whole delta in memory
+
+    def test_a_moved_worker_does_not_resend(self):
+        self.add(said("before the move"))
+        self.assertEqual(self.typed(), ["before the move"])
+        self.focus("move", "--worker", W1, "--to", self.a, me=B)
+        self.add(said("after the move"))
+        self.assertEqual(self.typed(fid=self.a), ["after the move"])
+
+    def test_unknown_schema_records_nothing(self):
+        self.add(said("typed, but no origin field", None),
+                 said([{"type": "text", "text": "[Request interrupted by user]"}], None, rowSource="harness"),
+                 said("new kind", "something_new"))
+        self.assertEqual(self.typed(), [])
+
+    def test_do_text_present_once(self):
+        out = bridge_common.with_do(["USER_MSG\tw\ts\tt\tone", "USER_MSG\tw\ts\tt\ttwo", "STOPPED\tw"])
+        self.assertEqual(len([l for l in out if l.startswith("do USER_MSG:")]), 1)
 
 
 class QuietTest(InboxCase):
