@@ -119,6 +119,20 @@ class OwnershipTest(ProjectCase):
         self.focus("own", "--worker", W1, "--remove")
         self.assertEqual(self.record(a)["workers"], [])
 
+    def test_own_remove_refuses_open_plan(self):
+        a = self.create("web")
+        plan = os.path.join(self.notes, "focus", a, "briefs", "x-plan.md")
+        self.write("# plan\n", "focus", a, "briefs", "x-plan.md")
+        self.focus("own", "--worker", W1, "--name", "x-plan")
+        self.tool("plan.py", "mark", W1, "--path", plan, "--notes", self.notes)
+        out = self.focus("own", "--worker", W1, "--remove", ok=False)
+        self.assertIn("not approved yet", out)
+        self.assertIn(f"plan.py drop {W1}", out)
+        self.assertEqual([w["id"] for w in self.record(a)["workers"]], [W1])
+        self.tool("plan.py", "drop", W1, "--reason", "owner: not needed", "--notes", self.notes)
+        self.focus("own", "--worker", W1, "--remove")
+        self.assertEqual(self.record(a)["workers"], [])
+
     def test_cannot_own_a_worker_of_another_focus(self):
         a = self.create("web", me=A)
         b = self.create("ios", me=B)

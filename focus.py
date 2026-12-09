@@ -17,7 +17,9 @@ Commands (all take --notes N; --sessions is the JSON array from
   --sessions defaults to the cache the List sessions hook keeps (<notes>/state/sessions.json, fresh for
   10 minutes); a given list also refreshes that cache
   own --worker SID [--name N] [--worktree P] [--branch B] [--pr N]... [--docs-pr N]... [--remove]
-                                            a removed worker's PRs stay with the focus (past_work)
+                                            a removed worker's PRs stay with the focus (past_work); a
+                                            planning worker whose plan is not approved or dropped (plan.py)
+                                            is refused
   move --worker SID --to ID                 hand a worker and its claims to another focus
   claim --name N --path P [--path P]...     before starting a writer: record what it will edit (N is the
                                             session name). OVERLAP focus holder their-path your-path,
@@ -450,6 +452,10 @@ def cmd_own(a, notes, me):
     worker = next((w for w in mine["workers"] if w["id"] == a.worker), None)
     new = not worker and not a.remove
     if a.remove:
+        import plan
+        problem = plan.gate_problem(notes, mine["id"], worker) if worker else None
+        if problem:  # the archive hook would no longer see this worker
+            raise common.BridgeError(problem)
         if worker:  # its PRs may merge or deploy after the session is archived
             retire(mine, worker)
         mine["claims"] = [c for c in mine["claims"] if c.get("worker") != a.worker]

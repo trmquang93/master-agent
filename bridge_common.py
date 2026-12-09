@@ -232,6 +232,13 @@ DO = {
     "DUE": "the open item's time has come: do it, or move its date (items.py)",
     "STALE_ITEM": "the open item's session is archived: close it (items.py done) or reword it",
     "ERROR": "a script failed: read the line; if it repeats, tell the user",
+    "PLAN_PENDING": "a planning session waits on the owner: the owner's answers go to that session (it rewrites the "
+                    "plan); on the owner's ok run `plan.py approve <sid>`; never archive it before",
+    "PLAN_OPEN": "a planning session is recorded: relay its plan to the owner when it reports; approve only on "
+                 "their ok",
+    "PLAN_APPROVED": "the plan is approved as it is now: start the implementation with `Plan: <path>`; the planning "
+                     "session may be archived",
+    "PLAN_DROPPED": "the plan is dropped with the owner's reason: the planning session may be archived",
 }
 
 

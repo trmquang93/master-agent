@@ -7,7 +7,7 @@ import unittest
 from helpers import A, B, SKILL, W1, ProjectCase
 
 SCRIPTS = ("bridge.py", "focus.py", "memory.py", "items.py", "bridge-inbox.py", "sweep.py", "reports.py",
-           "pending-start.py")
+           "pending-start.py", "plan.py")
 SPAN = re.compile(r"`(?:python3 -I \S*/)?((?:%s) [^`]*)`" % "|".join(map(re.escape, SCRIPTS)))
 
 with open(os.path.join(SKILL, "SKILL.md"), encoding="utf-8") as handle:
@@ -54,7 +54,8 @@ class SkillTextTest(ProjectCase):
                        "bridge.py hooks install", "focus.py own", "focus.py move", "focus.py claim",
                        "memory.py add", "memory.py lock", "memory.py unlock", "items.py add", "items.py done",
                        "bridge-inbox.py watch", "pending-start.py owner", "pending-start.py add",
-                       "pending-start.py agent-start", "pending-start.py agent-done", "pending-start.py done"):
+                       "pending-start.py agent-start", "pending-start.py agent-done", "pending-start.py done",
+                       "plan.py approve", "plan.py drop", "plan.py list"):
             self.assertIn(needed, found)
 
     def test_short_enough_to_follow(self):

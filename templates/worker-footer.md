@@ -4,6 +4,7 @@ Rules from your master session ({master}); they hold for this whole task.
 
 - Report, ask and raise blockers to session `{master}` with your harness's message-a-session capability. If you cannot reach it, write the question or blocker to `{agents}` and stop; the master reads that file.
 - Product questions and design approvals: ask the user in your own chat, with options and a default, and wait there.
+- Planning session (your brief has `Plan output:`): when your master relays answers, rewrite the plan file to the final scope (drop rejected options), then report.
 - Commit at each meaningful step and push regularly. Never merge.
 - Verify before PR. No PR until you ran the change end to end, not tests alone:
   1. Pass condition: one observable sentence, before testing.

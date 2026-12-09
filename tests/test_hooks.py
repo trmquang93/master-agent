@@ -7,9 +7,12 @@ import sys
 import time
 import unittest
 
-from helpers import A, B, SKILL, W1, W2, ProjectCase, lines
+from helpers import A, B, C, SKILL, W1, W2, ProjectCase, lines
 
 EVENTS = ("session-start", "prompt", "pre-tool", "post-tool", "wait")
+# SendMessage as the app records it (transcript of 2026-12-08): {to, message, summary} in, a JSON body in a text block out.
+SENT = [{"type": "text", "text": json.dumps({"success": True, "message": "Forwarded to Claude Desktop's session messaging: "
+         "Message delivered to session local_… (\"x\"); its turn has started on it. (delivery: delivered; message_id: m1)"})}]
 
 
 def blocks(text):
@@ -17,9 +20,11 @@ def blocks(text):
 
 
 def post(tool, given, response):
-    return json.dumps({"session_id": "cli", "cwd": "/x", "hook_event_name": "PostToolUse",
-                       "tool_name": tool, "tool_input": given, "tool_response": response,
-                       "mcp_server": {"name": tool.split("__")[1], "source": "sdk"}})
+    payload = {"session_id": "cli", "cwd": "/x", "hook_event_name": "PostToolUse",
+               "tool_name": tool, "tool_input": given, "tool_response": response}
+    if tool.startswith("mcp__"):  # a built-in tool (SendMessage) has no server
+        payload["mcp_server"] = {"name": tool.split("__")[1], "source": "sdk"}
+    return json.dumps(payload)
 
 
 def started(sid, name):
@@ -95,6 +100,19 @@ class IsolationTest(HookCase):
         for event in EVENTS[:4]:
             for payload in (listed(row(W1)), started(W1, "x")):
                 self.assertNotRegex(self.hook(event, payload).stdout, r'"(allow|ask)"|"continue"')
+
+    def test_non_master_silent_for_new_tools(self):
+        self.create("web", me=A)
+        self.focus("own", "--worker", W1, "--name", "x-plan", me=A)
+        payloads = (pre("mcp__ccd_session_mgmt__archive_session", {"session_id": W1}),
+                    pre("mcp__ccd_session_mgmt__delete_session", {"session_ids": [W1]}),
+                    post("SendMessage", {"to": W1, "message": "answers", "summary": "relay"}, SENT),
+                    post("mcp__ccd_session_mgmt__send_message", {"session_id": W1, "message": "a"}, blocks("ok")))
+        for me in (None, B):
+            for event in EVENTS[:4]:
+                for payload in payloads:
+                    r = self.hook(event, payload, me=me)
+                    self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""), (me, event, payload))
 
 
 class PostToolTest(HookCase):
@@ -259,6 +277,45 @@ class InstallerTest(HookCase):
         backup = lines(out, "BACKUP")[0][1]
         with open(backup) as f:
             self.assertEqual(f.read(), self.original)
+
+
+    def test_installer_matchers(self):
+        self.bridge("hooks", "install")
+        groups = json.loads(self.current())["hooks"]
+        pre_matcher = next(g["matcher"] for g in groups["PreToolUse"] if "bridge-hook.py" in json.dumps(g))
+        post_matcher = next(g["matcher"] for g in groups["PostToolUse"] if "bridge-hook.py" in json.dumps(g))
+        for tool in ("mcp__ccd_session_mgmt__archive_session", "mcp__ccd_session_mgmt__delete_session"):
+            self.assertIn(tool, pre_matcher.split("|"))
+        for tool in ("SendMessage", "mcp__ccd_session_mgmt__send_message"):
+            self.assertIn(tool, post_matcher.split("|"))
+        self.assertTrue(self.complete())
+        # An install from before this change: same events and arguments, the old matchers.
+        old = json.loads(self.current())
+        for event, matcher in (("PreToolUse", "mcp__ccd_session__start_session|Edit|Write|NotebookEdit|Bash"),
+                               ("PostToolUse", "mcp__ccd_session__start_session|mcp__ccd_session_mgmt__list_sessions"
+                                               "|mcp__ccd_session_mgmt__get_session|mcp__ccd_session_mgmt__archive_session")):
+            next(g for g in old["hooks"][event] if "bridge-hook.py" in json.dumps(g))["matcher"] = matcher
+        with open(self.settings, "w") as f:
+            f.write(json.dumps(old))
+        self.assertFalse(self.complete())
+        status = self.bridge("hooks", "status")
+        self.assertTrue(status.startswith("PARTIAL"), status)
+        self.assertIn("stale", status)
+        self.bridge("hooks", "install")
+        self.assertTrue(self.complete())
+
+    def complete(self):
+        import importlib
+        bridge = importlib.import_module("bridge")
+        before = os.environ.get("BRIDGE_SETTINGS")
+        os.environ["BRIDGE_SETTINGS"] = self.settings
+        try:
+            return bridge.hooks_complete()
+        finally:
+            if before is None:
+                del os.environ["BRIDGE_SETTINGS"]
+            else:
+                os.environ["BRIDGE_SETTINGS"] = before
 
 
 
@@ -484,6 +541,7 @@ class GuardTest(HookCase):
         self.assertEqual(missing["permissionDecision"], "deny")
         plan = os.path.join(self.notes, "plan.md")
         self.write("# plan", "plan.md")
+        self.tool("plan.py", "approve", "--path", plan, "--notes", self.notes)  # a hand-written plan, approved
         for line in (f"Plan: {plan}", "Plan: none (one-line copy fix)"):
             out = self.decision(start_input(f"Build it.\n{line}", use_worktree=True))
             self.assertNotIn("permissionDecision", out, line)
@@ -537,6 +595,171 @@ class GuardTest(HookCase):
         self.assertEqual(self.decision(start_input(prompt)), {})  # already there: untouched
         self.assertEqual(self.decision(pre("mcp__ccd_session__start_session",
                                            {"initiation": "offer", "title": "Fix it"})), {})
+
+
+class PlanGateTest(HookCase):
+    """A planning session is kept until the owner approves its plan, and its plan is approved as rewritten."""
+
+    def setUp(self):
+        super().setUp()
+        self.fid = self.create("web", me=A)
+        self.plan_file = os.path.join(self.notes, "focus", self.fid, "briefs", "x-plan.md")
+        self.write("# plan v1\n", "focus", self.fid, "briefs", "x-plan.md")
+
+    def decision(self, payload, extra_env=None):
+        r = self.hook("pre-tool", payload, extra_env=extra_env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)["hookSpecificOutput"] if r.stdout else {}
+
+    def plan(self, *args, ok=True):
+        return self.tool("plan.py", *args, "--notes", self.notes, ok=ok)
+
+    def start_planning(self, sid=W1, name="x-plan"):
+        brief = f"Write the plan. PLANNING ONLY.\nPlan output: {self.plan_file}"
+        payload = post("mcp__ccd_session__start_session", {"initiation": "user_asked", "title": "Plan: x",
+                                                            "name": name, "prompt": brief},
+                       blocks(f'Started session "Plan: x" (session_id: {sid}, name: {name}-1). It runs on its own.'))
+        return self.context(self.hook("post-tool", payload))
+
+    def entry(self):
+        return self.data("focus", self.fid, "plans.json")["plans"][os.path.realpath(self.plan_file)]
+
+    def archive(self, sid=W1):
+        return pre("mcp__ccd_session_mgmt__archive_session", {"session_id": sid, "reason": "done"})
+
+    def delete(self, *sids):
+        return pre("mcp__ccd_session_mgmt__delete_session", {"session_ids": list(sids), "reason": "done"})
+
+    def newer(self, seconds=2):
+        later = time.time() + seconds
+        os.utime(self.plan_file, (later, later))
+
+    def test_plan_output_marks_a_planning_worker(self):
+        out = self.start_planning()
+        self.assertEqual(lines(out, "PLAN_OPEN")[0][1:4], [W1, "x-plan", os.path.realpath(self.plan_file)])
+        self.assertIn("do PLAN_OPEN:", out)
+        worker = next(w for w in self.record(self.fid)["workers"] if w["id"] == W1)
+        self.assertEqual(worker["plan"], os.path.realpath(self.plan_file))
+        self.assertEqual((self.entry()["state"], self.entry()["worker"]), ("open", W1))
+
+    def test_plan_like_start_without_marker_is_denied(self):
+        for kw in ({"prompt": "Write the plan. PLANNING ONLY, no edits."}, {"prompt": "x", "title": "Plan: login"},
+                   {"prompt": "x", "name": "login-plan"}, {"prompt": "x\nPlan output: none"}):
+            out = self.decision(start_input(**kw) if "title" not in kw else pre(
+                "mcp__ccd_session__start_session", {"initiation": "user_asked", "name": "n", **kw}))
+            self.assertEqual(out.get("permissionDecision"), "deny", kw)
+            self.assertIn("Plan output:", out["permissionDecisionReason"], kw)
+        for prompt, name in (("PLANNING ONLY.\nPlan output: none (a review, not a plan)", "login-plan"),
+                             (f"PLANNING ONLY.\nPlan output: {self.plan_file}", "login-plan"), ("Fix the crash.", "fix")):
+            out = self.decision(start_input(prompt, name=name))
+            self.assertNotIn("permissionDecision", out, prompt)
+            self.assertIn("updatedInput", out, prompt)
+        self.plan("approve", "--path", self.plan_file)  # a worktree start is implementation: never nudged
+        out = self.decision(start_input(f"PLANNING ONLY\nPlan: {self.plan_file}", name="x-plan", use_worktree=True))
+        self.assertNotIn("permissionDecision", out)
+
+    def test_archive_and_delete_of_open_plan_denied(self):
+        self.start_planning()
+        for payload in (self.archive(), self.delete(W2, W1)):
+            out = self.decision(payload)
+            self.assertEqual(out.get("permissionDecision"), "deny", payload)
+            reason = out["permissionDecisionReason"]
+            self.assertIn(f"plan.py approve {W1}", reason)
+            self.assertIn(f"plan.py drop {W1}", reason)
+            self.assertIn(os.path.realpath(self.plan_file), reason)
+
+    def test_archive_after_approve_or_drop_passes(self):
+        self.start_planning(W1, "one-plan")
+        self.start_planning(W2, "two-plan")  # the same file: the newer session owns the entry
+        self.assertEqual(self.decision(self.archive(W2)).get("permissionDecision"), "deny")
+        self.assertIn("PLAN_APPROVED", self.plan("approve", W2))
+        self.assertEqual(self.decision(self.archive(W2)), {})
+        self.assertEqual(self.decision(self.delete(W2)), {})
+        self.start_planning(W2, "two-plan")  # reopened by a new planning start
+        self.plan("drop", "two-plan", "--reason", "owner: not needed")
+        self.assertEqual(self.entry()["reason"], "owner: not needed")
+        self.assertEqual(self.decision(self.archive(W2)), {})
+
+    def test_non_planning_old_and_foreign_workers_not_gated(self):
+        self.focus("own", "--worker", W2, "--name", "old-plan")  # recorded before this change: no plan field
+        self.assertEqual(self.decision(self.archive(W2)), {})
+        self.start_planning()
+        other = self.create("ios", me=B)
+        self.focus("own", "--worker", C, "--name", "theirs-plan", me=B)
+        r = self.run_script("plan.py", ["mark", C, "--path", self.plan_file, "--notes", self.notes], me=B)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(self.decision(self.archive(C)), {})  # B's worker: not A's business
+        self.assertEqual(self.decision(self.archive("self")), {})
+        self.assertEqual(self.data("focus", other, "plans.json")["plans"][os.path.realpath(self.plan_file)]["worker"], C)
+
+    def test_relay_marks_revising_and_approve_waits_for_rewrite(self):
+        self.start_planning()
+        old = time.time() - 60
+        os.utime(self.plan_file, (old, old))
+        relay = post("SendMessage", {"to": "x-plan-1", "message": "Owner: option 2 only.", "summary": "answers"}, SENT)
+        self.assertEqual(self.context(self.hook("post-tool", relay)), "")  # bookkeeping only
+        self.assertEqual(self.entry()["state"], "revising")
+        out = self.plan("approve", W1, ok=False)
+        self.assertIn("not rewritten since the answers", out)
+        self.assertEqual(self.entry()["state"], "revising")
+        self.assertIn("PLAN_APPROVED", self.plan("approve", W1, "--as-is", "answers kept the plan as it was"))
+        self.plan("reopen", W1)
+        relay = post("mcp__ccd_session_mgmt__send_message", {"session_id": W1, "message": "more"}, blocks("delivered"))
+        self.hook("post-tool", relay)
+        self.assertEqual(self.entry()["state"], "revising")
+        self.plan("approve", W1, ok=False)
+        self.newer()
+        self.assertIn("PLAN_APPROVED", self.plan("approve", W1))
+        self.assertEqual(self.entry()["state"], "approved")
+        self.hook("post-tool", relay)  # after approval a message changes nothing
+        self.assertEqual(self.entry()["state"], "approved")
+
+    def test_impl_start_needs_approved_unchanged_plan(self):
+        def impl(path):
+            return self.decision(start_input(f"Build it.\nPlan: {path}", use_worktree=True))
+
+        unknown = os.path.join(self.notes, "hand.md")
+        self.write("# hand\n", "hand.md")
+        out = impl(unknown)
+        self.assertEqual(out.get("permissionDecision"), "deny")
+        self.assertIn(f"plan.py approve --path {os.path.realpath(unknown)}", out["permissionDecisionReason"])
+        self.plan("approve", "--path", unknown)
+        self.assertNotIn("permissionDecision", impl(unknown))
+
+        self.start_planning()
+        out = impl(self.plan_file)
+        self.assertEqual(out.get("permissionDecision"), "deny")
+        self.assertIn("not approved yet", out["permissionDecisionReason"])
+        self.plan("approve", W1)
+        self.assertNotIn("permissionDecision", impl(self.plan_file))
+        with open(self.plan_file, "a") as f:
+            f.write("one more option\n")
+        out = impl(self.plan_file)
+        self.assertEqual(out.get("permissionDecision"), "deny")
+        self.assertIn("plan changed after approval", out["permissionDecisionReason"])
+        self.plan("approve", W1)
+        self.assertNotIn("permissionDecision", impl(self.plan_file))
+        self.plan("drop", W1, "--reason", "owner: other way")
+        out = impl(self.plan_file)
+        self.assertEqual(out.get("permissionDecision"), "deny")
+        self.assertIn("dropped (owner: other way)", out["permissionDecisionReason"])
+
+    def test_plan_pending_in_context(self):
+        self.start_planning()
+        path = os.path.realpath(self.plan_file)
+        for event, payload in (("session-start", {"source": "compact"}), ("prompt", {"prompt": "ok"})):
+            out = self.context(self.hook(event, json.dumps(payload)))
+            self.assertEqual(lines(out, "PLAN_PENDING")[0][1:4], ["x-plan", path, "open"], event)
+            self.assertIn("do PLAN_PENDING:", out)
+        self.plan("approve", W1)
+        self.assertNotIn("PLAN_PENDING", self.context(self.hook("prompt", json.dumps({"prompt": "ok"}))))
+
+    def test_warn_mode_softens_archive_guard(self):
+        self.start_planning()
+        out = self.decision(self.archive(), extra_env={"BRIDGE_GUARDS": "warn"})
+        self.assertNotIn("permissionDecision", out)
+        self.assertIn("warn only", out["additionalContext"])
+        self.assertIn("plan.py approve", out["additionalContext"])
 
 
 if __name__ == "__main__":
