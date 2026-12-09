@@ -5,17 +5,22 @@ State per focus in <notes>/focus/<id>/plans.json, keyed by the plan file's absol
   {"plans": {"/abs/x-plan.md": {"worker", "name", "state", "since", "relayed_at", "sha", "approved_at", "reason"}}}
 States: open -> revising (the master relayed answers to the planning session) -> approved | dropped.
 Entries outlive the worker record (the `Plan:` start check still finds them); approved and dropped entries
-older than 60 days are pruned on write. The hooks mark a planning session from its brief's `Plan output: <path>`.
+older than 60 days are pruned on write. The hooks mark a planning session from its brief's `Plan output:` line.
+With no value after it the worker chooses where to write: the entry is a placeholder (key `pending:<sid>`) until
+`attach` gives it the file the worker reported.
 
 Commands (all take --notes N; TARGET = a session id, a worker name or a plan path of my focus)
   approve TARGET [--as-is "<why>"]   the owner said ok: state approved, the file's sha256 kept. Refused while the
                                      file is older than the last relayed answers (--as-is: the answers did not
                                      change the plan). PLAN_APPROVED sid name path
   approve --path FILE                a hand-written plan no worker owns: registered and approved
+  attach TARGET --path FILE          the file the planning session reported (absolute, must exist): sets or moves the
+                                     entry's key, keeps worker, name, state. PLAN_ATTACHED sid name path
   drop TARGET --reason "<words>"     the owner dropped it or said to archive it anyway. PLAN_DROPPED sid name path
   reopen TARGET                      the owner wants a revision after approval: back to open. PLAN_OPEN ...
   list                               PLAN state sid name path, one line per entry of my focus
-  mark SID --path P                  no hooks: what the start_session hook does for `Plan output: P`
+  mark SID [--path P]                no hooks: what the start_session hook does for `Plan output: P` (no --path: the
+                                     line has no value, the worker chooses; `attach` registers its file later)
 
 Refusals print `ERROR <reason>` and exit 2.
 """
@@ -30,6 +35,7 @@ sys.dont_write_bytecode = True  # keep the skill folder clean
 import bridge_common as common  # noqa: E402
 
 PENDING = ("open", "revising")
+UNREPORTED = "pending:"  # key prefix of a planning session whose plan file is not reported yet
 KEEP_S = 60 * 24 * 3600
 
 
@@ -68,6 +74,15 @@ def sha(path):
         return hashlib.sha256(f.read()).hexdigest()
 
 
+def pending_key(sid):
+    return UNREPORTED + sid
+
+
+def shown(path):
+    """A plan key as printed: the placeholder reads `<not reported>`."""
+    return "<not reported>" if path.startswith(UNREPORTED) else path
+
+
 def register(notes, fid, path, worker, name):
     """A planning session starts on `path` (a new session on a known file is a revision: open again)."""
     data = load(notes, fid)
@@ -101,7 +116,8 @@ def gate_problem(notes, fid, worker):
     if not entry or entry.get("state") not in PENDING:
         return None
     sid, name = worker["id"], worker.get("name") or worker["id"]
-    return (f"`{name}` is a planning session and its plan `{path}` is not approved yet (state `{entry['state']}`). "
+    where = f"its plan `{path}`" if path.startswith("/") else "its plan (file not reported yet: ask it, then `plan.py attach`)"
+    return (f"`{name}` is a planning session and {where} is not approved yet (state `{entry['state']}`). "
             f"Keep it: relay the owner's answers to it so it rewrites the plan, show the owner the new version, "
             f"and on their ok run `plan.py approve {sid}`. Owner said to drop or archive it anyway: "
             f"`plan.py drop {sid} --reason \"<their words>\"`. Then archive.")
@@ -141,8 +157,30 @@ def find(notes, fid, data, target):
 
 
 def report(tag, path, entry):
-    for line in common.with_do(["\t".join([tag, entry.get("worker") or "-", entry.get("name") or "-", path])]):
+    for line in common.with_do(["\t".join([tag, entry.get("worker") or "-", entry.get("name") or "-", shown(path)])]):
         print(line)
+
+
+def cmd_attach(a, notes, mine):
+    data = load(notes, mine["id"])
+    old, entry = find(notes, mine["id"], data, a.target)
+    raw = a.path.strip().strip("`'\"")
+    if not os.path.isabs(os.path.expanduser(raw)):
+        raise common.BridgeError(f"{a.path}: give the absolute path the planning session reported")
+    path = resolve(notes, raw)
+    if not os.path.isfile(path):
+        raise common.BridgeError(f"no plan file at {path}: ask the planning session for the exact path it wrote")
+    if entry.get("state") not in PENDING:
+        raise common.BridgeError(f"the plan of {a.target} is {entry.get('state')}: `plan.py reopen {a.target}` first")
+    data["plans"].pop(old)
+    data["plans"][path] = entry
+    save(notes, mine["id"], data)
+    worker = next((w for w in mine["workers"] if w["id"] == entry.get("worker")), None)
+    if worker:
+        import focus
+        worker["plan"] = path
+        focus.save(notes, mine)
+    report("PLAN_ATTACHED", path, entry)
 
 
 def cmd_approve(a, notes, mine):
@@ -156,6 +194,9 @@ def cmd_approve(a, notes, mine):
         path, entry = find(notes, mine["id"], data, a.target)
     else:
         raise common.BridgeError("approve needs a target (session id, worker name, plan path) or --path <file>")
+    if path.startswith(UNREPORTED):
+        raise common.BridgeError(f"no plan file reported yet: ask the worker for its path, then "
+                                 f"`plan.py attach {entry.get('worker') or a.target} --path <file>`")
     if not os.path.isfile(path):
         raise common.BridgeError(f"no plan file at {path}: the planning session has not written it yet")
     if entry.get("state") == "revising" and not a.as_is:
@@ -191,7 +232,7 @@ def cmd_reopen(a, notes, mine):
 
 def cmd_list(a, notes, mine):
     for path, entry in sorted(load(notes, mine["id"])["plans"].items(), key=lambda pe: pe[1].get("since", "")):
-        out("PLAN", entry.get("state"), entry.get("worker") or "-", entry.get("name") or "-", path)
+        out("PLAN", entry.get("state"), entry.get("worker") or "-", entry.get("name") or "-", shown(path))
 
 
 def cmd_mark(a, notes, mine):
@@ -199,7 +240,7 @@ def cmd_mark(a, notes, mine):
     worker = next((w for w in mine["workers"] if w["id"] == a.sid), None)
     if not worker:
         raise common.BridgeError(f"{a.sid} is not a worker of {mine['id']}: `focus.py own --worker {a.sid}` first")
-    path = resolve(notes, a.path)
+    path = resolve(notes, a.path) if a.path else pending_key(a.sid)
     worker["plan"] = path
     focus.save(notes, mine)
     report("PLAN_OPEN", path, register(notes, mine["id"], path, a.sid, worker.get("name", "")))
@@ -220,6 +261,9 @@ def main(argv):
     approve.add_argument("target", nargs="?")
     approve.add_argument("--path")
     approve.add_argument("--as-is", metavar="WHY")
+    attach = command("attach", cmd_attach)
+    attach.add_argument("target")
+    attach.add_argument("--path", required=True)
     drop = command("drop", cmd_drop)
     drop.add_argument("target")
     drop.add_argument("--reason", required=True)
@@ -227,7 +271,7 @@ def main(argv):
     command("list", cmd_list)
     mark = command("mark", cmd_mark)
     mark.add_argument("sid")
-    mark.add_argument("--path", required=True)
+    mark.add_argument("--path")
 
     a = parser.parse_args(argv)
     import focus

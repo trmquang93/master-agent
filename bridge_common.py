@@ -235,7 +235,8 @@ DO = {
     "PLAN_PENDING": "a planning session waits on the owner: the owner's answers go to that session (it rewrites the "
                     "plan); on the owner's ok run `plan.py approve <sid>`; never archive it before",
     "PLAN_OPEN": "a planning session is recorded: relay its plan to the owner when it reports; approve only on "
-                 "their ok",
+                 "their ok. Path `<not reported>`: when it reports the file, `plan.py attach <sid> --path <file>`",
+    "PLAN_ATTACHED": "the reported plan file is registered: relay the plan to the owner; approve only on their ok",
     "PLAN_APPROVED": "the plan is approved as it is now: start the implementation with `Plan: <path>`; the planning "
                      "session may be archived",
     "PLAN_DROPPED": "the plan is dropped with the owner's reason: the planning session may be archived",
