@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Master agent entry points.
 
-Commands (start/stop/doctor/footer take [--notes N]: default <repo of the cwd>/.claude/session-bridge-notes)
+Commands (start/stop/doctor take [--notes N]: default <repo of the cwd>/.claude/session-bridge-notes)
   start [--title T] [--new] [--attach ID [--force]]
                                   become (or stay) the master of a focus: join or attach, register the
                                   watch, keep the notes out of git, check the hooks, render the open items. Ends with
                                   NEXT lines. ASK / NEW_NEEDS_TITLE: answer it, then run start again
   stop                            stop being a master: watch off, hooks inert for this session, waiter ended
   doctor                          one line per moving part: OK or the fix
-  footer                          the worker footer the start_session hook appends (for a harness without it)
   hooks install [--skill-dir D]   add the master hooks to the harness settings (separate entries,
                                   tagged by their script path; nothing else in the file changes;
                                   a backup is written first). Idempotent.
@@ -413,18 +412,6 @@ def cmd_doctor(a):
     return 0
 
 
-def cmd_footer(a):
-    notes = common.notes_dir(a.notes)
-    mine = held(notes)
-    if not mine:
-        raise common.BridgeError("NOT_ATTACHED: run bridge.py start first")
-    with open(os.path.join(HERE, "templates", "worker-footer.md"), encoding="utf-8") as f:
-        text = f.read()
-    agents = os.path.join(notes, "focus", mine["id"], "agents", f"{a.name}.md")
-    print(text.replace("{master}", common.identity()["host"]).replace("{agents}", agents).rstrip())
-    return 0
-
-
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -444,9 +431,6 @@ def main(argv):
     start.set_defaults(func=cmd_start)
     sub.add_parser("stop", parents=[shared]).set_defaults(func=cmd_stop)
     sub.add_parser("doctor", parents=[shared]).set_defaults(func=cmd_doctor)
-    footer = sub.add_parser("footer", parents=[shared])
-    footer.add_argument("--name", default="worker", help="the worker's session name (its file fallback)")
-    footer.set_defaults(func=cmd_footer)
     a = parser.parse_args(argv)
     try:
         sys.exit(a.func(a) or 0)

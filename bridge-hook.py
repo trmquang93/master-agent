@@ -471,7 +471,6 @@ def prompt(payload):
 
 
 # -- pre-tool: guards ----------------------------------------------------------------
-FOOTER_MARK = "<!-- master-agent worker footer -->"
 PLAN_LINE = re.compile(r"^\s*Plan:\s*(.+?)\s*$", re.M)
 GIT_WRITE = (r"git(?:\s+(?:-[cC]\s+\S+|--(?:git-dir|work-tree|namespace|exec-path|config-env)\s+\S+|--\S+|-[a-zA-Z]+))*"
              r"\s+(commit|push|merge|rebase|cherry-pick|revert|am|reset\s+(?:\S+\s+)*--hard)\b")
@@ -692,33 +691,16 @@ def overlap_problem(given, records, mine):
             f"`{clash[0]}` in the brief.")
 
 
-def slug(text):
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "worker"
-
-
-def footer(mine, name):
-    with open(os.path.join(HERE, "templates", "worker-footer.md"), encoding="utf-8") as f:
-        text = f.read()
-    agents = os.path.join(NOTES, "focus", mine["id"], "agents", f"{slug(name)}.md")
-    return text.replace("{master}", HOST).replace("{agents}", agents).rstrip()
-
-
 def guard_start(payload):
-    """(deny reason or None, updated input or None)."""
-    given = dict(payload.get("tool_input") or {})
+    """Deny reason or None. The brief passes through unchanged."""
+    given = payload.get("tool_input") or {}
     if not given.get("prompt"):  # an offer card: the brief comes later
-        return None, None
+        return None
     with my_focus() as (records, mine):
         if not mine:
-            return None, None
-        problem = (plan_problem(given, payload.get("cwd")) or planning_nudge(given)
-                   or overlap_problem(given, records, mine))
-        if problem:
-            return problem, None
-        if FOOTER_MARK in given["prompt"]:
-            return None, None
-        given["prompt"] = given["prompt"].rstrip() + "\n\n" + footer(mine, given.get("name") or given.get("title", ""))
-        return None, given
+            return None
+        return (plan_problem(given, payload.get("cwd")) or planning_nudge(given)
+                or overlap_problem(given, records, mine))
 
 
 def guard_archive(payload):
@@ -739,9 +721,8 @@ def guard_archive(payload):
 def pre_tool(payload):
     tool = payload.get("tool_name")
     given = payload.get("tool_input") or {}
-    updated = None
     if tool == TOOLS["start"]:
-        reason, updated = guard_start(payload)
+        reason = guard_start(payload)
     elif tool in (TOOLS["archive"], TOOLS["delete"]):
         reason = guard_archive(payload)
     elif tool in ("Edit", "Write", "NotebookEdit", "Bash"):
@@ -758,8 +739,6 @@ def pre_tool(payload):
         out["additionalContext"] = "master-agent guard (warn only): " + reason
     elif reason:
         out.update(permissionDecision="deny", permissionDecisionReason="master-agent: " + reason)
-    elif updated:
-        out["updatedInput"] = updated  # no permission decision: the normal permission flow stays
     else:
         return None
     return {"hookSpecificOutput": out}

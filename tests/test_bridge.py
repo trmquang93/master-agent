@@ -1,4 +1,4 @@
-"""bridge.py start/stop/doctor/footer: one command each for what the master used to do in five steps."""
+"""bridge.py start/stop/doctor: one command each for what the master used to do in five steps."""
 import json
 import os
 import subprocess
@@ -78,13 +78,6 @@ class LifeCycleTest(HookCase):
         with open(os.path.join(folder, "open-items.md")) as f:
             self.assertIn(W1, f.read())
         self.assertEqual(focus.open_items(self.notes, fid), 0)
-
-    def test_footer_matches_what_the_hook_appends(self):
-        fid = lines(self.bridge("start", "--notes", self.notes, "--title", "web", "--new"), "CREATED")[0][1]
-        text = self.bridge("footer", "--notes", self.notes, "--name", "fix")
-        self.assertTrue(text.startswith("<!-- master-agent worker footer -->"))
-        self.assertIn(A, text)
-        self.assertIn(self.path("focus", fid, "agents", "fix.md"), text)
 
 
 class NoGitProjectTest(ProjectCase):
