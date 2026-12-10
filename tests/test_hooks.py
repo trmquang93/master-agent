@@ -11,6 +11,8 @@ from helpers import A, B, C, SKILL, W1, W2, ProjectCase, lines
 
 EVENTS = ("session-start", "prompt", "pre-tool", "post-tool", "wait")
 # SendMessage as the app records it (transcript of 2026-12-08): {to, message, summary} in, a JSON body in a text block out.
+DOC_ID = "Ci3yFZd55tUkaCPq4svVUj"
+LINK = "https://claude.ai/artifact/" + DOC_ID
 SENT = [{"type": "text", "text": json.dumps({"success": True, "message": "Forwarded to Claude Desktop's session messaging: "
          "Message delivered to session local_… (\"x\"); its turn has started on it. (delivery: delivered; message_id: m1)"})}]
 
@@ -784,6 +786,60 @@ class PlanGateTest(HookCase):
         out = impl(self.plan_file)
         self.assertEqual(out.get("permissionDecision"), "deny")
         self.assertIn("dropped (owner: other way)", out["permissionDecisionReason"])
+
+    # -- a Claude Docs link as the plan: approved at a rev, the brief pins that rev --------------------------
+    def impl(self, line):
+        return self.decision(start_input(f"Build it.\n{line}", use_worktree=True))
+
+    def denied(self, line, *texts):
+        out = self.impl(line)
+        self.assertEqual(out.get("permissionDecision"), "deny", line)
+        for text in texts:
+            self.assertIn(text, out["permissionDecisionReason"], line)
+
+    def allowed(self, line):
+        self.assertNotIn("permissionDecision", self.impl(line), line)
+
+    def test_doc_link_start_needs_approved_rev(self):
+        self.denied(f"Plan: {LINK} rev 24", "no approval recorded", f"plan.py approve --path {LINK} --rev")
+        self.start_planning(marker="Plan output:")
+        self.plan("attach", W1, "--path", LINK, "--rev", "24")
+        self.denied(f"Plan: {LINK} rev 24", "not approved yet (state `open`)")
+        relay = post("SendMessage", {"to": "x-plan-1", "message": "Owner: option 2.", "summary": "answers"}, SENT)
+        self.hook("post-tool", relay)
+        self.denied(f"Plan: {LINK} rev 24", "not approved yet (state `revising`)")
+        self.plan("approve", W1, "--rev", "25")
+        self.allowed(f"Plan: {LINK} rev 25")
+        self.allowed(f"Plan: {LINK} rev 25 (read it at rev 25)")
+        self.denied(f"Plan: {LINK} rev 24", "approved rev 25, brief rev 24", "sinceRev 25")
+        self.denied(f"Plan: {LINK} rev 26", "approved rev 25, brief rev 26")
+        self.denied(f"Plan: {LINK}", "add `rev <N>`", "approved at rev 25")
+        self.plan("drop", W1, "--reason", "owner: other way")
+        self.denied(f"Plan: {LINK} rev 25", "dropped (owner: other way)")
+
+    def test_doc_link_forms_share_one_key(self):
+        self.plan("approve", "--path", f"https://claude.ai/code/artifact/Login-Plan-{DOC_ID}", "--rev", "3")
+        for form in (LINK, f"https://claude.ai/code/artifact/{DOC_ID}", f"https://claude.ai/artifact/Login-Plan-{DOC_ID}",
+                     f"<{LINK}>", f"{LINK}/"):
+            self.allowed(f"Plan: {form} rev 3")
+        self.assertEqual(list(self.data("focus", self.fid, "plans.json")["plans"]), [LINK])
+
+    def test_non_artifact_claude_link_denied(self):
+        for value in ("https://claude.ai/chat/abc123", f"https://claude.ai/project/{DOC_ID}", "https://claude.ai/artifact/",
+                      f"https://example.com/artifact/{DOC_ID}"):
+            self.denied(f"Plan: {value} rev 3", "not a Claude Docs link or a file")
+        self.plan("approve", "--path", "https://claude.ai/chat/abc123", "--rev", "3", ok=False)
+
+    def test_archive_gate_for_open_doc_plan(self):
+        self.start_planning(marker="Plan output:")
+        self.plan("attach", W1, "--path", LINK, "--rev", "4")
+        for payload in (self.archive(), self.delete(W1)):
+            out = self.decision(payload)
+            self.assertEqual(out.get("permissionDecision"), "deny", payload)
+            self.assertIn(f"its plan `{LINK}`", out["permissionDecisionReason"])
+            self.assertIn(f"plan.py approve {W1} --rev <N>", out["permissionDecisionReason"])
+        self.plan("approve", W1, "--rev", "4")
+        self.assertEqual(self.decision(self.archive()), {})
 
     def test_plan_pending_in_context(self):
         self.start_planning()
