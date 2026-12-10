@@ -24,7 +24,7 @@ class SkillTextTest(ProjectCase):
     def argv(self, command, other):
         values = {"N": self.notes, "id": other, "sid": W1, "name": "job", "title": "t", "path": "apps/web",
                   "branch": "feat/x", "worktree": self.repo, "n": "7", "text": "words", "kind": "fact",
-                  "brief": "/tmp/brief.md", "file": "-", "a few words of the task": "web", "topic": "words"}
+                  "brief": "/tmp/brief.md", "link": "https://claude.ai/artifact/Ci3yFZd55tUkaCPq4svVUj", "file": "-", "a few words of the task": "web", "topic": "words"}
 
         def value(match):
             self.assertIn(match.group(1), values, f"unknown placeholder in: {command}")
