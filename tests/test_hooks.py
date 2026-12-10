@@ -544,15 +544,13 @@ class GuardTest(HookCase):
         self.tool("plan.py", "approve", "--path", plan, "--notes", self.notes)  # a hand-written plan, approved
         for line in (f"Plan: {plan}", "Plan: none (one-line copy fix)"):
             out = self.decision(start_input(f"Build it.\n{line}", use_worktree=True))
-            self.assertNotIn("permissionDecision", out, line)
-            self.assertIn("updatedInput", out)
+            self.assertEqual(out, {}, line)
 
     def test_plan_none_accepts_trailing_punctuation_and_text(self):
         for line in ("Plan: none (user specified the QA -> fix flow and waived a separate planning session).",
                      "Plan: none (waived by the user);", "Plan: None (trivial)  ", "Plan: none (trivial) - see chat"):
             out = self.decision(start_input(f"Build it.\n{line}", use_worktree=True))
-            self.assertNotIn("permissionDecision", out, line)
-            self.assertIn("updatedInput", out, line)
+            self.assertEqual(out, {}, line)
 
     def test_plan_none_without_reason_or_closing_paren_still_denied(self):
         for line in ("Plan: none", "Plan: none ()", "Plan: none (no closing paren", "Plan: /nope/plan.md."):
@@ -584,15 +582,9 @@ class GuardTest(HookCase):
         self.assertEqual(out["permissionDecision"], "deny")
         self.assertIn("use_worktree", out["permissionDecisionReason"])
 
-    def test_footer_appended_once_with_no_permission_decision(self):
-        out = self.decision(start_input("Fix the crash."))
-        self.assertNotIn("permissionDecision", out)
-        prompt = out["updatedInput"]["prompt"]
-        self.assertTrue(prompt.startswith("Fix the crash.\n\n<!-- master-agent worker footer -->"))
-        self.assertIn(A, prompt)
-        self.assertIn(os.path.join(self.notes, "focus", self.fid, "agents", "fix.md"), prompt)
-        self.assertEqual(out["updatedInput"]["title"], "Fix it")
-        self.assertEqual(self.decision(start_input(prompt)), {})  # already there: untouched
+    def test_start_passes_the_brief_unchanged(self):
+        r = self.hook("pre-tool", start_input("Fix the crash."))
+        self.assertEqual((r.returncode, r.stdout), (0, ""))  # no output: nothing appended, no updatedInput
         self.assertEqual(self.decision(pre("mcp__ccd_session__start_session",
                                            {"initiation": "offer", "title": "Fix it"})), {})
 
@@ -656,8 +648,7 @@ class PlanGateTest(HookCase):
     def test_empty_marker_passes_the_planning_nudge_and_is_not_none(self):
         for prompt in ("PLANNING ONLY.\nPlan output:\nmore", "PLANNING ONLY.\nPlan output:   "):
             out = self.decision(start_input(prompt, name="login-plan"))
-            self.assertNotIn("permissionDecision", out, prompt)
-            self.assertIn("updatedInput", out, prompt)
+            self.assertEqual(out, {}, prompt)
         out = self.decision(start_input("PLANNING ONLY.", name="login-plan"))
         self.assertIn("`Plan output:`", out["permissionDecisionReason"])
 
@@ -703,8 +694,7 @@ class PlanGateTest(HookCase):
         for prompt, name in (("PLANNING ONLY.\nPlan output: none (a review, not a plan)", "login-plan"),
                              (f"PLANNING ONLY.\nPlan output: {self.plan_file}", "login-plan"), ("Fix the crash.", "fix")):
             out = self.decision(start_input(prompt, name=name))
-            self.assertNotIn("permissionDecision", out, prompt)
-            self.assertIn("updatedInput", out, prompt)
+            self.assertEqual(out, {}, prompt)
         self.plan("approve", "--path", self.plan_file)  # a worktree start is implementation: never nudged
         out = self.decision(start_input(f"PLANNING ONLY\nPlan: {self.plan_file}", name="x-plan", use_worktree=True))
         self.assertNotIn("permissionDecision", out)

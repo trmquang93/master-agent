@@ -51,7 +51,7 @@ class SkillTextTest(ProjectCase):
 
     def test_the_whole_flow_is_covered(self):
         found = " | ".join(commands())
-        for needed in ("bridge.py start", "bridge.py stop", "bridge.py doctor", "bridge.py footer",
+        for needed in ("bridge.py start", "bridge.py stop", "bridge.py doctor",
                        "bridge.py hooks install", "focus.py own", "focus.py move", "focus.py claim",
                        "memory.py add", "memory.py lock", "memory.py unlock", "items.py add", "items.py done",
                        "bridge-inbox.py watch", "pending-start.py owner", "pending-start.py add",
@@ -106,7 +106,7 @@ def strings(path):
 
 class GeneralTextTest(unittest.TestCase):
     def test_no_specific_text_in_shipped_files(self):
-        for path in files("SKILL.md", "README.md", "templates"):
+        for path in files("SKILL.md", "README.md"):
             with open(os.path.join(SKILL, path), encoding="utf-8") as handle:
                 for number, line in enumerate(handle, 1):
                     self.assertIsNone(SPECIFIC.search(line), f"{path}:{number}: {line.strip()}")
@@ -126,16 +126,6 @@ class GeneralTextTest(unittest.TestCase):
     def test_scan_catches_what_it_should(self):
         for bad in ("~/Library/Application Support/x", "side-session-notes", "/Users/me/plan.md", "tour28-plan"):
             self.assertIsNotNone(SPECIFIC.search(bad), bad)
-
-
-class FooterTest(unittest.TestCase):
-    def test_planning_line_names_location_and_contents(self):
-        with open(os.path.join(SKILL, "templates", "worker-footer.md"), encoding="utf-8") as handle:
-            text = handle.read()
-        line = next(l for l in text.splitlines() if l.startswith("- Planning session"))
-        for needed in ("any file you can write", "<name>-plan.md", "exact absolute path", "the goal", "the steps",
-                       "open decisions", "numbered", "default", "rewrite the plan file"):
-            self.assertIn(needed, line)
 
 
 if __name__ == "__main__":
