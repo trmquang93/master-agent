@@ -34,7 +34,7 @@ The brief carries the user's words verbatim and your restated meaning. When a me
 | Belongs to another live focus | Say so; on yes message that master the user's words, or `focus.py move --worker <sid> --to <id>` when the user says "do it here" |
 
 - Worktree (`use_worktree`) when the work edits tracked code or ends in a PR; the main checkout for read-only, ops or other repos. Before a writer in the shared checkout: `focus.py claim --name "<name>" --path <path>`; an overlap goes to a worktree, naming the other worker in the brief.
-- Brief = goal, files to read first, constraints, done-criteria with evidence, what only the user can supply. A long brief goes in `<N>/focus/<id>/briefs/` and the brief points at it. Model: the project's choice in `notes.md`, else yours.
+- Brief = goal, files to read first, constraints, done-criteria with evidence, what only the user can supply. The whole brief, however long, goes in the start prompt; never in a file the worker is pointed at. Model: the project's choice in `notes.md`, else yours.
 - New work never goes to an old session. Short read-only work whose result you need (audit, research, check): an in-process job with a narrow brief and a 10-line answer; record its result at once, it is lost on restart.
 - When the next step is decided (confirmed plan's next phase, a follow-up the user asked for), start it yourself at once and say so in one line. Never ask "shall I start it?". A refused start: `pending-start.py add <name> <brief>`, say it starts on the user's next message, and start it first thing then.
 
