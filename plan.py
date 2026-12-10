@@ -1,21 +1,30 @@
 #!/usr/bin/env python3
 """Plans: which planning session's plan the owner approved, so a planning session is never archived first.
 
-State per focus in <notes>/focus/<id>/plans.json, keyed by the plan file's absolute path:
-  {"plans": {"/abs/x-plan.md": {"worker", "name", "state", "since", "relayed_at", "sha", "approved_at", "reason"}}}
+A plan is a local file or a Claude Docs link (`https://claude.ai/[code/]artifact/[<title>-]<id>`, what make-plan
+publishes). State per focus in <notes>/focus/<id>/plans.json, keyed by the file's absolute path or the link's
+canonical form `https://claude.ai/artifact/<id>`:
+  {"plans": {"/abs/x-plan.md": {"worker", "name", "state", "since", "relayed_at", "sha", "approved_at", "reason"},
+             "https://claude.ai/artifact/<id>": {..., "rev", "rev_seen"}}}
+A file is approved by its sha256. Scripts cannot read a doc, so a link is approved at a rev the master read (first
+tab, `read … view outline`): `rev` is the approved one, `rev_seen` the one at attach (or at the last approve).
 States: open -> revising (the master relayed answers to the planning session) -> approved | dropped.
 Entries outlive the worker record (the `Plan:` start check still finds them); approved and dropped entries
 older than 60 days are pruned on write. The hooks mark a planning session from its brief's `Plan output:` line.
 With no value after it the worker chooses where to write: the entry is a placeholder (key `pending:<sid>`) until
 `attach` gives it the file the worker reported.
 
-Commands (all take --notes N; TARGET = a session id, a worker name or a plan path of my focus)
-  approve TARGET [--as-is "<why>"]   the owner said ok: state approved, the file's sha256 kept. Refused while the
-                                     file is older than the last relayed answers (--as-is: the answers did not
-                                     change the plan). PLAN_APPROVED sid name path
-  approve --path FILE                a hand-written plan no worker owns: registered and approved
-  attach TARGET --path FILE          the file the planning session reported (absolute, must exist): sets or moves the
-                                     entry's key, keeps worker, name, state. PLAN_ATTACHED sid name path
+Commands (all take --notes N; TARGET = a session id, a worker name, a plan path or link of my focus)
+  approve TARGET [--rev N] [--as-is "<why>"]
+                                     the owner said ok: state approved, the file's sha256 kept (a link: --rev N
+                                     required, kept as `rev`). Refused while revising and the file is older than the
+                                     last relayed answers, or the link's N is not newer than `rev_seen` (--as-is: the
+                                     answers did not change the plan). PLAN_APPROVED sid name path
+  approve --path FILE|LINK [--rev N] a hand-written plan or doc no worker owns: registered and approved
+  attach TARGET --path FILE|LINK [--rev N]
+                                     what the planning session reported (a file: absolute, must exist; a link: --rev
+                                     N required, kept as `rev_seen`): sets or moves the entry's key, keeps worker,
+                                     name, state. PLAN_ATTACHED sid name path
   drop TARGET --reason "<words>"     the owner dropped it or said to archive it anyway. PLAN_DROPPED sid name path
   reopen TARGET                      the owner wants a revision after approval: back to open. PLAN_OPEN ...
   list                               PLAN state sid name path, one line per entry of my focus
@@ -28,6 +37,7 @@ import argparse
 import datetime
 import hashlib
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -37,6 +47,10 @@ import bridge_common as common  # noqa: E402
 PENDING = ("open", "revising")
 UNREPORTED = "pending:"  # key prefix of a planning session whose plan file is not reported yet
 KEEP_S = 60 * 24 * 3600
+DOC = "https://claude.ai/artifact/"  # canonical key prefix of a Claude Docs plan
+DOC_LINK = re.compile(r"<?https?://(?:www\.)?claude\.ai/(?:code/)?artifact/(?:[^/?#\s>]*-)?([A-Za-z0-9]{16,})/?"
+                      r"(?:[?#][^\s>]*)?>?", re.I)
+URL = re.compile(r"<?[a-z][a-z0-9+.-]*://", re.I)
 
 
 # -- state (callers hold <notes>/state/focus.lock) -------------------------------------
@@ -61,8 +75,27 @@ def stamp():
     return common.now().isoformat()
 
 
+def doc_key(raw):
+    """The canonical `https://claude.ai/artifact/<id>` of a Claude Docs link in any of its forms, else None."""
+    found = DOC_LINK.fullmatch(raw.strip().strip("`'\""))
+    return DOC + found.group(1) if found else None
+
+
+def is_url(raw):
+    """A link, not a path: only a Claude Docs link is a plan; any other URL is refused, never read as a file."""
+    return bool(URL.match(raw.strip().strip("`'\"")))
+
+
+def is_doc(key):
+    return key.startswith(DOC)
+
+
 def resolve(notes, raw, cwd=None):
-    """Absolute, real path of a plan file; a relative one resolves against the project repo."""
+    """The plan key: a Claude Docs link's canonical form, else the absolute, real path of a plan file (a relative one
+    resolves against the project repo)."""
+    key = doc_key(raw)
+    if key:
+        return key
     path = os.path.expanduser(raw.strip().strip("`'\""))
     if not os.path.isabs(path):
         path = os.path.join(cwd or common.ensure_config(notes)["repo"], path)
@@ -116,10 +149,12 @@ def gate_problem(notes, fid, worker):
     if not entry or entry.get("state") not in PENDING:
         return None
     sid, name = worker["id"], worker.get("name") or worker["id"]
-    where = f"its plan `{path}`" if path.startswith("/") else "its plan (file not reported yet: ask it, then `plan.py attach`)"
+    where = ("its plan (file not reported yet: ask it, then `plan.py attach`)" if path.startswith(UNREPORTED)
+             else f"its plan `{path}`")
+    approve = f"plan.py approve {sid} --rev <N>` (N: the rev you showed them)" if is_doc(path) else f"plan.py approve {sid}`"
     return (f"`{name}` is a planning session and {where} is not approved yet (state `{entry['state']}`). "
             f"Keep it: relay the owner's answers to it so it rewrites the plan, show the owner the new version, "
-            f"and on their ok run `plan.py approve {sid}`. Owner said to drop or archive it anyway: "
+            f"and on their ok run `{approve}. Owner said to drop or archive it anyway: "
             f"`plan.py drop {sid} --reason \"<their words>\"`. Then archive.")
 
 
@@ -151,7 +186,7 @@ def find(notes, fid, data, target):
             found = [(path, plans[path])] if path in plans else []
     if not found:
         raise common.BridgeError(f"no plan of focus {fid} for {target}: `plan.py list`; a hand-written plan: "
-                                 f"`plan.py approve --path <file>`")
+                                 f"`plan.py approve --path <file>` (a doc: `--path <link> --rev <N>`)")
     found.sort(key=lambda pe: (pe[1].get("state") in PENDING, pe[1].get("since", "")))
     return found[-1]  # a pending one first, then the newest
 
@@ -165,13 +200,23 @@ def cmd_attach(a, notes, mine):
     data = load(notes, mine["id"])
     old, entry = find(notes, mine["id"], data, a.target)
     raw = a.path.strip().strip("`'\"")
-    if not os.path.isabs(os.path.expanduser(raw)):
-        raise common.BridgeError(f"{a.path}: give the absolute path the planning session reported")
-    path = resolve(notes, raw)
-    if not os.path.isfile(path):
-        raise common.BridgeError(f"no plan file at {path}: ask the planning session for the exact path it wrote")
+    path = doc_key(raw)
+    if path:
+        positive_rev(a, path)
+    elif is_url(raw):
+        raise common.BridgeError(f"{a.path}: not a Claude Docs link or a file")
+    elif a.rev is not None:
+        raise common.BridgeError("--rev is for a Claude Docs link; a plan file is pinned by its sha256")
+    else:
+        if not os.path.isabs(os.path.expanduser(raw)):
+            raise common.BridgeError(f"{a.path}: give the absolute path the planning session reported")
+        path = resolve(notes, raw)
+        if not os.path.isfile(path):
+            raise common.BridgeError(f"no plan file at {path}: ask the planning session for the exact path it wrote")
     if entry.get("state") not in PENDING:
         raise common.BridgeError(f"the plan of {a.target} is {entry.get('state')}: `plan.py reopen {a.target}` first")
+    if is_doc(path) and (path != old or entry.get("state") == "open"):
+        entry["rev_seen"] = a.rev  # while revising, the same doc keeps the rev seen before the answers
     data["plans"].pop(old)
     data["plans"][path] = entry
     save(notes, mine["id"], data)
@@ -183,9 +228,17 @@ def cmd_attach(a, notes, mine):
     report("PLAN_ATTACHED", path, entry)
 
 
+def positive_rev(a, path):
+    if a.rev is None or a.rev < 1:
+        raise common.BridgeError(f"{path} is a Claude Docs plan: add --rev <N>, the rev of its first tab the owner saw "
+                                 f"(`read` the tab with `view outline`)")
+
+
 def cmd_approve(a, notes, mine):
     data = load(notes, mine["id"])
     if a.path:
+        if is_url(a.path) and not doc_key(a.path):
+            raise common.BridgeError(f"{a.path}: not a Claude Docs link or a file")
         path = resolve(notes, a.path)
         entry = data["plans"].setdefault(path, {"worker": "", "name": os.path.basename(path), "state": "open",
                                                 "since": common.now_iso(), "relayed_at": "", "sha": "",
@@ -197,6 +250,10 @@ def cmd_approve(a, notes, mine):
     if path.startswith(UNREPORTED):
         raise common.BridgeError(f"no plan file reported yet: ask the worker for its path, then "
                                  f"`plan.py attach {entry.get('worker') or a.target} --path <file>`")
+    if is_doc(path):
+        return approve_doc(a, notes, mine, data, path, entry)
+    if a.rev is not None:
+        raise common.BridgeError("--rev is for a Claude Docs link; a plan file is pinned by its sha256")
     if not os.path.isfile(path):
         raise common.BridgeError(f"no plan file at {path}: the planning session has not written it yet")
     if entry.get("state") == "revising" and not a.as_is:
@@ -208,6 +265,21 @@ def cmd_approve(a, notes, mine):
                 f"the plan: --as-is \"<why>\"")
     entry.update(state="approved", sha=sha(path), approved_at=common.now_iso(), since=common.now_iso(),
                  reason=a.as_is or "")
+    save(notes, mine["id"], data)
+    report("PLAN_APPROVED", path, entry)
+
+
+def approve_doc(a, notes, mine, data, path, entry):
+    """A doc cannot be hashed here: the owner approves the rev the master showed them, and the brief pins it."""
+    positive_rev(a, path)
+    seen = entry.get("rev_seen") or 0
+    if entry.get("state") == "revising" and not a.as_is and a.rev <= seen:
+        raise common.BridgeError(
+            f"plan not revised since the answers were relayed: rev {a.rev}, and rev {seen} was seen before them "
+            f"({path}). Have the planning session revise the doc, read its new rev, show the owner what changed "
+            f"(`view sinceRev {seen}`), then approve that rev. The answers did not change the plan: --as-is \"<why>\"")
+    entry.update(state="approved", rev=a.rev, rev_seen=a.rev, sha="", approved_at=common.now_iso(),
+                 since=common.now_iso(), reason=a.as_is or "")
     save(notes, mine["id"], data)
     report("PLAN_APPROVED", path, entry)
 
@@ -261,9 +333,11 @@ def main(argv):
     approve.add_argument("target", nargs="?")
     approve.add_argument("--path")
     approve.add_argument("--as-is", metavar="WHY")
+    approve.add_argument("--rev", type=int)
     attach = command("attach", cmd_attach)
     attach.add_argument("target")
     attach.add_argument("--path", required=True)
+    attach.add_argument("--rev", type=int)
     drop = command("drop", cmd_drop)
     drop.add_argument("target")
     drop.add_argument("--reason", required=True)

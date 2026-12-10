@@ -5,7 +5,8 @@ Usage (installed by `bridge.py hooks install`): bridge-hook.py <event>, the hook
   session-start   SessionStart: heartbeat, then the focus state and the next steps as context
   prompt          UserPromptSubmit: a stale-watch warning and a one-line memory reminder
   pre-tool        PreToolUse: guards (start_session brief, master edits, git writes, builds; archive or delete of
-                  a planning session whose plan is not approved). Best effort:
+                  a planning session whose plan is not approved). A worktree start needs `Plan: <approved file>`,
+                  `Plan: <Claude Docs link> rev <N>` approved at rev N, or `Plan: none (<reason>)`. Best effort:
                   they catch the usual forms, not every way a shell can write a file or run a tool.
                   The master's own subagents (`agent_id` in the input) pass the edit and bash guards.
   post-tool       PostToolUse: start_session -> own the worker; list_sessions -> cache, prune,
@@ -637,6 +638,8 @@ def plan_problem(given, cwd):
         return None
     if re.match(r"none\b", value, re.I):
         return f"`Plan: {value}`: put the reason in parentheses, `Plan: none (<reason>)`, or point it at the confirmed plan."
+    if plan.is_url(value):
+        return doc_problem(value)
     path = plan.resolve(NOTES, value, cwd)
     if not os.path.isfile(path):
         return f"`Plan: {value}`: no such file. Point it at the confirmed plan, or write `Plan: none (<reason>)`."
@@ -654,6 +657,36 @@ def plan_problem(given, cwd):
         return f"`Plan: {value}`: that plan was dropped ({entry.get('reason') or 'no reason'})."
     return (f"`Plan: {value}`: not approved yet (state `{state}`). On the owner's ok run "
             f"`plan.py approve {entry.get('worker') or '--path ' + path}`.")
+
+
+def doc_problem(value):
+    """`Plan: <Claude Docs link> rev <N>`: the hook cannot read the doc, so the rev in the brief must be the approved one
+    (the worker reads the doc at that rev, so later edits never reach it)."""
+    link, _, rest = value.partition(" ")
+    key = plan.doc_key(link)
+    if not key:
+        return (f"`Plan: {value}`: not a Claude Docs link or a file. Point it at the confirmed plan "
+                f"(`https://claude.ai/artifact/<id> rev <N>` or a file), or write `Plan: none (<reason>)`.")
+    _, entry = plan.lookup(NOTES, key)
+    entry = entry or {}
+    state, approved = entry.get("state"), entry.get("rev")
+    approve = f"`plan.py approve {entry.get('worker') or '--path ' + key} --rev <N>`"
+    rev = re.match(r"rev\s+(\d+)\b", rest.strip(), re.I)
+    if not rev:
+        known = f" It was approved at rev {approved}." if state == "approved" and approved else ""
+        return (f"`Plan: {value}`: add `rev <N>` after the link, the rev the owner approved, and tell the worker to "
+                f"read the doc at that rev.{known}")
+    if not entry:
+        return (f"`Plan: {value}`: no approval recorded for {key}. On the owner's ok run "
+                f"`plan.py approve --path {key} --rev <N>`, then start again.")
+    if state == "approved" and approved == int(rev.group(1)):
+        return None
+    if state == "approved":
+        return (f"`Plan: {value}`: plan changed after approval (approved rev {approved}, brief rev {rev.group(1)}). "
+                f"Show the owner what changed (`view sinceRev {approved}`), then on their ok {approve} again.")
+    if state == "dropped":
+        return f"`Plan: {value}`: that plan was dropped ({entry.get('reason') or 'no reason'})."
+    return f"`Plan: {value}`: not approved yet (state `{state}`). On the owner's ok run {approve}."
 
 
 def planning_nudge(given):
