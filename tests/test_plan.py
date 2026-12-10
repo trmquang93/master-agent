@@ -1,8 +1,12 @@
 """plan.py: the owner's approval of a planning session's plan, kept per focus in plans.json."""
+import json
 import os
 import unittest
 
 from helpers import A, W1, W2, ProjectCase, lines
+
+DOC_ID = "Ci3yFZd55tUkaCPq4svVUj"
+LINK = "https://claude.ai/artifact/" + DOC_ID
 
 
 class PlanTest(ProjectCase):
@@ -101,6 +105,63 @@ class AttachTest(ProjectCase):
         entry = self.plans()[os.path.realpath(self.elsewhere)]
         self.assertEqual(entry["state"], "approved")
         self.assertEqual(len(entry["sha"]), 64)
+
+
+class DocLinkTest(ProjectCase):
+    """A Claude Docs link as the plan: no file to hash, so the owner approves a rev of it."""
+
+    def setUp(self):
+        super().setUp()
+        self.fid = self.create("web", me=A)
+        self.focus("own", "--worker", W1, "--name", "x-plan")
+        self.plan("mark", W1)  # `Plan output:` with no value: make-plan reports a link
+
+    def plan(self, *args, ok=True):
+        return self.tool("plan.py", *args, "--notes", self.notes, ok=ok)
+
+    def plans(self):
+        return self.data("focus", self.fid, "plans.json")["plans"]
+
+    def test_attach_and_approve_link(self):
+        out = self.plan("attach", W1, "--path", f"https://claude.ai/code/artifact/X-Plan-{DOC_ID}", "--rev", "3")
+        self.assertEqual(lines(out, "PLAN_ATTACHED")[0][1:4], [W1, "x-plan", LINK])
+        self.assertEqual(list(self.plans()), [LINK])
+        self.assertEqual(next(w for w in self.record(self.fid)["workers"] if w["id"] == W1)["plan"], LINK)
+        self.assertIn("--rev", self.plan("approve", W1, ok=False))
+        self.plan("approve", W1, "--rev", "0", ok=False)
+        self.assertEqual(self.plans()[LINK]["state"], "open")
+        self.assertIn("PLAN_APPROVED", self.plan("approve", LINK, "--rev", "24"))
+        entry = self.plans()[LINK]
+        self.assertEqual((entry["state"], entry["rev"], entry["sha"]), ("approved", 24, ""))
+        other = "https://claude.ai/artifact/HvcYawpSfZWd6Sctsuw7T3"  # a doc no worker owns
+        self.plan("approve", "--path", other, ok=False)
+        self.plan("approve", "--path", other, "--rev", "5")
+        self.assertEqual((self.plans()[other]["state"], self.plans()[other]["rev"]), ("approved", 5))
+        self.assertIn("not a Claude Docs link", self.plan("approve", "--path", "https://claude.ai/chat/x1", "--rev", "1",
+                                                          ok=False))
+
+    def test_attach_link_needs_rev(self):
+        self.assertIn("--rev", self.plan("attach", W1, "--path", LINK, ok=False))
+        self.assertEqual(list(self.plans()), ["pending:" + W1])
+
+    def test_revising_link_needs_newer_rev(self):
+        self.plan("attach", W1, "--path", LINK, "--rev", "24")
+
+        def revising():  # what the hook does when the master relays the owner's answers
+            data = self.data("focus", self.fid, "plans.json")
+            data["plans"][LINK].update(state="revising", relayed_at=data["plans"][LINK]["since"])
+            self.write(json.dumps(data), "focus", self.fid, "plans.json")
+
+        revising()
+        for rev in ("23", "24"):
+            self.assertIn("not revised since the answers", self.plan("approve", W1, "--rev", rev, ok=False))
+        self.assertEqual(self.plans()[LINK]["state"], "revising")
+        self.assertIn("PLAN_APPROVED", self.plan("approve", W1, "--rev", "24", "--as-is", "answers kept the plan"))
+        self.plan("reopen", W1)
+        revising()
+        self.plan("approve", W1, "--rev", "24", ok=False)  # the approved rev is the one seen now
+        self.plan("approve", W1, "--rev", "25")
+        self.assertEqual((self.plans()[LINK]["state"], self.plans()[LINK]["rev"]), ("approved", 25))
 
 
 if __name__ == "__main__":
