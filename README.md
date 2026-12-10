@@ -91,7 +91,7 @@ Example project rule, a done-check for projects whose workers run in their own w
 | `config.json` | `repo`; optional `docs`, `bot`, `cd_host` + `cd_command`, `deploy_prefixes`, `evidence_dir`, `guard_bash` | first start; then by hand |
 | `focus/<id>/focus.json` | the focus: session, workers, claims, past work (archived workers kept 14 days) | scripts and hooks |
 | `focus/<id>/items.json`, `open-items.md` | open items; the `.md` is generated (`open-items.legacy.md` keeps a hand-written one) | `items.py`, hooks |
-| `focus/<id>/briefs/`, `agents/` | briefs and plans; worker question files | master, workers |
+| `focus/<id>/briefs/`, `agents/` | plans the master writes by hand (briefs go in the start prompt, never here); worker question files | master, workers |
 | `focus/<id>/plans.json` | per plan file (key `pending:<sid>` until `plan.py attach` gives the reported file): planning worker, state (`open`, `revising`, `approved`, `dropped`), sha256 at approval; approved and dropped entries kept 60 days. SessionStart and each prompt list the pending ones as `PLAN_PENDING` | `plan.py`, hooks |
 | `state/sessions.json` | session list cache (fresh 10 min) | PostToolUse hook |
 
