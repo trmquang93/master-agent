@@ -820,7 +820,7 @@ class PlanGateTest(HookCase):
     def test_doc_link_forms_share_one_key(self):
         self.plan("approve", "--path", f"https://claude.ai/code/artifact/Login-Plan-{DOC_ID}", "--rev", "3")
         for form in (LINK, f"https://claude.ai/code/artifact/{DOC_ID}", f"https://claude.ai/artifact/Login-Plan-{DOC_ID}",
-                     f"<{LINK}>", f"{LINK}/"):
+                     f"<{LINK}>", f"{LINK}/", f"`{LINK}`,"):
             self.allowed(f"Plan: {form} rev 3")
         self.assertEqual(list(self.data("focus", self.fid, "plans.json")["plans"]), [LINK])
 

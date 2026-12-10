@@ -77,7 +77,7 @@ def stamp():
 
 def doc_key(raw):
     """The canonical `https://claude.ai/artifact/<id>` of a Claude Docs link in any of its forms, else None."""
-    found = DOC_LINK.fullmatch(raw.strip().strip("`'\""))
+    found = DOC_LINK.fullmatch(raw.strip().rstrip(".,;:").strip("`'\"").rstrip(".,;:"))
     return DOC + found.group(1) if found else None
 
 

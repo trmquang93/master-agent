@@ -662,7 +662,7 @@ def plan_problem(given, cwd):
 def doc_problem(value):
     """`Plan: <Claude Docs link> rev <N>`: the hook cannot read the doc, so the rev in the brief must be the approved one
     (the worker reads the doc at that rev, so later edits never reach it)."""
-    link, _, rest = value.partition(" ")
+    link, rest = (value.split(None, 1) + [""])[:2]
     key = plan.doc_key(link)
     if not key:
         return (f"`Plan: {value}`: not a Claude Docs link or a file. Point it at the confirmed plan "
