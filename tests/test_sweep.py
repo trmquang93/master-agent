@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -11,6 +12,8 @@ FAKE_GH = '''#!/usr/bin/env python3
 import json, os, sys
 data = json.load(open(os.path.join(os.environ["FAKE_DIR"], "gh.json"))).get(os.path.realpath("."), {})
 args = sys.argv[1:]
+if data.get("no_git"):
+    sys.exit("failed to run git: fatal: not a git repository (or any of the parent directories): .git")
 if args[:2] == ["pr", "list"]:
     print(json.dumps(data.get(args[args.index("--state") + 1], [])))
 elif args[:2] == ["pr", "view"]:
@@ -280,6 +283,32 @@ class ConfigTest(SweepCase):
         with open(os.path.join(self.fake, "ssh.log")) as f:
             self.assertIn("cdbox cd-status", f.read())
 
+
+
+class NonGitProjectTest(SweepCase):
+    def setUp(self):
+        super().setUp()
+        shutil.rmtree(os.path.join(self.repo, ".git"))
+        self.github[self.repo] = {"no_git": True}  # what gh does in such a folder
+
+    def test_non_git_project_skips_prs_and_keeps_the_other_checks(self):
+        self.full_config()
+        self.github[self.docs]["open"] = [{"number": 3, "title": "guide", "isDraft": False, "mergeable": "MERGEABLE"}]
+        self.tool("items.py", "add", "--notes", self.notes, "--kind", "ask", "merge it?", me=A)
+        self.tool("pending-start.py", "--notes", self.notes, "add", "job", "/brief.md", me=A)
+        self.write("need a decision\n", "focus", self.a, "agents", "w.md")
+        self.write("# Notes\n" + "x\n" * 130 + "## Log\n", "notes.md")
+        out = self.sweep(A)
+        self.assertEqual(self.actions(out),
+                         [("MERGE_DOCS", "docs#3"), ("QUESTION", "w.md"), ("NOTES_LONG", "notes.md")])
+        self.assertEqual(self.actions(self.sweep(A, "--all"))[0], ("MERGE_DOCS", "docs#3"))
+        self.assertNotIn("CD_ALERT", self.sweep(A, "--all"))
+        self.assertIn("job", self.sweep(A, "--verbose"))
+
+    def test_missing_project_folder_still_alerts(self):
+        self.config()
+        self.write(json.dumps({"repo": self.repo + "-gone"}), "config.json")
+        self.assertIn("CD_ALERT", self.sweep(A, ok=False))
 
 
 class NotesLongTest(SweepCase):

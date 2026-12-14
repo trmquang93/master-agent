@@ -48,6 +48,7 @@ Usage: sweep.py --notes N [--all] [--init] [--verbose]   (--init: treat merged P
 <notes>/config.json: repo (required); optional docs (docs repo), bot (review bot login),
 cd_host + cd_command (run over ssh, prints the CD status; both or none), deploy_prefixes
 (paths whose merge deploys), evidence_dir (default qa/evidence).
+A repo that is not a git repository has no PR steps; every other check (docs PRs included) still runs.
 State: <notes>/focus/<id>/state/sweep-state.json, <notes>/state/duty-sweep-state.json.
 """
 import argparse
@@ -243,15 +244,22 @@ class Sweep:
     def run(self):
         self.mine, _ = load_state(self.mine_path)
         self.unowned, self.unowned_fresh = load_state(self.duty_path) if self.duty else (None, False)
-        run(["git", "fetch", "-q", "origin"], cwd=self.repo)
-        trees = worktrees(self.repo)
-        self.open_prs(trees)
+        # A project without git has no branches or PRs. Only git's own answer counts: a missing or
+        # unreadable folder must still alert.
+        code, _, err = run(["git", "rev-parse", "--git-dir"], cwd=self.repo)
+        has_git = not (code and "not a git repository" in err)
+        trees = {}
+        if has_git:
+            run(["git", "fetch", "-q", "origin"], cwd=self.repo)
+            trees = worktrees(self.repo)
+            self.open_prs(trees)
         if self.docs:
             self.docs_prs()
         cd, cd_raw = cd_status(self.cd_host, self.cd_command) if self.cd_configured else (None, "")
         staging = live_sha(cd.get("staging", "")) if cd else ""
         production = live_sha(cd.get("production", "")) if cd else ""
-        self.merged_prs(trees, staging, production)
+        if has_git:
+            self.merged_prs(trees, staging, production)
         if self.duty and self.cd_configured:
             alert = cd_problem(cd, cd_raw, self.cd_host)
             if alert and (self.show_all or alert != self.unowned["cd_alert"]):
