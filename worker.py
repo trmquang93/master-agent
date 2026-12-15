@@ -3,10 +3,12 @@
 and kept talking to (an `Agent` subagent has no cwd, and `claude -p` alone is one-shot). The tool only starts a
 session at a given absolute --cwd and carries messages both ways: no worktrees, claims, plan checks or git.
 
-Two backends, same verbs: `tmux` (default) runs the interactive claude in a pane of a dedicated tmux server that
-the user can watch and type in (worker_tmux.py); `headless` runs `claude -p` on a pipe, invisible (worker_headless.py).
+Three backends, same verbs: `tmux` (default) runs the interactive claude in a pane of a dedicated tmux server that
+the user can watch and type in (worker_tmux.py); `headless` runs `claude -p` on a pipe, invisible (worker_headless.py);
+`native` is tmux plus a stable `--name`, so follow-ups go by SendMessage to the address `target` prints
+(worker_native.py: its docstring has the permission-mode rules and the NEEDS_USER cases).
 --backend picks one (also BRIDGE_BACKEND; any other value is an ERROR); tmux missing: headless with a NOTICE line
-(explicit --backend tmux: ERROR).
+(explicit --backend tmux or native: ERROR).
 Every worker belongs to one focus (meta.json `focus`, and the focus that owns `cli_<id>`): another master's send, stop,
 resume, attach or start over it is refused (ERROR ... belongs to focus F) unless --any-focus (the user's word).
 Start, send, stop and resume of one worker take its lock (<notes>/state/worker-<name>.lock): they run one at a time.
@@ -20,19 +22,23 @@ few in bridge_common.KEEP_ENV (a prefix scrub, not a list of names). BRIDGE_CLAU
 another claude binary (split like a shell command; tests use fakes).
 
 Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, send, stop, resume, attach also take --any-focus)
-  start --name NAME --cwd ABS_REPO --brief - [--backend tmux|headless] [--model M] [--permission-mode MODE]
+  start --name NAME --cwd ABS_REPO --brief - [--backend tmux|headless|native] [--model M] [--permission-mode MODE]
         [--viewer cc|plain|none] [--resume [SESSION_ID]]
         The brief (the whole text, never a file) comes from stdin and is the first user message. bypassPermissions
-        is the default; MODE overrides it. tmux: prints STARTED name session_id tmux %pane, opens the iTerm viewer
+        is the default (native: the master's own current mode when its transcript shows one); MODE overrides it, any
+        mode is accepted. tmux: prints STARTED name session_id tmux %pane, opens the iTerm viewer
         when none is attached (VIEWER_OPENED, VIEWER_ATTACHED or VIEWER_FAILED; --viewer none skips it), waits for
         the input box and types the brief. A dialog in the pane (the folder-trust prompt is never answered by the
         tool) prints NEEDS_USER name dialog and keeps the brief in tmux's memory: after the user answered it, run
-        `send --name NAME --buffered`. headless: waits up to 30 s for the session, prints STARTED name session_id
+        `send --name NAME --buffered`. native: the same, then waits up to 30 s for the session's row in
+        `claude agents --json` and prints TARGET or the NEEDS_USER line that withholds it (see `target`; the worker
+        starts either way). headless: waits up to 30 s for the session, prints STARTED name session_id
         pid. --resume continues a session (a CLI restart, or after the user attached a headless one): without an id
         it takes the worker's own saved session, cwd, model and backend. A dead, stopped, gone or attached worker's
         name may be reused. Reading the result: `wait`.
-  send --name NAME [--text T] [--queue] [--raw] [--force] [--buffered] [--any-focus]
-        one more user message (T, else stdin). SENT name. Refused (ERROR) when the worker is dead, gone, stopped,
+  send --name NAME [--text T] [--queue] [--raw] [--force] [--buffered] [--pane] [--any-focus]
+        one more user message (T, else stdin). SENT name. A native worker refuses it (ERROR: SendMessage to the
+        `target` address) unless --pane (typed into the pane, any permission mode) or --buffered. Refused (ERROR) when the worker is dead, gone, stopped,
         attached or shows a dialog (--force). tmux: also `ERROR busy` while the worker works (a message typed into a working
         pane joins that turn: one combined answer): --queue sends it anyway; a message that is one line starting
         with / or ! as its first non-blank character, whatever follows (a slash command or a shell line), is refused
@@ -52,10 +58,21 @@ Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, send, stop, 
                                    the process ends). Never raw JSON. Ends with READ name state count
   status [--name NAME]             CLI_WORKER name alive|dead|gone|dialog|stopped|attached backend pane cwd
                                    session_id busy=yes|no|- last=<s>s. dead (process ended, pane kept) or gone
-                                   (pane missing): PANE_GONE name state, then `resume`
-  resume --name NAME [--brief -]   continue the worker's session (same id, same owner): a dead pane is respawned,
+                                   (pane missing): PANE_GONE name state, then `resume`. native: also NATIVE name
+                                   agent=idle|busy|waiting|? class=<master>/<worker> held=yes|no last_peer=<s>s|-
+                                   and NEEDS_USER name held|permission when the pane waits on the user
+  target --name NAME               native only: TARGET name=<agent_name> to=uds:/tmp/cc-socks/<pid>.sock session=<id>
+                                   agent=idle|busy|waiting class=<m>/<w> last_peer=<s>s: the address for SendMessage
+                                   (send to exactly `to=`, wait while agent=busy). Exit 0 with NEEDS_USER and no `to=`
+                                   when a message would be held or blocked (mode-mismatch, mode-unknown, held); ERROR
+                                   (exit 2) for an unknown or stopped worker, one of another focus, a dead, gone or
+                                   dialog pane, no row for the session, or two rows
+  resume --name NAME [--brief -] [--permission-mode MODE]
+                                   continue the worker's session (same id, same owner): a dead pane is respawned,
                                    a gone one gets a new pane; the optional message follows the prompt. headless:
-                                   the same as `start --resume` (--brief - required)
+                                   the same as `start --resume` (--brief - required). native: MODE becomes the
+                                   worker's mode; an idle running pane is restarted on the same session (the fix
+                                   for mode-mismatch), a busy one is refused
   stop --name NAME [--keep]        tmux: kill the pane. headless: terminate the process group (only a pid verified as the
                                    worker's own: start time and program recorded at start; a reused pid is never
                                    signalled), remove the fifo and pid file. The worker leaves its focus (REMOVED;
@@ -90,6 +107,7 @@ sys.dont_write_bytecode = True  # keep the skill folder clean
 import bridge_common as common  # noqa: E402
 import focus  # noqa: E402
 import worker_headless as headless  # noqa: E402
+import worker_native as native  # noqa: E402
 import worker_tmux as tmuxb  # noqa: E402
 from worker_util import LINES, clean_text, folder, guard_text, load_meta, meta_path, out, record_sent  # noqa: E402
 
@@ -97,16 +115,16 @@ WAIT_DEFAULT_S = 3600
 
 
 def backend_of(meta):
-    return tmuxb if meta.get("backend") == "tmux" else headless
+    return {"tmux": tmuxb, "native": native}.get(meta.get("backend"), headless)
 
 
 def choose_backend(a, old):
     """The backend of a new worker: --backend, BRIDGE_BACKEND, the old worker's when resuming, else tmux."""
     asked = a.backend or os.environ.get("BRIDGE_BACKEND")
     if asked:
-        if asked not in ("tmux", "headless"):  # a typo must not silently become an invisible worker
-            raise common.BridgeError(f"BRIDGE_BACKEND must be tmux or headless, not {asked!r}")
-        return tmuxb if asked == "tmux" else headless
+        if asked not in ("tmux", "headless", "native"):  # a typo must not silently become an invisible worker
+            raise common.BridgeError(f"BRIDGE_BACKEND must be tmux, headless or native, not {asked!r}")
+        return {"tmux": tmuxb, "headless": headless, "native": native}[asked]
     if a.resume and old:
         return backend_of(old)
     if not tmuxb.available():
@@ -209,11 +227,12 @@ def start_locked(a, notes):
     a.cwd = a.cwd or old.get("cwd")
     brief = read_brief_checked(a)
     backend = choose_backend(a, old)
+    a.permission_mode = a.permission_mode or (native.default_mode() if backend is native else "bypassPermissions")
     args = (a, notes, d, old, brief, lambda sid: own(notes, sid, a.name))
-    if backend is tmuxb:
-        tmuxb.start(*args, session_name(notes))
-    else:
+    if backend is headless:
         headless.start(*args)
+    else:
+        backend.start(*args, session_name(notes))
 
 
 def read_brief_checked(a):
@@ -242,6 +261,16 @@ def cmd_send(a, notes):
         if not a.buffered:
             record_sent(d, text)  # before it is typed: the Stop hook may read the transcript at once
         backend.deliver(a, d, meta, text)
+
+
+def cmd_target(a, notes):
+    d = folder(notes, a.name)
+    meta = load_meta(d)
+    if backend_of(meta) is not native:
+        raise common.BridgeError(f"worker {a.name} is not a native worker: `worker.py send --name {a.name}` reaches it")
+    a.any_focus = False  # the address of another focus's worker is never printed
+    check_owner(a, notes, meta)
+    native.target(a, d, meta)
 
 
 def cmd_wait(a, notes):
@@ -298,7 +327,7 @@ def cmd_resume(a, notes):
             return start_locked(a, notes)
         brief = read_brief(a) if a.brief else ""
         a.focus = my_focus_id(notes)
-        tmuxb.resume(a, notes, d, meta, session_name(notes), brief, lambda: own(notes, meta["session_id"], a.name))
+        backend_of(meta).resume(a, notes, d, meta, session_name(notes), brief, lambda: own(notes, meta["session_id"], a.name))
 
 
 def cmd_viewer(a, notes):
@@ -321,10 +350,10 @@ def main(argv):
     start = command("start", cmd_start)
     start.add_argument("--cwd")
     start.add_argument("--brief", required=True)
-    start.add_argument("--backend", choices=("tmux", "headless"))
+    start.add_argument("--backend", choices=("tmux", "headless", "native"))
     start.add_argument("--model")
     start.add_argument("--resume", nargs="?", const="auto")
-    start.add_argument("--permission-mode", default="bypassPermissions")
+    start.add_argument("--permission-mode")
     start.add_argument("--viewer", choices=("cc", "plain", "none"), default="cc")
     start.add_argument("--any-focus", action="store_true")
     send = command("send", cmd_send)
@@ -333,6 +362,7 @@ def main(argv):
     send.add_argument("--raw", action="store_true")
     send.add_argument("--buffered", action="store_true")
     send.add_argument("--force", action="store_true")
+    send.add_argument("--pane", action="store_true")
     send.add_argument("--any-focus", action="store_true")
     wait = command("wait", cmd_wait)
     wait.add_argument("--timeout", type=float, default=WAIT_DEFAULT_S)
@@ -343,6 +373,7 @@ def main(argv):
     read.add_argument("--lines", type=int, default=60)
     read.add_argument("--timeout", type=float, default=600)
     command("status", cmd_status, needs_name=False)
+    command("target", cmd_target)
     stop = command("stop", cmd_stop)
     stop.add_argument("--keep", action="store_true")
     stop.add_argument("--any-focus", action="store_true")

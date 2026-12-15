@@ -67,13 +67,20 @@ class SkillTextTest(ProjectCase):
                        "memory.py add", "memory.py lock", "memory.py unlock", "items.py add", "items.py done",
                        "bridge-inbox.py watch", "pending-start.py owner", "pending-start.py add",
                        "pending-start.py agent-start", "pending-start.py agent-done", "pending-start.py done",
-                       "worker.py start", "worker.py wait", "worker.py send", "worker.py attach", "worker.py read",
+                       "worker.py start", "worker.py wait", "worker.py send", "worker.py attach", "worker.py read", "worker.py target",
                        "plan.py approve", "plan.py attach", "plan.py drop", "plan.py list"):
             self.assertIn(needed, found)
 
     def test_short_enough_to_follow(self):
         # The old 327-line text was skimmed: rules the hooks and scripts now enforce stay out of it.
         self.assertLessEqual(TEXT.count("\n"), 100)
+
+    def test_the_native_line_says_target_first_and_nothing_is_cut_from_the_flow(self):
+        line = next(l for l in TEXT.splitlines() if l.lstrip().startswith("- Native"))
+        self.assertIn('`worker.py target --name "<name>"`', line)
+        for needed in ("`SendMessage`", "`to=`", "NEEDS_USER", "`send --pane`", "never approval", "agent=busy"):
+            self.assertIn(needed, line)
+        self.assertIn("`Agent`: short read-only jobs only", TEXT)  # the cut bullet's point survives in the lead
 
     def test_no_relative_notes_path(self):
         for command in commands():

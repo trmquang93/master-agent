@@ -44,7 +44,7 @@ ENTRIES = (
     ("SessionStart", "startup|resume|clear|compact", "session-start", {"timeout": 10}),
     ("UserPromptSubmit", None, "prompt", {"timeout": 5}),
     ("PreToolUse", "mcp__ccd_session__start_session|mcp__ccd_session_mgmt__archive_session"
-                   "|mcp__ccd_session_mgmt__delete_session|Edit|Write|NotebookEdit|Bash", "pre-tool", {"timeout": 5}),
+                   "|mcp__ccd_session_mgmt__delete_session|SendMessage|Edit|Write|NotebookEdit|Bash", "pre-tool", {"timeout": 5}),
     ("PostToolUse", SESSION_TOOLS, "post-tool", {"timeout": 10}),
     ("Stop", None, "wait", {"asyncRewake": True, "timeout": 86400}),
 )

@@ -30,6 +30,10 @@ Actions (one per line, tab separated: ACTION, subject, detail):
                          once per worker whose repo cannot be told (its worktree is gone and sits in no git repo):
                          `focus.py own --worker W --repo P`. While a root still needs the user the sweep prints a
                          WAIT line (verbose) and never ends QUIET, so the inbox watch keeps running
+  NEEDS_USER     <worker> a native worker (worker.py --backend native) of this focus whose pane shows the dialog of a held
+                         message from another session (`held`) or waits on its own permission prompt (`permission`):
+                         once per change; a WAIT line (verbose) keeps the sweep out of QUIET while it lasts. One
+                         `claude agents --json` call per sweep, only when the focus has a native worker
   NOTES_LONG     notes   notes.md above its Log is over 120 lines (duty only, once a day)
   DUE            item    an items.py entry's due time has passed (once)
   STALE_ITEM     item    an items.py entry's session is archived (once)
@@ -723,6 +727,7 @@ class Sweep:
             self.unowned["cd_alert"] = alert
         self.pending_starts()
         self.questions()
+        self.native_workers()
         self.open_items()
         if self.duty:
             self.notes_long()
@@ -864,6 +869,42 @@ class Sweep:
                 self.actions.append((kind, subject, detail))
             elif kind in ("WAIT", "RUNNING", "HELD", "AWAY"):
                 self.infos.append((kind, subject, detail))
+
+    def native_workers(self):
+        """A native worker of this focus whose pane waits on the user (a held peer message, a permission prompt):
+        NEEDS_USER once per change, and a WAIT line while it lasts."""
+        root = os.path.join(self.notes, "workers")
+        found = []
+        for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+            try:
+                meta = common.load_json(os.path.join(root, name, "meta.json"), {})
+            except common.BridgeError:
+                continue
+            if meta.get("backend") == "native" and not meta.get("stopped") and meta.get("focus") == self.fid:
+                found.append((os.path.join(root, name), meta))
+        seen = self.mine.setdefault("native_seen", {})
+        for gone in set(seen) - {m["name"] for _, m in found}:
+            del seen[gone]
+        if not found:
+            return
+        import worker_native as native
+        rows = native.agents()
+        for d, meta in found:
+            try:
+                row = next((r for r in rows or [] if r.get("sessionId") == meta["session_id"]), None)
+                state, _ = native.tmuxb.state_and_busy(meta)
+                lines = native.attention(d, meta, row, native.tmuxb.capture(meta["pane"])) if state in ("alive", "dialog") else []
+            except (common.BridgeError, KeyError):
+                continue
+            name = meta["name"]
+            if not lines:
+                seen.pop(name, None)
+                continue
+            kind = lines[0][2]
+            self.infos.append(("WAIT", name, f"{kind}: waits on the user"))
+            if self.show_all or seen.get(name) != kind:
+                self.actions.append(("NEEDS_USER", name, "\t".join(lines[0][2:])))
+                seen[name] = kind
 
     def open_items(self):
         """items.py entries: DUE once the due time passed, STALE_ITEM once their session is archived."""

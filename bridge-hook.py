@@ -9,6 +9,10 @@ Usage (installed by `bridge.py hooks install`): bridge-hook.py <event>, the hook
                   `Plan: <Claude Docs link> rev <N>` approved at rev N, or `Plan: none (<reason>)`. Best effort:
                   they catch the usual forms, not every way a shell can write a file or run a tool.
                   The master's own subagents (`agent_id` in the input) pass the edit and bash guards.
+                  SendMessage: denied to a live session `claude agents --json` lists that is not one of this focus's
+                  native workers (a user's session, another focus's worker), and to a native worker while the master's
+                  and the worker's permission modes would hold the message (mixed class) or one is unreadable; anything
+                  the list does not hold (an in-process agent, an id) and any failure of the list pass.
   post-tool       PostToolUse: start_session -> own the worker; list_sessions -> cache, prune,
                   record PRs and worktrees, READ lines; get_session -> worktree, branch, PR;
                   archive_session -> retire the worker and its claims; a brief with a `Plan output:` line marks
@@ -752,11 +756,50 @@ def guard_archive(payload):
     return None
 
 
+def guard_send(payload):
+    """Deny reason or None for a master's SendMessage (see the module docstring). Needs `claude agents --json`;
+    when it fails or lists nothing the send passes: the guard never blocks on a guess."""
+    if payload.get("agent_id"):  # the master's own subagent talks for itself
+        return None
+    to = re.sub(r"\s*\[[^\]]*\]$", "", str((payload.get("tool_input") or {}).get("to") or "").strip())
+    if not to:
+        return None
+    with my_focus() as (records, mine):
+        if not mine:
+            return None
+        fid = mine["id"]
+    import worker_native as native
+    rows = native.agents()
+    row = next((r for r in rows or [] if r.get("name") == to or (isinstance(r.get("pid"), int) and native.uds(r) == to)), None)
+    if not row:
+        return None  # not listed: an in-process agent, `main`, an id
+    sid = row.get("sessionId")
+    masters = common.load_json(common.masters_path(), {})
+    if f"cli_{sid}" in masters or sid in masters:
+        return None  # another master: the user's own setup
+    meta = next((m for m in (common.load_json(os.path.join(NOTES, "workers", n, "meta.json"), {})
+                             for n in sorted(os.listdir(os.path.join(NOTES, "workers"))))
+                 if m.get("backend") == "native" and m.get("session_id") == sid), None) \
+        if os.path.isdir(os.path.join(NOTES, "workers")) else None
+    if not meta or meta.get("focus") != fid or meta.get("stopped"):
+        return (f"SendMessage to `{to}`: it is a live session you did not start ({row.get('name') or sid}). Send only to "
+                f"your own native workers, to the `to=` of `worker.py target --name <name>`. " + guard_route())
+    mine_id = HOST[4:] if HOST.startswith("cli_") else payload.get("session_id")
+    problems = native.mode_lines(meta, native.master_side(mine_id, payload.get("transcript_path")), native.worker_side(meta))
+    if problems:
+        return (f"SendMessage to `{to}` would be held or blocked, nothing sent: " +
+                " | ".join(" ".join(p[1:]) for p in problems) + ". Tell the user (NEEDS_USER); `worker.py target --name "
+                f"{meta['name']}` shows the current state. " + guard_route())
+    return None
+
+
 def pre_tool(payload):
     tool = payload.get("tool_name")
     given = payload.get("tool_input") or {}
     if tool == TOOLS["start"]:
         reason = guard_start(payload)
+    elif tool == TOOLS["send"]:
+        reason = guard_send(payload)
     elif tool in (TOOLS["archive"], TOOLS["delete"]):
         reason = guard_archive(payload)
     elif tool in ("Edit", "Write", "NotebookEdit", "Bash"):
