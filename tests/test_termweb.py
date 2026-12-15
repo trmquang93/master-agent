@@ -438,6 +438,42 @@ class PageTest(unittest.TestCase):
         self.assertEqual(json.loads(out.stdout), ["work", "Pane 2", "Pane 3"], out.stderr)
         self.assertIn("paneLabel(p)", js.split("function drawSwitch")[1].split("function onLayout")[0])
 
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the page's fit function")
+    def test_fit_size_makes_the_useful_columns_fill_the_box_width(self):
+        js = self.read("termweb_page.js")
+        fn = re.search(r"function fitSize\(.*?\n  \}\n", js, re.S).group(0)
+        consts = re.search(r"const FONT_MIN = (\d+), FONT_MAX = (\d+),", js)
+        floor, cap = int(consts.group(1)), int(consts.group(2))
+        cw = 0.602
+        cases = {  # name: (box content width px, useful columns) -> expected size
+            "phone, a pane that was cropped to 60 columns": (380, 60, 10.52),
+            "phone, 116 columns: the floor, the box scrolls sideways": (380, 116, floor),
+            "phone, 40 columns: bigger than the old 14px cap": (380, 40, 15.78),
+            "tablet, 100 columns": (600, 100, 9.96),
+            "wide desktop, 37 columns: the cap": (1200, 37, cap),
+            "tiny pane, 10 columns: the cap, not absurd": (380, 10, cap),
+        }
+        script = fn + "const cases = " + json.dumps(list(cases.values())) + ";" + \
+                 f"console.log(JSON.stringify(cases.map(([w, c]) => fitSize(w, c, {cw}, {floor}, {cap}))));"
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(json.loads(out.stdout), [v[2] for v in cases.values()], out.stderr)
+        self.assertGreater(cap, 14)  # the old cap left the text small and the right of the box empty
+        for (w, c, size), name in zip(cases.values(), cases):
+            if floor < size < cap:
+                self.assertLessEqual(size * c * cw, w, name)  # never past the edge
+                self.assertLess(w - size * c * cw, 1, name)  # and within a pixel of it
+
+    def test_fit_is_the_default_and_the_cell_width_is_measured_not_guessed(self):
+        js = self.read("termweb_page.js")
+        fit = js.split("function fit(p)")[1].split("function applySnap")[0]
+        self.assertIn("fitSize(w, useful(p), cellWidth(), FONT_MIN, FONT_MAX)", fit)
+        self.assertIn("p.userFs !== null ? p.userFs", fit)
+        self.assertNotIn("FONT_MAX = 14", js)
+        self.assertRegex(js, r'"0"\.repeat\(100\)')  # the glyph width comes from a rendered span
+        self.assertIn("getBoundingClientRect().width", js.split("function cellWidth")[1].split("function fit(p)")[0])
+        self.assertRegex(js, r"fs: 12, bodyW: 0, userFs: prefs\.fs")  # no stored size means Fit
+        self.assertIn("ResizeObserver", js)
+
     def test_the_bar_has_size_fit_and_raw_buttons(self):
         html = self.read("termweb_page.html")
         for ident in ("fsdown", "fsup", "fsfit", "raw"):

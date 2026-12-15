@@ -32,7 +32,7 @@ button:disabled { opacity:.35; }
 .pane.sel { border-color:var(--acc); }
 .phead { display:flex; justify-content:space-between; gap:8px; padding:2px 8px; font-size:12px; color:var(--dim); background:#1b1e24; flex:none; }
 /* The text box scrolls inside itself (pan to see the cells past the edge); nothing paints outside the pane. */
-.pbody { flex:1 1 auto; overflow-x:auto; overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain; min-height:0; min-width:0; max-width:100%; padding:2px; touch-action:pan-x pan-y pinch-zoom; }
+.pbody { flex:1 1 auto; overflow-x:auto; overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain; min-height:0; min-width:0; max-width:100%; padding:2px; scrollbar-gutter:stable; touch-action:pan-x pan-y pinch-zoom; }
 .hist { white-space:pre; font-family:ui-monospace, Menlo, monospace; color:var(--dim); border-bottom:1px dashed #3a4150; margin-bottom:4px; }
 .term { font-family:ui-monospace, Menlo, Consolas, monospace; white-space:pre; color:var(--fg); }
 .row { white-space:pre; height:1.25em; }

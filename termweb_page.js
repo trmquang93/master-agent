@@ -13,7 +13,7 @@
   const color = (c) => (c === null || c === undefined ? null : c === "dfg" ? "var(--fg)" : c === "dbg" ? "var(--bg)" : typeof c === "number" ? palette(c) : c);
 
   const state = { ws: null, mode: "read-only", typing: false, panes: {}, tree: null, sel: null, ended: false, tries: 0, maxInput: 60000 };
-  const FONT_MIN = 6, FONT_MAX = 14, USER_MIN = 4, USER_MAX = 40, CW = 0.602, LH = 1.25;
+  const FONT_MIN = 6, FONT_MAX = 32, USER_MIN = 4, USER_MAX = 40, CW = 0.602;  // CW: glyph width per px of font, only if it cannot be measured
   const FILL_TAIL = /[ \u00b7]*\u00b7{3,}$/;  // tmux fill at the end of a history line
 
   // Per pane preferences (text size, raw) survive reloads. localStorage may be missing or full: never fatal.
@@ -53,7 +53,10 @@
     body.append(hist, term); el.append(head, body);
     el.addEventListener("pointerdown", () => select(id));
     const prefs = loadPrefs(id);
-    return { id, el, title, dims, body, hist, term, rows: [], lines: [], seq: 0, cols: 80, crop: 80, nrows: 24, cursor: [0, 0], fs: 12, userFs: prefs.fs, raw: prefs.raw, name: "", busy: 0, unseen: false, histStart: null, histTotal: 0 };
+    const p = { id, el, title, dims, body, hist, term, rows: [], lines: [], seq: 0, cols: 80, crop: 80, nrows: 24, cursor: [0, 0], fs: 12, bodyW: 0, userFs: prefs.fs, raw: prefs.raw, name: "", busy: 0, unseen: false, histStart: null, histTotal: 0 };
+    // The box can change width without a window resize (layout switch, scrollbar, fonts): refit when its width moved.
+    if (window.ResizeObserver) new ResizeObserver(() => { if (body.clientWidth !== p.bodyW) fit(p); }).observe(body);
+    return p;
   }
 
   function renderRow(p, i) {
@@ -104,15 +107,35 @@
 
   function renderAll(p) { for (let i = 0; i < p.rows.length; i++) renderRow(p, i); }
 
+  // Font size (px) at which `cols` cells of `cellWidth` (glyph width per px of font) exactly fill `boxWidth`: rounded down to
+  // 1/100 px so the grid never passes the edge, then kept between the floor (the box scrolls sideways) and the cap.
+  function fitSize(boxWidth, cols, cellWidth, floor, cap) {
+    const raw = boxWidth / (cols * cellWidth);
+    return Math.max(floor, Math.min(cap, Math.floor(raw * 100) / 100));
+  }
+
+  // Glyph width per px of font, measured once from real text in the terminal font (a hidden span of 100 characters at 100px).
+  let cellW = 0;
+  function cellWidth() {
+    if (cellW > 0) return cellW;
+    const s = document.createElement("span"); s.className = "term";
+    s.style.cssText = "position:absolute;visibility:hidden;left:0;top:0;font-size:100px;white-space:pre";
+    s.textContent = "0".repeat(100);
+    document.body.append(s);
+    const w = s.getBoundingClientRect().width; s.remove();
+    if (w > 0) cellW = w / 10000;
+    return cellW || CW;
+  }
+
   function fit(p) {
     if (!p.el.isConnected) return;
-    const narrow = window.innerWidth < 900;
-    const w = p.body.clientWidth - 6, h = p.body.clientHeight - 6;
-    let fs = w / (useful(p) * CW);
-    if (!narrow) fs = Math.min(fs, h / (p.nrows * LH)); else fs = Math.min(fs, FONT_MAX);
-    fs = Math.max(FONT_MIN, Math.floor(fs * 2) / 2);  // the largest size where the useful width fits, else the floor (then the box scrolls)
-    if (p.userFs !== null) fs = p.userFs;
-    p.fs = fs; p.term.style.fontSize = fs + "px"; p.hist.style.fontSize = fs + "px";
+    const cs = getComputedStyle(p.body);
+    p.bodyW = p.body.clientWidth;
+    const w = p.bodyW - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);  // the box content width
+    // Fit (userFs null) fills the width; rows past the box height scroll. A hand-set size (A-/A+) stays as set.
+    p.fs = p.userFs !== null ? p.userFs : fitSize(w, useful(p), cellWidth(), FONT_MIN, FONT_MAX);
+    p.term.style.fontSize = p.fs + "px"; p.hist.style.fontSize = p.fs + "px";
+    if (p.id === state.sel) drawTools();
   }
 
   function applySnap(m) {
@@ -272,10 +295,13 @@
     $("raw").classList.toggle("on", !!p && p.raw);
     $("raw").setAttribute("aria-pressed", p && p.raw ? "true" : "false");
     $("fsfit").classList.toggle("on", !!p && p.userFs === null);
+    $("fsfit").textContent = p && p.userFs === null ? `Fit ${Math.round(p.fs * 10) / 10}px` : "Fit";
+    $("fsfit").title = p ? `text ${Math.round(p.fs * 10) / 10}px; Fit fills the width` : "fit the text to the width";
   }
   function setSize(delta) {
     const p = state.panes[state.sel]; if (!p) return;
-    p.userFs = Math.max(USER_MIN, Math.min(USER_MAX, (p.userFs === null ? Math.round(p.fs) : p.userFs) + delta));
+    const base = p.userFs === null ? p.fs : p.userFs;  // one px from the current size, also from a fractional Fit size
+    p.userFs = Math.max(USER_MIN, Math.min(USER_MAX, Math.round((base + delta) * 100) / 100));
     savePrefs(p); fit(p); drawTools();
   }
   $("fsdown").addEventListener("click", () => setSize(-1));
