@@ -13,7 +13,22 @@
   const color = (c) => (c === null || c === undefined ? null : c === "dfg" ? "var(--fg)" : c === "dbg" ? "var(--bg)" : typeof c === "number" ? palette(c) : c);
 
   const state = { ws: null, mode: "read-only", typing: false, panes: {}, tree: null, sel: null, ended: false, tries: 0, maxInput: 60000 };
-  const FONT_MIN = 8, NARROW_MIN = 9, CW = 0.602, LH = 1.25;
+  const FONT_MIN = 8, FONT_MAX = 14, USER_MIN = 4, USER_MAX = 40, CW = 0.602, LH = 1.25;
+  const FILL_TAIL = /[ \u00b7]*\u00b7{3,}$/;  // tmux fill at the end of a history line
+
+  // Per pane preferences (text size, raw) survive reloads. localStorage may be missing or full: never fatal.
+  const prefKey = (id) => "termweb.pane." + id;
+  function loadPrefs(id) {
+    try { const o = JSON.parse(localStorage.getItem(prefKey(id)) || "{}"); return { fs: typeof o.fs === "number" ? o.fs : null, raw: o.raw === true }; } catch (e) { return { fs: null, raw: false }; }
+  }
+  function savePrefs(p) {
+    try {
+      if (p.userFs === null && !p.raw) localStorage.removeItem(prefKey(p.id));
+      else localStorage.setItem(prefKey(p.id), JSON.stringify({ fs: p.userFs, raw: p.raw }));
+    } catch (e) { /* ignore */ }
+  }
+  // Columns worth showing: the whole grid, or without the tmux fill (the server computes the crop).
+  const useful = (p) => (p.raw ? p.cols : Math.max(1, Math.min(p.crop || p.cols, p.cols)));
 
   function setStatus(text) { $("status").textContent = text; }
   function showMessage(text) { const m = document.createElement("div"); m.id = "msg"; m.textContent = text; $("main").replaceChildren(m); }
@@ -29,19 +44,22 @@
     const term = document.createElement("div"); term.className = "term";
     body.append(hist, term); el.append(head, body);
     el.addEventListener("pointerdown", () => select(id));
-    return { id, el, title, dims, body, hist, term, rows: [], lines: [], seq: 0, cols: 80, nrows: 24, cursor: [0, 0], fs: 12, name: "", busy: 0, unseen: false, histStart: null, histTotal: 0 };
+    const prefs = loadPrefs(id);
+    return { id, el, title, dims, body, hist, term, rows: [], lines: [], seq: 0, cols: 80, crop: 80, nrows: 24, cursor: [0, 0], fs: 12, userFs: prefs.fs, raw: prefs.raw, name: "", busy: 0, unseen: false, histStart: null, histTotal: 0 };
   }
 
   function renderRow(p, i) {
     const div = p.rows[i];
     const runs = p.lines[i] || [];
-    const cur = p.cursor[1] === i && p.id === state.sel ? p.cursor[0] : -1;
+    const limit = useful(p);
+    const cur = p.cursor[1] === i && p.id === state.sel && p.cursor[0] < limit ? p.cursor[0] : -1;
     const parts = [];
     let cell = 0, placed = false;
-    for (const [text, fg, bg, flags] of runs) {
+    outer: for (const [text, fg, bg, flags] of runs) {
       const chars = Array.from(text);
       const wide = (flags & WIDE) !== 0;
       for (const ch of chars) {
+        if (cell >= limit) break outer;
         const span = document.createElement("span");
         span.textContent = (flags & HIDDEN) ? " " : ch;
         let f = color(fg), b = color(bg);
@@ -70,21 +88,28 @@
     while (p.rows.length > n) p.rows.pop().remove();
   }
 
-  function paneHead(p) { p.title.textContent = p.name || p.id.slice(0, 8); p.dims.textContent = `${p.cols}x${p.nrows}`; }
+  function paneHead(p) {
+    p.title.textContent = p.name || p.id.slice(0, 8);
+    const u = useful(p);
+    p.dims.textContent = u < p.cols ? `${u} of ${p.cols}x${p.nrows}` : `${p.cols}x${p.nrows}`;
+  }
+
+  function renderAll(p) { for (let i = 0; i < p.rows.length; i++) renderRow(p, i); }
 
   function fit(p) {
     if (!p.el.isConnected) return;
     const narrow = window.innerWidth < 900;
     const w = p.body.clientWidth - 6, h = p.body.clientHeight - 6;
-    let fs = w / (p.cols * CW);
-    if (!narrow) fs = Math.min(fs, h / (p.nrows * LH));
-    fs = Math.max(narrow ? NARROW_MIN : FONT_MIN, Math.floor(fs * 2) / 2);
+    let fs = w / (useful(p) * CW);
+    if (!narrow) fs = Math.min(fs, h / (p.nrows * LH)); else fs = Math.min(fs, FONT_MAX);
+    fs = Math.max(FONT_MIN, Math.floor(fs * 2) / 2);
+    if (p.userFs !== null) fs = p.userFs;
     p.fs = fs; p.term.style.fontSize = fs + "px"; p.hist.style.fontSize = fs + "px";
   }
 
   function applySnap(m) {
     const p = state.panes[m.p]; if (!p) return;
-    p.cols = m.cols; p.nrows = m.rows; p.cursor = m.cursor; p.lines = m.lines; p.seq = m.seq;
+    p.cols = m.cols; p.crop = m.crop || m.cols; p.nrows = m.rows; p.cursor = m.cursor; p.lines = m.lines; p.seq = m.seq;
     ensureRows(p, m.lines.length);
     for (let i = 0; i < m.lines.length; i++) renderRow(p, i);
     paneHead(p); fit(p); touch(p);
@@ -97,7 +122,8 @@
     p.seq = m.seq; p.cursor = m.cursor;
     const touched = new Set([old, m.cursor[1]]);
     for (const k of Object.keys(m.set)) { const i = Number(k); if (i < p.lines.length) { p.lines[i] = m.set[k]; touched.add(i); } }
-    for (const i of touched) if (i >= 0 && i < p.rows.length) renderRow(p, i);
+    if (m.crop && m.crop !== p.crop) { p.crop = m.crop; renderAll(p); paneHead(p); fit(p); } else
+      for (const i of touched) if (i >= 0 && i < p.rows.length) renderRow(p, i);
     touch(p);
   }
 
@@ -109,7 +135,7 @@
     const old = state.panes[state.sel];
     state.sel = id; state.panes[id].unseen = false;
     for (const p of Object.values(state.panes)) { p.el.classList.toggle("sel", p.id === id); for (let i = 0; i < p.rows.length; i++) if (p === old || p.id === id) renderRow(p, i); }
-    drawLayout(); drawSwitch(); drawTarget();
+    drawLayout(); drawSwitch(); drawTarget(); drawTools();
   }
 
   function build(node) {
@@ -160,7 +186,7 @@
       const first = Object.keys(m.panes)[0];
       state.sel = null; if (first) select(first);
     }
-    drawLayout(); drawSwitch(); drawTarget();
+    drawLayout(); drawSwitch(); drawTarget(); drawTools();
   }
 
   function dropPane(id) {
@@ -213,9 +239,35 @@
     p.histStart = m.start; p.histTotal = m.total;
     const old = p.hist.dataset.text ? p.hist.dataset.text + "\n" : "";
     p.hist.dataset.text = m.lines.join("\n") + (old ? "\n" + old.slice(0, -1) : "");
-    p.hist.textContent = p.hist.dataset.text; p.hist.hidden = false;
+    drawHist(p); p.hist.hidden = false;
     p.body.scrollTop = 0;
   }
+
+  function drawHist(p) {
+    const text = p.hist.dataset.text || "";
+    p.hist.textContent = p.raw ? text : text.split("\n").map((l) => l.replace(FILL_TAIL, "")).join("\n");
+  }
+
+  // ---- text size and raw (top bar buttons act on the selected pane)
+  function drawTools() {
+    const p = state.panes[state.sel];
+    $("raw").classList.toggle("on", !!p && p.raw);
+    $("raw").setAttribute("aria-pressed", p && p.raw ? "true" : "false");
+    $("fsfit").classList.toggle("on", !!p && p.userFs === null);
+  }
+  function setSize(delta) {
+    const p = state.panes[state.sel]; if (!p) return;
+    p.userFs = Math.max(USER_MIN, Math.min(USER_MAX, (p.userFs === null ? Math.round(p.fs) : p.userFs) + delta));
+    savePrefs(p); fit(p); drawTools();
+  }
+  $("fsdown").addEventListener("click", () => setSize(-1));
+  $("fsup").addEventListener("click", () => setSize(1));
+  $("fsfit").addEventListener("click", () => { const p = state.panes[state.sel]; if (!p) return; p.userFs = null; savePrefs(p); fit(p); drawTools(); });
+  $("raw").addEventListener("click", () => {
+    const p = state.panes[state.sel]; if (!p) return;
+    p.raw = !p.raw; savePrefs(p); renderAll(p); paneHead(p); fit(p); drawTools();
+    if (p.hist.dataset.text) drawHist(p);
+  });
 
   $("histbtn").addEventListener("click", () => {
     const p = state.panes[state.sel]; if (!p) return;
@@ -271,8 +323,10 @@
 
   window.addEventListener("resize", () => { drawLayout(); });
   if (window.visualViewport) {
-    const vv = () => { document.documentElement.style.setProperty("--vh", window.visualViewport.height + "px"); setTimeout(drawLayout, 50); };
-    window.visualViewport.addEventListener("resize", vv); window.visualViewport.addEventListener("scroll", () => window.scrollTo(0, 0));
+    // The visual viewport also shrinks when the user pinch-zooms: only follow it (keyboard) at scale 1, or zoom would resize the layout.
+    const zoomed = () => window.visualViewport.scale > 1.01;
+    const vv = () => { if (zoomed()) return; document.documentElement.style.setProperty("--vh", window.visualViewport.height + "px"); setTimeout(drawLayout, 50); };
+    window.visualViewport.addEventListener("resize", vv); window.visualViewport.addEventListener("scroll", () => { if (!zoomed()) window.scrollTo(0, 0); });
   }
   setInterval(() => { /* clear the activity dot of the selected pane */ const p = state.panes[state.sel]; if (p && p.unseen) { p.unseen = false; drawSwitch(); } }, 2000);
   start();

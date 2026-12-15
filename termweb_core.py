@@ -336,6 +336,47 @@ def cells_to_runs(cells):
     return runs
 
 
+FILL = "\u00b7"  # tmux fills the part of a pane its window does not cover with this
+FILL_MIN_RUN = 3
+FILL_ROW_SHARE = 0.9
+FILL_MIN_ROWS = 3
+
+
+def useful_width(lines, cols):
+    """The width in columns worth showing: `cols` unless the screen is tmux fill. A row has fill when its last cell
+    (column cols-1) is the middle dot and that dot ends a run of at least FILL_MIN_RUN of them; when at least
+    FILL_ROW_SHARE of the non-blank rows have it (and at least FILL_MIN_ROWS), the useful width is the last column
+    holding anything other than spaces or such a trailing run, over all rows. A middle dot inside text, or a dot
+    run that stops before the right edge, is content. lines: runs [text, fg, bg, flags] per row."""
+    ends, fill_rows, rows = [], 0, 0
+    for runs in lines:
+        chars = []  # (char, first column)
+        col = 0
+        for text, _fg, _bg, flags in runs:
+            for ch in text:
+                chars.append((ch, col))
+                col += 2 if flags & WIDE else 1
+        while chars and chars[-1][0] == " ":
+            chars.pop()
+        if not chars:
+            continue
+        rows += 1
+        end = len(chars)
+        while end and chars[end - 1][0] == FILL:
+            end -= 1
+        run = len(chars) - end
+        if run >= FILL_MIN_RUN and chars[-1][1] == cols - 1:
+            fill_rows += 1
+            while end and chars[end - 1][0] == " ":
+                end -= 1
+        else:
+            end = len(chars)
+        ends.append(chars[end - 1][1] + 1 if end else 0)
+    if fill_rows < FILL_MIN_ROWS or fill_rows < FILL_ROW_SHARE * rows:
+        return cols
+    return max(1, min(cols, max(ends)))
+
+
 def _hash(runs):
     return hashlib.sha1(json.dumps(runs, ensure_ascii=False).encode()).hexdigest()
 
@@ -349,27 +390,30 @@ class ScreenState:
         self.cursor = [0, 0]
         self.lines = []
         self.hashes = []
+        self.crop = 0
         self.sent = False
 
     def snap(self):
         return {"t": "snap", "p": None, "seq": self.seq, "cols": self.cols, "rows": self.rows,
-                "cursor": self.cursor, "lines": self.lines}
+                "cursor": self.cursor, "lines": self.lines, "crop": self.crop}
 
     def update(self, lines, cursor, cols, rows):
         """New screen: the message to broadcast (snap when the grid changed or nothing was sent yet, else diff of the
         changed rows), or None when nothing changed."""
         hashes = [_hash(r) for r in lines]
+        crop = useful_width(lines, cols)
         if not self.sent or (cols, rows) != (self.cols, self.rows) or len(lines) != len(self.lines):
             self.cols, self.rows, self.cursor, self.lines, self.hashes, self.sent = cols, rows, list(cursor), lines, hashes, True
+            self.crop = crop
             self.seq += 1
             return self.snap()
         changed = {i: lines[i] for i in range(len(lines)) if hashes[i] != self.hashes[i]}
-        if not changed and list(cursor) == self.cursor:
+        if not changed and list(cursor) == self.cursor and crop == self.crop:
             return None
-        self.cursor, self.lines, self.hashes = list(cursor), lines, hashes
+        self.cursor, self.lines, self.hashes, self.crop = list(cursor), lines, hashes, crop
         self.seq += 1
         return {"t": "diff", "p": None, "seq": self.seq, "cursor": self.cursor, "set": {str(i): r for i, r in changed.items()},
-                "rows": self.rows}
+                "rows": self.rows, "crop": self.crop}
 
 
 # ---------------------------------------------------------------- layout, keys, paste

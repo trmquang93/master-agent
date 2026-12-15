@@ -275,6 +275,106 @@ class ScreenTest(unittest.TestCase):
         self.assertEqual(core.cells_to_runs(emoji)[0][3], core.WIDE)
 
 
+class UsefulWidthTest(unittest.TestCase):
+    """The crop heuristic: tmux fills what its window does not cover with U+00B7 up to the right edge of the iTerm pane."""
+    COLS, WINDOW = 374, 79
+
+    def row(self, text):
+        return [[text, None, None, 0]]
+
+    def tmux_screen(self, texts, rows=94):
+        """texts: content of the first rows inside the 79-column window; every row then ends with `|` and fill to the edge."""
+        lines = []
+        for i in range(rows):
+            body = texts[i] if i < len(texts) else ""
+            lines.append(self.row(body.ljust(self.WINDOW - 1)[: self.WINDOW - 1] + "\u2502" + "\u00b7" * (self.COLS - self.WINDOW)))
+        return lines
+
+    def test_a_79_column_tmux_window_in_a_374_column_pane_is_cropped_after_the_border(self):
+        lines = self.tmux_screen(["claude code", "x" * 78])
+        self.assertEqual(core.useful_width(lines, self.COLS), self.WINDOW)
+
+    def test_blank_rows_below_the_window_do_not_hide_the_fill(self):
+        lines = self.tmux_screen(["hi"], rows=68) + [[] for _ in range(26)]
+        self.assertEqual(core.useful_width(lines, self.COLS), self.WINDOW)
+
+    def test_fill_with_a_wide_character_and_styled_runs_counts_cells(self):
+        lines = self.tmux_screen(["a"] * 5)
+        lines[0] = [["\u6f22", None, None, core.WIDE], [" " * 76, None, None, 0], ["\u2502", 1, None, 0], ["\u00b7" * 295, 8, None, core.FAINT]]
+        self.assertEqual(core.useful_width(lines, self.COLS), self.WINDOW)
+
+    def test_a_middle_dot_inside_text_is_content_not_fill(self):
+        lines = [self.row("one \u00b7 two \u00b7 three"), self.row("a \u00b7\u00b7\u00b7\u00b7 b"), self.row("tail \u00b7\u00b7\u00b7\u00b7"), self.row("x")]
+        self.assertEqual(core.useful_width(lines, 80), 80)
+
+    def test_a_dot_run_that_stops_before_the_right_edge_is_content(self):
+        lines = [self.row("row \u00b7\u00b7\u00b7\u00b7\u00b7\u00b7") for _ in range(10)]
+        self.assertEqual(core.useful_width(lines, 80), 80)
+
+    def test_an_empty_screen_keeps_the_full_width(self):
+        self.assertEqual(core.useful_width([], 120), 120)
+        self.assertEqual(core.useful_width([[] for _ in range(30)], 120), 120)
+        self.assertEqual(core.useful_width([self.row("   ") for _ in range(30)], 120), 120)
+
+    def test_fill_on_fewer_than_90_percent_of_the_rows_is_not_cropped(self):
+        lines = self.tmux_screen(["a"] * 100, rows=100)
+        for i in range(11):  # 89% of the rows have the fill
+            lines[i] = self.row("plain text row")
+        self.assertEqual(core.useful_width(lines, self.COLS), self.COLS)
+        lines[0] = self.tmux_screen(["a"])[0]  # 90%: cropped
+        self.assertEqual(core.useful_width(lines, self.COLS), max(self.WINDOW, len("plain text row")))
+
+    def test_two_fill_rows_are_not_enough(self):
+        self.assertEqual(core.useful_width(self.tmux_screen(["a"], rows=2), self.COLS), self.COLS)
+
+    def test_a_fill_row_with_text_wider_than_the_window_keeps_that_text(self):
+        lines = self.tmux_screen(["a"] * 5)
+        lines[3] = self.row("y" * 100 + "\u00b7" * (self.COLS - 100))
+        self.assertEqual(core.useful_width(lines, self.COLS), 100)
+
+    def test_the_server_sends_the_crop_in_snaps_and_diffs(self):
+        s = core.ScreenState()
+        lines = self.tmux_screen(["a"])
+        self.assertEqual(s.update(lines, [0, 0], self.COLS, 94)["crop"], self.WINDOW)
+        lines = [list(r) for r in lines]
+        lines[0] = self.row("b".ljust(self.WINDOW - 1) + "\u2502" + "\u00b7" * (self.COLS - self.WINDOW))
+        m = s.update(lines, [0, 0], self.COLS, 94)
+        self.assertEqual((m["t"], m["crop"]), ("diff", self.WINDOW))
+        plain = [self.row("x")] * 5
+        s2 = core.ScreenState()
+        self.assertEqual(s2.update(plain, [0, 0], 80, 5)["crop"], 80)
+
+    def test_a_crop_change_alone_is_a_diff(self):
+        s = core.ScreenState()
+        a = self.tmux_screen(["a"])
+        s.update(a, [0, 0], self.COLS, 94)
+        self.assertIsNone(s.update(a, [0, 0], self.COLS, 94))
+        wide = [list(r) for r in a]
+        wide[0] = self.row("z" * 150 + "\u00b7" * (self.COLS - 150))
+        m = s.update(wide, [0, 0], self.COLS, 94)
+        self.assertEqual((m["t"], m["crop"]), ("diff", 150))
+
+
+class PageTest(unittest.TestCase):
+    """The page must stay pinch-zoomable and carry the size and raw controls."""
+
+    def read(self, name):
+        with open(os.path.join(SKILL, name), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_the_page_does_not_block_pinch_zoom(self):
+        html = self.read("termweb_page.html")
+        meta = re.search(r'<meta name="viewport" content="([^"]*)"', html).group(1)
+        self.assertNotIn("user-scalable=no", meta.replace(" ", ""))
+        self.assertNotIn("maximum-scale", meta)
+        self.assertNotRegex(html, r"touch-action:\s*(none|manipulation)")
+
+    def test_the_bar_has_size_fit_and_raw_buttons(self):
+        html = self.read("termweb_page.html")
+        for ident in ("fsdown", "fsup", "fsfit", "raw"):
+            self.assertIn(f'id="{ident}"', html)
+
+
 class KeysTest(unittest.TestCase):
     def test_key_map(self):
         self.assertEqual(core.key_bytes("enter"), "\r")
