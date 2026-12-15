@@ -6,6 +6,7 @@ The scripts run with `python3 -I`, which leaves their folder off sys.path, so ea
 import contextlib
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,21 @@ import time
 HEARTBEAT_STALE_S = 25 * 60
 WATCH_STALE_S = 90  # the watch stamps its session more often than this while it is armed
 LEASE_S = 5 * 60  # how long an edit of notes.md may hold the memory lock
+
+
+# A worker must not look like the master that started it: hooks and `identity` read these.
+SCRUB_ENV = ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+             "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_MESSAGING_SOCKET",
+             "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_EXECPATH", "CLAUDE_PID", "AI_AGENT",
+             "CLAUDE_CODE_CHILD_NOTES_DIR")
+PASTED_TAG = re.compile(r"</?pasted_content[^>]*>")
+
+
+def echo_hash(text):
+    """What `worker.py send` records of a message it typed into a worker, and what the inbox hook compares a
+    transcript's `human` message with: the transcript wraps pasted text in <pasted_content> tags and the TTY
+    moves whitespace, so both sides hash the same normalized form."""
+    return hashlib.sha256(" ".join(PASTED_TAG.sub("", str(text)).split()).encode()).hexdigest()[:16]
 
 
 class BridgeError(Exception):
@@ -258,6 +274,16 @@ DO = {
     "STALE_ITEM": "the open item's session is archived: close it (items.py done) or reword it",
     "RESULT": "a CLI worker finished a turn: read it (\\n is a newline), then answer it with worker.py send, or relay "
               "a question to the user",
+    "NEEDS_USER": "the worker waits on the user (a dialog in its pane, e.g. the folder trust prompt): tell the user "
+                  "to answer it in the pane (worker.py viewer opens it), then worker.py send --name <n> --buffered "
+                  "if a buffered brief is still unsent. Never answer it yourself",
+    "PANE_GONE": "the worker's pane is dead or gone (its session survives): worker.py resume --name <n>, or "
+                 "worker.py stop --name <n> when it is finished",
+    "VIEWER_OPENED": "an iTerm window shows the workers' panes: tell the user to detach (worker.py viewer --detach "
+                     "or iTerm Shell > tmux > Detach), never to close it: closing kills the panes in it",
+    "VIEWER_ATTACHED": "a viewer is already attached: nothing to do (detach, never close, to hide it)",
+    "VIEWER_FAILED": "no viewer opened but the workers run: send, read, wait and status work; give the user the "
+                     "manual command on the line to see them",
     "ATTACH_CMD": "the worker is stopped and marked attached; give the user this command line to run in their own "
                   "terminal. After they exit: worker.py read, then worker.py start --name <n> --resume --brief -",
     "TIMEOUT": "no result yet: run worker.py wait again, or worker.py read to see what it does",

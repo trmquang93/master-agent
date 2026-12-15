@@ -160,6 +160,10 @@ def route(notes, repo, root, ids, event):
     owner = focus.owner_of(records, host) if host else None
     if owner:
         return owner["id"], "stop", next(w for w in owner["workers"] if w["id"] == host)
+    raw = focus.raw_id(host)  # a CLI worker recorded by its bare session id (older `worker.py`, `focus.py own`)
+    owner = focus.owner_of(records, raw) if raw != host else None
+    if owner:
+        return owner["id"], "stop", next(w for w in owner["workers"] if w["id"] == raw)
     fid = owner_by_worktree(records, event["cwd"])
     if fid:
         return fid, "stop", None
@@ -284,6 +288,19 @@ def local_time(stamp):
         return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
+def sent_by_tool(notes, worker):
+    """Hashes of the messages `worker.py` typed into this worker's pane (workers/<name>/sent.jsonl): the
+    transcript marks them `human`, but they are the master's words, not the user's."""
+    name = (worker or {}).get("name") or ""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", name):
+        return set()
+    try:
+        with open(os.path.join(notes, "workers", name, "sent.jsonl"), encoding="utf-8") as f:
+            return {json.loads(line).get("h") for line in f if line.strip().startswith("{")}
+    except (OSError, ValueError, AttributeError):
+        return set()
+
+
 def user_messages(notes, fid, worker, event, transcript):
     """The user_msg inbox events of this stop and the cursor to save once they are written."""
     who = event["host"] or event["session"]
@@ -300,6 +317,8 @@ def user_messages(notes, fid, worker, event, transcript):
         if cursor is not None:
             break
     found, cursor = typed_messages(transcript, cursor if isinstance(cursor, dict) else {})
+    sent = sent_by_tool(notes, worker)
+    found = [f for f in found if common.echo_hash(f[2]) not in sent]  # `worker.py send` and the brief, typed by the tool
     name = (worker or {}).get("name") or os.path.basename(str(event["cwd"]).rstrip("/"))
     base = {"type": "user_msg", "host": event["host"], "session": event["session"], "cwd": event["cwd"],
             "name": name}

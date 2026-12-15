@@ -105,6 +105,11 @@ def touch(record, me):
     record["session"].update(cli=me["cli"], app=me["app"], heartbeat=common.now_iso())
 
 
+def raw_id(worker):
+    """A CLI worker's bare session id: its hook host is `cli_<id>`, older records hold `<id>`."""
+    return worker[4:] if worker.startswith("cli_") else worker
+
+
 def owner_of(records, worker):
     return next((r for r in records.values() if any(w["id"] == worker for w in r["workers"])), None)
 
@@ -448,7 +453,7 @@ def deliver_early_stop(notes, records, mine, worker):
                 event = json.loads(line)
             except ValueError:
                 continue
-            if event.get("type") == "unowned" and event.get("host") == worker \
+            if event.get("type") == "unowned" and raw_id(event.get("host") or "") == raw_id(worker) \
                     and (not early or event.get("ts", "") >= early.get("ts", "")):
                 early, queued = event, fid == mine["id"]
     if early:

@@ -19,7 +19,7 @@ def emit(event):
 if os.environ.get("FAKE_CLAUDE_LOG"):
     with open(os.environ["FAKE_CLAUDE_LOG"], "a") as log:
         log.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(),
-                              "leak": [k for k in ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID") if k in os.environ]}) + "\n")
+                              "leak": [k for k in ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_EXECPATH") if k in os.environ]}) + "\n")
 emit({"type": "system", "subtype": "hook_started"})
 turn = 0
 for line in sys.stdin:

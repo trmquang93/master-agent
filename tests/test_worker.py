@@ -49,20 +49,21 @@ class WorkerCase(ProjectCase):
 
 
 class WorkerTest(WorkerCase):
-    def test_start_prints_started_and_registers_the_worker_with_the_focus(self):
+    def test_start_prints_started_and_registers_the_worker_as_cli_id_the_hooks_report(self):
+        # Regression: the worker was recorded by its raw session id, but its Stop hook reports `cli_<id>`: never routed.
         started = self.start()
         self.assertEqual(started[1], "api")
         self.assertTrue(started[2].startswith("fake-"))
         self.assertEqual(int(started[3]), self.pid())
         workers = self.record(self.fid)["workers"]
-        self.assertEqual([(w["id"], w["name"]) for w in workers], [(started[2], "api")])
+        self.assertEqual([(w["id"], w["name"]) for w in workers], [("cli_" + started[2], "api")])
 
     def test_worker_runs_in_the_project_folder_without_the_masters_ids_and_with_bypass_permissions(self):
         self.start("api", "x", "--model", "haiku")
         with open(self.log) as f:
             logged = json.loads(f.readline())
         self.assertEqual(os.path.realpath(logged["cwd"]), self.repo)
-        self.assertEqual(logged["leak"], [])
+        self.assertEqual(logged["leak"], [])  # the master's ids (and the rest of bridge_common.SCRUB_ENV) never reach it
         argv = logged["argv"]
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
         self.assertEqual(argv[argv.index("--model") + 1], "haiku")

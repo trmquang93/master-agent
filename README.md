@@ -27,7 +27,8 @@ flowchart LR
 
 | Needs | Why |
 | --- | --- |
-| Claude desktop app (Code tab), or the plain CLI | The app gives session tools (`mcp__ccd_session__*`, `mcp__ccd_session_mgmt__*`, `mcp__ccd_pr__*`). In the CLI the master is `cli_<session id>` (new on every restart: `start` asks which focus to continue; attach with the user's word, `--force` inside the heartbeat window) and a worker is a real `claude` process from `worker.py`, started in its project's folder (so that project's `CLAUDE.md` loads) and kept talking to through a pipe: `start`, `send`, `wait` (run in the background: its exit wakes the master with the worker's `RESULT`), `read [--follow]`, `status`, `stop`, and `attach` (hands an idle worker's session to you: it prints the `claude --resume` command to run in your terminal; `start --resume` takes it back). Permissions: `bypassPermissions` by default (`--permission-mode` overrides); `BRIDGE_CLAUDE` picks another claude binary. State: `<notes>/workers/<name>/`. Background `Agent`s stay for short read-only jobs (no cwd, so no project `CLAUDE.md`) |
+| Claude desktop app (Code tab), or the plain CLI | The app gives session tools (`mcp__ccd_session__*`, `mcp__ccd_session_mgmt__*`, `mcp__ccd_pr__*`). In the CLI the master is `cli_<session id>` (new on every restart: `start` asks which focus to continue; attach with the user's word, `--force` inside the heartbeat window) and a worker is a real `claude` from `worker.py`, started in its project's folder (so that project's `CLAUDE.md` loads): `start`, `send`, `wait` (run in the background: its exit wakes the master with the worker's `RESULT`), `read`, `status`, `resume`, `stop`, `viewer` (see Visible workers). `--backend headless` keeps the old invisible pipe (`read --follow`, and `attach`, which hands an idle worker's session to you as a `claude --resume` command; `start --resume` takes it back). Permissions: `bypassPermissions` by default (`--permission-mode` overrides); `BRIDGE_CLAUDE` picks another claude binary. State: `<notes>/workers/<name>/`. The tool only starts a session at the `--cwd` it is given and carries messages: no worktrees, claims, plan checks or git. Background `Agent`s stay for short read-only jobs (no cwd, so no project `CLAUDE.md`) |
+| `tmux` (`brew install tmux`), optional iTerm | The default worker backend: each worker is an interactive `claude` in a pane of a dedicated tmux server (`-L bridge`). Without tmux `start` falls back to headless with a `NOTICE` line. iTerm only displays the panes |
 | `python3` (3.9+) | The helper scripts (stdlib only) |
 | `gh` CLI, signed in | PR, review and CI status in the sweep |
 | A git repository | The notes folder lives in `<repo>/.claude/session-bridge-notes/` |
@@ -83,6 +84,21 @@ Example project rule, a done-check for projects whose workers run in their own w
 | --- | --- |
 | Scope check when a worker reports done | `git -C <worktree> diff --name-only <base>...HEAD` and `git -C <worktree> status --short`. A changed file outside the worker's claimed paths (`focus.py claim` keeps them in `<N>/focus/<id>/focus.json` under `claims`, each `{name, worker, paths}`), or an uncommitted stray file: ask the session why before relaying the result or asking for a PR |
 
+### Visible workers (tmux)
+
+`worker.py start` puts each worker in a pane of the dedicated tmux server `bridge` (one session per focus, 4 panes per window, then a new window). The first start opens an iTerm window on it with native splits (`tmux -CC attach`; `--viewer plain` for a normal attach, `--viewer none` for no window). iTerm only displays: workers run and report with no window open, and you can type in any pane (what you type reaches the master as `USER_MSG`).
+
+| You want | Do |
+| --- | --- |
+| Hide the window | `worker.py viewer --detach` (or iTerm Shell > tmux > Detach). **Never close the window or its tabs**: iTerm then kills the tmux window and the claude panes in it (the session survives: `worker.py resume --name <n>`) |
+| See the workers again | `worker.py viewer`. iTerm asks once to let your terminal control it (Automation); refused: `VIEWER_FAILED` prints the command to run by hand, the workers keep running |
+| First time in a folder | claude asks to trust it. The tool never answers: `NEEDS_USER <n> dialog`, the brief waits in tmux's memory; answer in the pane, then `worker.py send --name <n> --buffered` |
+| A pane ended | tmux's `pane-died` hook (set on the `bridge` server only, no change to your settings) tells the master `STOPPED ... [pane ended, exit status S]`; `status` shows `dead` (screen kept) or `gone` (killed from outside); `resume` continues the same session and owner |
+| Empty `bash` windows in the session | iTerm's `-CC` attach may add them; harmless (workers are never placed in them). Detach may also leave one blank iTerm window: close it |
+| Send while it works | refused (`ERROR busy`): a message typed into a working pane joins that turn and gives one mixed answer. `--queue` overrides |
+
+Messages the tool types are kept as hashes in `workers/<name>/sent.jsonl`, so the master's own brief and `send` are not echoed back as `USER_MSG`. Known gap: a message you type while the worker is busy is injected mid-turn and produces no `USER_MSG`. Env overrides: `BRIDGE_TMUX` (tmux command), `BRIDGE_TMUX_SOCKET` (default `bridge`), `BRIDGE_OSASCRIPT`, `BRIDGE_BACKEND` (`tmux`|`headless`).
+
 ### Notes folder
 
 | Path in `.claude/session-bridge-notes/` | Holds | Written by |
@@ -93,7 +109,7 @@ Example project rule, a done-check for projects whose workers run in their own w
 | `focus/<id>/items.json`, `open-items.md` | open items; the `.md` is generated (`open-items.legacy.md` keeps a hand-written one) | `items.py`, hooks |
 | `focus/<id>/briefs/`, `agents/` | plans the master writes by hand (briefs go in the start prompt, never here); worker question files | master, workers |
 | `focus/<id>/plans.json` | per plan file or Claude Docs link (key `pending:<sid>` until `plan.py attach` gives the reported file or link; a link is kept as `https://claude.ai/artifact/<id>`): planning worker, state (`open`, `revising`, `approved`, `dropped`), sha256 at approval (a link: the approved `rev` of its first tab, and `rev_seen` at attach); approved and dropped entries kept 60 days. SessionStart and each prompt list the pending ones as `PLAN_PENDING` | `plan.py`, hooks |
-| `workers/<name>/` | CLI worker: `in` (fifo), `out.jsonl`, `err`, `pid`, `meta.json` (cwd, session id, model, read offsets, `attached`); all mode 0600 | `worker.py` |
+| `workers/<name>/` | CLI worker: `meta.json` (backend, cwd, session id, model, tmux pane, read offsets), `sent.jsonl` (hashes of what the tool typed); headless also `in` (fifo), `out.jsonl`, `err`, `pid`; all mode 0600 | `worker.py` |
 | `state/sessions.json` | session list cache (fresh 10 min) | PostToolUse hook |
 
 `bridge.py start` adds the folder to `.git/info/exclude` when git does not ignore it yet (no `.git` in the project: it says `EXCLUDE_SKIPPED` and writes nothing). A project without git still works: pass `--notes <project>/.claude/session-bridge-notes`, the only path form `start` creates.
@@ -111,6 +127,10 @@ Example project rule, a done-check for projects whose workers run in their own w
 | Plan not reported, or reported at a wrong path (`PLAN_PENDING … <not reported>`; approve says "no plan file reported yet") | ask the planning session for the absolute path of its file, then `plan.py attach <sid> --path <file>` |
 | `Plan:` start denied: "no approval recorded" or "plan changed after approval" | `plan.py approve --path <file>` (hand-written plan) or approve again after showing the user the new version |
 | `Plan: <link>` start denied: "add `rev <N>`" or "approved rev A, brief rev B" | put the approved rev after the link (`Plan: <link> rev A`); the doc changed since: show the user `view sinceRev A`, then `plan.py approve <sid> --rev <B>`. Known gap: comments and diagram edits do not move a doc's rev, so a diagram changed after approval is not caught |
+| `VIEWER_FAILED` | no iTerm window, workers unaffected: run the printed `tmux -L bridge -CC attach -t bridge-<focus>` in iTerm; `-1743` means System Settings > Privacy > Automation must allow your terminal to control iTerm |
+| `NEEDS_USER <worker> dialog` | a dialog waits in the pane (folder trust, bypass-permissions notice): `worker.py viewer`, answer it, then `worker.py send --name <n> --buffered` if the brief was held |
+| `status` says `gone` | the pane was killed from outside (closed iTerm tab, `kill-server`, reboot): `worker.py resume --name <n>` |
+| A worker's stop shows as `UNOWNED` | it was registered by its raw session id (an older `worker.py`): `focus.py own --worker cli_<id>`; the inbox hook now also accepts the raw form |
 | Watch silent | `bridge.py doctor` (watch, waiter); in a harness without async Stop hooks run `bridge-inbox.py watch` as a background process |
 
 ## Away mode

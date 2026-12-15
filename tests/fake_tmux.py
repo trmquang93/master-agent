@@ -1,0 +1,212 @@
+"""A stand-in for tmux, for worker_tmux.py tests: the subset it uses, state in the JSON file FAKE_TMUX_STATE.
+
+Use it as BRIDGE_TMUX="python3 fake_tmux.py". The state holds panes (id, session, window, screen, input typed so
+far, submitted messages, @options, dead flags), named buffers, attached clients, set hooks and a log of every call
+(argv and stdin) so a test can assert what was passed where. A test plays claude by editing a pane's `screen`:
+`initial_screen` is what a new pane shows, `submit_screen` (a busy status line by default; null: nothing
+happens) replaces the screen when Enter is pressed. FAKE_TMUX_WATCH (a file) is copied into the log entry of each paste-buffer. `;` as a separate argument chains commands, as tmux does.
+"""
+import fcntl
+import json
+import os
+import re
+import sys
+
+STATE = os.environ["FAKE_TMUX_STATE"]
+DEFAULT = {"server": False, "panes": [], "buffers": {}, "clients": [], "hooks": {}, "options": {}, "log": [],
+           "n_pane": 0, "n_window": 0, "initial_screen": "Welcome\n❯ ", "submit_screen": "Working...\nesc to interrupt\n", "windows": {}}
+
+
+def load():
+    try:
+        with open(STATE) as f:
+            return {**DEFAULT, **json.load(f)}
+    except FileNotFoundError:
+        return json.loads(json.dumps(DEFAULT))
+
+
+def save(state):
+    with open(STATE + ".tmp", "w") as f:
+        json.dump(state, f)
+    os.replace(STATE + ".tmp", STATE)
+
+
+def fail(message):
+    sys.stderr.write(message + "\n")
+    sys.exit(1)
+
+
+def opts(args, takes):
+    """Split flags (`takes` = those with a value) from positionals."""
+    flags, rest, i = {}, [], 0
+    while i < len(args):
+        arg = args[i]
+        if arg.startswith("-") and len(arg) > 1 and arg != "-":
+            if arg in takes:
+                flags[arg] = args[i + 1]
+                i += 1
+            else:
+                flags[arg] = True
+        else:
+            rest.append(arg)
+        i += 1
+    return flags, rest
+
+
+def pane_by(state, target):
+    for pane in state["panes"]:
+        if pane["id"] == target:
+            return pane
+    fail(f"can't find pane: {target}")
+
+
+def expand(fmt, pane=None, client=None):
+    def one(match):
+        key = match.group(1)
+        if pane is not None:
+            table = {"pane_id": pane["id"], "session_name": pane["session"], "window_id": pane["window"],
+                     "pane_dead": "1" if pane["dead"] else "0", "pane_dead_status": str(pane["dead_status"]) if pane["dead"] else "",
+                     "pane_title": pane["title"]}
+            if key in table:
+                return table[key]
+            if key.startswith("@"):
+                return pane["opts"].get(key, "")
+        if client is not None and key == "client_control_mode":
+            return "1" if client["control"] else "0"
+        return ""
+    return re.sub(r"#\{([^}]*)\}", one, fmt)
+
+
+def make_pane(state, session, window, cwd, command, name):
+    pane = {"id": f"%{state['n_pane']}", "session": session, "window": window, "cwd": cwd, "command": command,
+            "name": name, "screen": state["initial_screen"], "input": "", "submitted": [], "opts": {}, "dead": False,
+            "dead_status": 0, "title": ""}
+    state["n_pane"] += 1
+    state["panes"].append(pane)
+    return pane
+
+
+def new_window_id(state):
+    state["n_window"] += 1
+    return f"@{state['n_window'] - 1}"
+
+
+def run(state, argv, stdin):
+    cmd, args = argv[0], argv[1:]
+    if cmd != "start-server" and cmd != "new-session" and not state["server"]:
+        fail("no server running on /tmp/tmux-0/fake")
+    if cmd == "start-server":
+        state["server"] = True
+    elif cmd in ("set-option", "set"):
+        flags, rest = opts(args, ("-t",))
+        if "-p" in flags:
+            pane_by(state, flags["-t"])["opts"][rest[0]] = rest[1]
+        else:
+            state["options"][rest[0]] = rest[1]
+    elif cmd == "set-hook":
+        flags, rest = opts(args, ("-t",))
+        state["hooks"][rest[0]] = rest[1]
+    elif cmd in ("new-session", "new-window", "split-window"):
+        flags, rest = opts(args, ("-s", "-n", "-c", "-x", "-y", "-F", "-t"))
+        command = rest[0] if rest else ""
+        if cmd == "new-session":
+            state["server"] = True
+            pane = make_pane(state, flags["-s"], new_window_id(state), flags.get("-c", ""), command, flags.get("-n"))
+        elif cmd == "new-window":
+            pane = make_pane(state, flags["-t"].rstrip(":"), new_window_id(state), flags.get("-c", ""), command, flags.get("-n"))
+        else:
+            target = next((p for p in state["panes"] if p["window"] == flags["-t"]), None)
+            if not target:
+                fail(f"can't find window: {flags['-t']}")
+            pane = make_pane(state, target["session"], target["window"], flags.get("-c", ""), command, None)
+        if "-P" in flags:
+            print(expand(flags.get("-F", "#{pane_id}"), pane))
+    elif cmd == "list-panes":
+        flags, _ = opts(args, ("-F", "-t"))
+        for pane in state["panes"]:
+            if "-a" in flags or pane["session"] == flags.get("-t"):
+                print(expand(flags.get("-F", "#{pane_id}"), pane))
+    elif cmd == "list-clients":
+        flags, _ = opts(args, ("-F", "-t"))
+        for client in state["clients"]:
+            if client["session"] == flags.get("-t", client["session"]):
+                print(expand(flags.get("-F", ""), client=client))
+    elif cmd == "select-pane":
+        flags, _ = opts(args, ("-t", "-T"))
+        if "-T" in flags:
+            pane_by(state, flags["-t"])["title"] = flags["-T"]
+    elif cmd == "select-layout":
+        pass
+    elif cmd == "load-buffer":
+        flags, rest = opts(args, ("-b",))
+        state["buffers"][flags["-b"]] = stdin
+    elif cmd == "paste-buffer":
+        flags, _ = opts(args, ("-b", "-t"))
+        if flags["-b"] not in state["buffers"]:
+            fail(f"no buffer {flags['-b']}")
+        pane = pane_by(state, flags["-t"])
+        pane["input"] += state["buffers"][flags["-b"]]
+        if "-d" in flags:
+            del state["buffers"][flags["-b"]]
+    elif cmd == "send-keys":
+        flags, rest = opts(args, ("-t",))
+        pane = pane_by(state, flags["-t"])
+        for key in rest:
+            if key == "Enter" and pane["input"]:
+                pane["submitted"].append(pane["input"])
+                pane["input"] = ""
+                if state["submit_screen"]:
+                    pane["screen"] = state["submit_screen"]
+    elif cmd == "capture-pane":
+        flags, _ = opts(args, ("-t", "-S"))
+        print(pane_by(state, flags["-t"])["screen"])
+    elif cmd == "kill-pane":
+        flags, _ = opts(args, ("-t",))
+        state["panes"].remove(pane_by(state, flags["-t"]))
+    elif cmd == "respawn-pane":
+        flags, rest = opts(args, ("-t", "-c"))
+        pane = pane_by(state, flags["-t"])
+        pane.update(dead=False, dead_status=0, command=rest[0] if rest else "", screen=state["initial_screen"])
+    elif cmd == "detach-client":
+        flags, _ = opts(args, ("-s",))
+        state["clients"] = [c for c in state["clients"] if c["session"] != flags.get("-s")]
+    elif cmd == "kill-server":
+        state.update(server=False, panes=[], clients=[])
+    else:
+        fail(f"unknown command: {cmd}")
+
+
+def main(argv):
+    if argv[:1] == ["-L"]:
+        argv = argv[2:]
+    stdin = sys.stdin.read() if "load-buffer" in argv else ""
+    with open(STATE + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load()
+        entry = {"argv": argv, "stdin": stdin,
+                 "leak": [k for k in ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_EXECPATH")
+                          if k in os.environ]}
+        if os.environ.get("FAKE_TMUX_WATCH") and "paste-buffer" in argv:  # what that file held when the paste happened
+            try:
+                with open(os.environ["FAKE_TMUX_WATCH"]) as f:
+                    entry["watch"] = f.read()
+            except OSError:
+                entry["watch"] = ""
+        state["log"].append(entry)
+        chain, current = [], []
+        for arg in argv:
+            if arg == ";":
+                chain.append(current)
+                current = []
+            else:
+                current.append(arg)
+        chain.append(current)
+        try:
+            for command in chain:
+                run(state, command, stdin)
+        finally:
+            save(state)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

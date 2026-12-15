@@ -93,6 +93,36 @@ class HookTest(InboxCase):
         event, = self.inbox(a)
         self.assertEqual((event["type"], event["host"], event["session"]), ("unowned", "cli_zzzz9999-cli", "zzzz9999-cli"))
 
+    def test_a_cli_worker_recorded_as_cli_id_is_routed_as_its_stop(self):
+        a, b = self.two()
+        self.focus("own", "--worker", "cli_zzzz9999-cli", me=B)
+        self.stop(None, cli="zzzz9999-cli", text="PR opened")
+        self.assertEqual(self.inbox(a), [])
+        event, = self.inbox(b)
+        self.assertEqual((event["type"], event["host"], event["text"]), ("stop", "cli_zzzz9999-cli", "PR opened"))
+
+    def test_a_cli_worker_recorded_by_its_raw_session_id_is_still_routed(self):
+        # Regression: worker.py recorded `<id>` while the Stop hook reports `cli_<id>`: every stop came as UNOWNED.
+        a, b = self.two()
+        self.focus("own", "--worker", "zzzz9999-cli", "--name", "old", me=B)
+        self.stop(None, cli="zzzz9999-cli", text="PR opened")
+        self.assertEqual(self.inbox(a), [])
+        event, = self.inbox(b)
+        self.assertEqual((event["type"], event["host"], event["text"]), ("stop", "cli_zzzz9999-cli", "PR opened"))
+
+    def test_a_stop_that_beat_a_raw_registration_reaches_the_owner(self):
+        a, b = self.two()
+        self.stop(None, cli="zzzz9999-cli", text="quick")  # before ownership: the duty focus got it as UNOWNED
+        self.assertIn("EARLIER_STOP", self.focus("own", "--worker", "zzzz9999-cli", me=B))
+        self.assertEqual([(e["type"], e["text"]) for e in self.inbox(b)], [("stop", "quick")])
+
+    def test_a_worker_that_carries_its_masters_id_as_host_is_dropped(self):
+        # Documents the identity leak worker.py scrubs from every pane: the hook takes the worker for a master.
+        a, b = self.two()
+        self.focus("own", "--worker", "cli_zzzz9999-cli", me=B)
+        self.stop(B, cli="zzzz9999-cli", text="lost")
+        self.assertEqual(self.inbox(a) + self.inbox(b), [])
+
     def test_hook_ignores_master_stops(self):
         a, b = self.two()
         self.stop(A)
@@ -314,6 +344,35 @@ class UserMsgTest(InboxCase):
         self.assertRegex(user[3], r"^2026-12-0[78]T\d\d:\d\d:\d\d[+-]\d{4}$")
         self.assertEqual(self.inbox(self.a), [])
         self.assertIn("do USER_MSG:", "\n".join(bridge_common.with_do(out.splitlines())))
+
+    def sent_by_tool(self, *texts):
+        path = self.path("workers", "e2e-w", "sent.jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as f:
+            for text in texts:
+                f.write(json.dumps({"h": bridge_common.echo_hash(text)}) + "\n")
+
+    def test_what_the_tool_typed_into_the_pane_is_not_a_user_message_but_what_the_user_typed_is(self):
+        # Regression: worker.py types the brief and every `send` into the TTY, so the transcript marks them human
+        # and the master got its own words back as USER_MSG.
+        self.sent_by_tool("the brief\nline two", "PONG-1")
+        self.add(said("<pasted_content id=1>the brief\n   line two</pasted_content>"), said("PONG-1"),
+                 said("use blue instead"), said("PONG-1 but the user typed more"))
+        self.assertEqual(self.typed(), ["use blue instead", "PONG-1 but the user typed more"])
+
+    def test_without_a_ledger_every_human_message_counts(self):
+        self.add(said("PONG-1"))
+        self.assertEqual(self.typed(), ["PONG-1"])
+
+    def test_a_ledger_of_another_worker_or_a_broken_one_filters_nothing(self):
+        self.sent_by_tool("PONG-1")
+        os.rename(self.path("workers", "e2e-w"), self.path("workers", "other"))
+        self.add(said("PONG-1"))
+        self.assertEqual(self.typed(), ["PONG-1"])
+        os.makedirs(self.path("workers", "e2e-w"))
+        self.write("not json\n{\n", "workers", "e2e-w", "sent.jsonl")
+        self.add(said("again"))
+        self.assertEqual(self.typed(), ["PONG-1", "again"])  # (the inbox keeps both stops' messages)
 
     def test_typed_message_resets_the_ask_sweeps_and_an_away_an_ask_caused(self):
         away = {"on": True, "since": "2026-12-08T00:00:00+00:00", "by_ask": True, "asks": {"i1": 3}}

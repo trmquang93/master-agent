@@ -34,6 +34,9 @@ class ProjectCase(unittest.TestCase):
             "BRIDGE_REGISTRY": self.registry,
             "CLAUDE_CODE_SESSION_ID": cli or "cli-" + (me or "none")[6:10],
             "CLAUDE_CODE_EXECPATH": f"/Users/x/Library/Application Support/{app}/claude-code/1/x/claude",
+            # no test reaches the real tmux server or iTerm: a test that wants them names a fake (fake_tmux.py)
+            "BRIDGE_TMUX": "/nonexistent/tmux",
+            "BRIDGE_OSASCRIPT": "/nonexistent/osascript",
         }
         if me:
             env["CLAUDE_CODE_HOST_SESSION_ID"] = me
