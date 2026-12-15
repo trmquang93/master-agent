@@ -26,7 +26,8 @@ Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, send, stop, 
         [--viewer split|cc|plain|none] [--resume [SESSION_ID]]
         The brief (the whole text, never a file) comes from stdin and is the first user message. bypassPermissions
         is the default (native: the master's own current mode when its transcript shows one); MODE overrides it, any
-        mode is accepted. tmux: prints STARTED name session_id tmux %pane, opens the viewer
+        mode is accepted. tmux: prints STARTED name session_id tmux %pane, opens the viewer (master in tmux: the
+        pane is the viewer, see `viewer`)
         when none is attached (VIEWER_OPENED, VIEWER_ATTACHED, VIEWER_FAILED or a NOTICE; --viewer none skips it), waits for
         the input box and types the brief. A dialog in the pane (the folder-trust prompt is never answered by the
         tool) prints NEEDS_USER name dialog and keeps the brief in tmux's memory: after the user answered it, run
@@ -82,6 +83,17 @@ Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, send, stop, 
                                    continues it. WORKER_STOPPED. An ended worker idle for 7 days is retired anyway
                                    (sweep.py, focus.py join, focus.py prune)
   viewer [--viewer split|cc|plain|none] [--detach]
+                                   Master inside tmux ($TMUX, $TMUX_PANE, the pane's tty is the master's: tmux >= 3.3;
+                                   BRIDGE_TMUX_MASTER=0 off): the workers are panes of the master's OWN tmux server
+                                   (no bridge server, no iTerm): the first is split to the RIGHT of the master pane,
+                                   the next stacked under it, 4 per column, the master pane keeps its width and focus.
+                                   A full column, a window under 120 columns (BRIDGE_TMUX_MIN_COLS) or --viewer
+                                   plain|none: a tmux window of its own (C-b n); cc is a NOTICE and acts as split.
+                                   --detach: VIEWER_DETACHED, every column pane is broken into its own window (the
+                                   workers keep running, the master is full width: a phone); no --detach: join them
+                                   back (VIEWER_OPENED ... joined=N, VIEWER_ATTACHED when the column is there).
+                                   meta.json then holds `server` (socket path) and `master_pane`. $TMUX unusable: a
+                                   NOTICE with the reason, then the following (legacy, master not in tmux).
                                    tmux: show the focus's session, once (VIEWER_OPENED / VIEWER_ATTACHED /
                                    VIEWER_FAILED, + the manual command). split (default): a split on the RIGHT of
                                    the master's own iTerm pane (same tab) running a plain `tmux attach`: the tab is
@@ -405,6 +417,7 @@ def main(argv):
     viewer.add_argument("--detach", action="store_true")
     died = sub.add_parser("_died")  # the pane-died hook of the tmux server; prints nothing
     died.add_argument("--pane")
+    died.add_argument("--server")  # the master's own tmux socket (absent: the bridge server)
     died.add_argument("--status")
 
     a = parser.parse_args(argv)

@@ -1,6 +1,13 @@
-"""tmux backend of worker.py: one real interactive `claude` per tmux pane, on a dedicated tmux server, so the user
-can watch (and type in) every worker while the master sends, reads and waits through tmux alone. Not a CLI;
-worker.py dispatches here when the worker's meta.json says backend "tmux".
+"""tmux backend of worker.py: one real interactive `claude` per tmux pane, so the user can watch (and type in) every
+worker while the master sends, reads and waits through tmux alone. Not a CLI; worker.py dispatches here when the
+worker's meta.json says backend "tmux".
+
+Two homes for the panes. A master that runs inside tmux (`master_pane`: $TMUX, $TMUX_PANE, the pane's tty is the
+master's own, tmux >= 3.3) uses ITS OWN server, addressed `-S <socket>` (`bind`; meta.json `server` and `master_pane`
+record it, `session` is the session id `$N`): the first worker is split to the right of the master pane, the next
+ones stack under it (`new_pane_master`), nothing global is set on the user's server (pane-level remain-on-exit and
+pane-died hook), `viewer` hides the column (`break-pane`) and brings it back (`join-pane`). Otherwise (and for every
+worker that has no `server`) the dedicated server below. The rest of this text is the dedicated server.
 
 Server: `tmux -L <socket> -f /dev/null` (socket `bridge`, BRIDGE_TMUX_SOCKET overrides; the user's tmux.conf is
 never loaded, so it cannot change pane behavior), one session `bridge-<focus id>` per focus, a window holds at most
@@ -38,6 +45,7 @@ that returns the meta fields native adds (backend, agent_name, mode_offset).
 """
 import collections
 import contextlib
+import glob
 import json
 import os
 import re
@@ -79,6 +87,15 @@ def socket():
     return os.environ.get("BRIDGE_TMUX_SOCKET") or DEFAULT_SOCKET
 
 
+_SERVER = ""  # the tmux server `tmux()` talks to: "" = the dedicated `bridge` server, else a socket path (-S: the master's own)
+
+
+def bind(target):
+    """Point `tmux()` at a worker's server: a meta dict (its `server`, absent = `bridge`) or a socket path."""
+    global _SERVER
+    _SERVER = target if isinstance(target, str) else (target or {}).get("server") or ""
+
+
 # -- running tmux -----------------------------------------------------------
 def find_tmux():
     """The tmux command (a list) or None."""
@@ -105,10 +122,12 @@ def need_tmux():
 
 
 def tmux(*args, stdin=None, check=True):
-    """Run one tmux command on the bridge server, with the master's identity scrubbed from its environment (the
-    server and every pane inherit it) and no user config (-f /dev/null).
+    """Run one tmux command on the bound server (see `bind`): the bridge server, with the master's identity scrubbed
+    from its environment (the server and every pane inherit it) and no user config (-f /dev/null), or the master's
+    own tmux by `-S <socket>` (its config applies, nothing global is set on it).
     Returns stdout; with check=False returns None when tmux failed (no server, no such pane)."""
-    cmd = need_tmux() + ["-L", socket(), "-f", "/dev/null"] + list(args)  # -f: only the first call (the server's start) loads
+    head = ["-S", _SERVER] if _SERVER else ["-L", socket(), "-f", "/dev/null"]  # -f: only the first call (the server's start) loads
+    cmd = need_tmux() + head + list(args)
     try:
         r = subprocess.run(cmd, input=stdin, capture_output=True, text=True, env=common.worker_env(), timeout=30)
     except (OSError, subprocess.SubprocessError) as e:
@@ -136,24 +155,27 @@ def viewer_command(session, mode="split"):
 
 
 # -- panes ------------------------------------------------------------------
-FIELDS = "#{pane_id}\t#{session_name}\t#{window_id}\t#{pane_dead}\t#{pane_dead_status}\t#{@worker}\t#{@notes}"
+# @notes is last: a folder name may hold a newline, which cuts the line there
+FIELDS = "#{pane_id}\t#{session_name}\t#{window_id}\t#{pane_dead}\t#{pane_dead_status}\t#{@worker}\t#{session_id}\t#{@notes}"
 
 
 def panes():
-    """Every pane of the bridge server: dicts; [] when no server runs."""
+    """Every pane of the bound server: dicts; [] when no server runs."""
     text = tmux("list-panes", "-a", "-F", FIELDS, check=False) or ""
     rows = []
     for line in text.splitlines():
         parts = line.split("\t")
-        if len(parts) == 7:
-            rows.append(dict(zip(("id", "session", "window", "dead", "status", "worker", "notes"), parts)))
+        if len(parts) == 8:
+            rows.append(dict(zip(("id", "session", "window", "dead", "status", "worker", "sid", "notes"), parts)))
     return rows
 
 
 def find_pane(meta):
-    """The pane of this worker (id, session and @worker must all match), else None: it is gone."""
+    """The pane of this worker (id, session (name, or id `$N` in the master's tmux) and @worker must all match), else
+    None: it is gone."""
+    bind(meta)
     for row in panes():
-        if row["id"] == meta.get("pane") and row["session"] == meta.get("session") and row["worker"] == meta.get("name"):
+        if row["id"] == meta.get("pane") and meta.get("session") in (row["session"], row["sid"]) and row["worker"] == meta.get("name"):
             return row
     return None
 
@@ -207,6 +229,7 @@ def busy_shown(text):
 
 def state_and_busy(meta):
     """(state, busy): state is alive|dead|gone|dialog|stopped."""
+    bind(meta)
     if meta.get("stopped"):
         return "stopped", False
     row = find_pane(meta)
@@ -223,11 +246,28 @@ def state_and_busy(meta):
 
 
 # -- server and pane creation ------------------------------------------------
+def server_scrubbed(meta):
+    """Scrubbed variable names in the environment of the master's own tmux server (global, and the session's): a
+    pane gets the SERVER's environment, so a server started inside a claude shell would hand its identity to the
+    worker. The dedicated server is started scrubbed: nothing to look up there."""
+    if not _SERVER:
+        return set()
+    names = set()
+    for args in (("-g",), ("-t", meta.get("session") or "")):
+        for line in (tmux("show-environment", *args, check=False) or "").splitlines():
+            name = line.lstrip("-").partition("=")[0]
+            if common.scrubbed(name):
+                names.add(name)
+    return names
+
+
 def pane_command(meta, resume):
     claude = shlex.split(os.environ.get("BRIDGE_CLAUDE") or "claude")
     if len(claude) == 1 and "/" not in claude[0]:
         claude = [shutil.which(claude[0]) or claude[0]]
-    gone = sorted(set(common.SCRUB_ENV) | {k for k in os.environ if common.scrubbed(k)})  # the server may hold more
+    # TMUX and TMUX_PANE: a pane inherits the master's server and its own pane id, and a worker running worker.py
+    # would take itself for a master (and a bare `tmux kill-server` would hit the user's server)
+    gone = sorted(set(common.SCRUB_ENV) | {k for k in os.environ if common.scrubbed(k)} | server_scrubbed(meta) | {"TMUX", "TMUX_PANE"})
     cmd = ["env"] + [x for k in gone for x in ("-u", k)] + claude
     cmd += ["--resume" if resume else "--session-id", meta["session_id"], "--permission-mode", meta["permission_mode"]]
     if meta.get("model"):
@@ -238,18 +278,24 @@ def pane_command(meta, resume):
 
 
 SOCKET_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+SOCKET_PATH = re.compile(r"/[A-Za-z0-9_./-]+")  # the master's tmux socket: pasted into the hook text, so plain characters only
 PANE_ID = re.compile(r"%\d+")
 
 
-def hook_command():
+def hook_command(server=""):
     """The shell text of the pane-died hook. Static: this python, worker.py, the tmux and socket of this server
-    (all quoted here, once), and two numbers tmux fills in. Never a path or a name from a pane: tmux would paste
-    them into the shell text, and a quote in a folder name would end the quoting (`_died` asks the pane itself)."""
-    if not SOCKET_NAME.fullmatch(socket()):
+    (all quoted here, once; `--server <path>` for the master's own tmux), and two numbers tmux fills in. Never a
+    path or a name from a pane: tmux would paste them into the shell text, and a quote in a folder name would end
+    the quoting (`_died` asks the pane itself)."""
+    if server:
+        where = ["--server", server]
+    elif not SOCKET_NAME.fullmatch(socket()):
         raise common.BridgeError(f"BRIDGE_TMUX_SOCKET must match [A-Za-z0-9_.-]+: {socket()}")
+    else:
+        where = []
     tmux_cmd = " ".join(shlex.quote(x) for x in need_tmux())
-    fixed = " ".join(shlex.quote(x) for x in ["env", "BRIDGE_TMUX=" + tmux_cmd, "BRIDGE_TMUX_SOCKET=" + socket(),
-                                             sys.executable, "-I", os.path.join(HERE, "worker.py"), "_died", "--pane"])
+    env = ["env", "BRIDGE_TMUX=" + tmux_cmd] + ([] if server else ["BRIDGE_TMUX_SOCKET=" + socket()])
+    fixed = " ".join(shlex.quote(x) for x in env + [sys.executable, "-I", os.path.join(HERE, "worker.py"), "_died"] + where + ["--pane"])
     return fixed + " #{pane_id} --status=#{pane_dead_status}"  # a pane id (%N) and a number: tmux's own, never text
 
 
@@ -275,13 +321,121 @@ def window_panes(window):
     return (int(rows[0][2]) if rows else 0), [(r[0], int(r[1])) for r in rows]
 
 
-def new_pane(session, name, notes, cwd, command, layout="tiled"):
+MIN_COLS = int(os.environ.get("BRIDGE_TMUX_MIN_COLS", "120"))  # narrower window (a phone): no right-hand column
+MASTER_FIELDS = "#{pane_id}\t#{pane_tty}\t#{window_id}\t#{session_id}"
+
+
+def version_ok():
+    """tmux >= 3.3 (pane-level options and hooks, `-Z`, percentage sizes); a build with no number (next-x, master) passes."""
+    try:
+        text = subprocess.run(need_tmux() + ["-V"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    found = re.search(r"(\d+)\.(\d+)", text)
+    return not found or (int(found.group(1)), int(found.group(2))) >= (3, 3)
+
+
+def master_pane():
+    """The master's own tmux pane: ({server: socket path, pane, window, session: `$N`}, "") when this process runs in
+    a pane of the user's tmux, else (None, why): why "" = not in tmux (or BRIDGE_TMUX_MASTER=0), else the reason a
+    $TMUX that is set cannot be used (a stale TMUX_PANE, a dead server, an old tmux): the caller says so and falls
+    back to the bridge server. The pane's tty must be the master's own terminal: pane ids repeat across servers,
+    and a copied environment names somebody else's pane. Looked up on every call, nothing about it is saved."""
+    if os.environ.get("BRIDGE_TMUX_MASTER") == "0" or not os.environ.get("TMUX"):
+        return None, ""
+    sock, pane = os.environ["TMUX"].split(",")[0], os.environ.get("TMUX_PANE", "")
+    if not SOCKET_PATH.fullmatch(sock) or not PANE_ID.fullmatch(pane):
+        return None, "TMUX or TMUX_PANE is not usable"
+    if not version_ok():
+        return None, "tmux is older than 3.3"
+    before = _SERVER
+    bind(sock)
+    row = (tmux("display-message", "-p", "-t", pane, MASTER_FIELDS, check=False) or "").rstrip("\n").split("\t")
+    if len(row) != 4 or row[0] != pane:
+        bind(before)
+        return None, f"TMUX_PANE {pane} is not a pane of tmux {sock} (stale environment, or the server is gone)"
+    if not master_tty() or row[1] != master_tty():
+        bind(before)
+        return None, f"pane {pane} is not this master's own terminal (a copied environment)"
+    return {"server": sock, "pane": row[0], "window": row[2], "session": row[3]}, ""
+
+
+def window_column(master):
+    """(width, height, zoomed, column) of the master's window: the column is the panes of that window with
+    `@bridge_master` = the master's pane id (and a worker name), top to bottom, as [id, top, height, dead]; nothing
+    about it is stored. (0, 0, False, []) when the window cannot be read."""
+    size = (tmux("display-message", "-p", "-t", master["pane"], "#{window_width}\t#{window_height}\t#{window_zoomed_flag}",
+                 check=False) or "").rstrip("\n").split("\t")
+    if len(size) != 3 or not size[0].isdigit() or not size[1].isdigit():
+        return 0, 0, False, []
+    rows = (tmux("list-panes", "-t", master["window"], "-F", "#{pane_id}\t#{pane_top}\t#{pane_height}\t#{pane_dead}\t#{@worker}\t#{@bridge_master}",
+                 check=False) or "").splitlines()
+    rows = [r.split("\t") for r in rows if r.count("\t") == 5]
+    column = sorted((r[:4] for r in rows if r[4] and r[5] == master["pane"] and r[1].isdigit() and r[2].isdigit()), key=lambda r: int(r[1]))
+    return int(size[0]), int(size[1]), size[2] == "1", column
+
+
+def column_slot(master):
+    """Where the next worker goes in the master's window: (direction `h` right of the master | `v` under the last
+    worker, target pane, even: the column may be evened out, zoomed) or None: no room (window narrower than MIN_COLS,
+    4 live workers, a pane would get fewer than MIN_PANE_ROWS rows): the caller opens a tmux window."""
+    width, height, zoomed, column = window_column(master)
+    if width < MIN_COLS:
+        return None
+    if not column:
+        return "h", master["pane"], False, zoomed
+    if len([r for r in column if r[3] != "1"]) >= PER_WINDOW or (height - len(column)) // (len(column) + 1) < MIN_PANE_ROWS:
+        return None
+    heights = [int(r[2]) for r in column]
+    return "v", column[-1][0], not zoomed and max(heights) - min(heights) <= 1, zoomed  # a dragged border stays
+
+
+def even_column(master, slot, pane):
+    """After a split under the last worker: even out the column (`select-layout -E`) unless it was left alone
+    (a dragged border, a zoom). Only when the halves are uneven: tmux spreads the next level up, the master's
+    width too, when the column is already even."""
+    if slot and slot[0] == "v" and slot[2]:
+        heights = [int(r[2]) for r in window_column(master)[3]]
+        if heights and max(heights) - min(heights) > 1:
+            tmux("select-layout", "-E", "-t", pane, check=False)
+
+
+def new_pane_master(master, name, notes, cwd, command, column=True):
+    """A pane for the worker in the master's own tmux: the first one `split-window -h -l 50%` right of the master's
+    pane, the next ones stacked under it, all with `-d` (the master keeps focus) and, only in a zoomed window, `-Z`
+    (it stays zoomed: `-Z` zooms an unzoomed window); the column is evened with `select-layout -E` (only itself, the master's width never changes) unless the
+    user dragged a border or zoomed. No room, or `column` False (`--viewer plain|none`): `new-window -d`, one window
+    for the worker (C-b n). Nothing global is set on the user's server: `remain-on-exit` and the pane-died hook
+    are pane options. Under a lock: two starts must not both see an empty column."""
+    target = ["-P", "-F", "#{pane_id}"]
+    lock = "column-" + re.sub(r"[^0-9A-Za-z]", "_", master["session"] + "-" + master["window"]) + ".lock"
+    with common.locked(os.path.join(notes, "state", lock)):
+        slot = column_slot(master) if column else None
+        if slot and slot[0] == "h":
+            pane = tmux("split-window", "-d", "-h", "-l", "50%", *(["-Z"] * slot[3]), "-t", slot[1], "-c", cwd, *target, command)
+        elif slot:
+            pane = tmux("split-window", "-d", "-v", *(["-Z"] * slot[3]), "-t", slot[1], "-c", cwd, *target, command)
+        else:
+            pane = tmux("new-window", "-d", "-t", master["session"] + ":", "-n", name, "-c", cwd, *target, command)
+        pane = pane.strip()
+        for option, value in (("@worker", name), ("@notes", notes), ("@bridge_master", master["pane"]), ("remain-on-exit", "on")):
+            if tmux("set-option", "-p", "-t", pane, option, value, check=False) is None:
+                return pane  # a claude that exited at once took its pane along: `start` reports it (status: gone)
+        tmux("set-hook", "-p", "-t", pane, "pane-died", "run-shell -b " + shlex.quote(hook_command(master["server"])))
+        even_column(master, slot, pane)
+    return pane
+
+
+def new_pane(session, name, notes, cwd, command, layout="tiled", master=None, column=True):
     """A pane for the worker: the newest window of the session with room, else a new window (or session). Never
     moves what the user sees: `-d` on new-window and split-window keeps the attached client's current window and
     the active pane (the user's keystrokes stay in the pane they read). Only live panes count against the cap of
     4 (a dead one is kept by remain-on-exit). `layout` `even-vertical` (the split viewer: one column) is only
     applied while the panes are still evenly stacked (a border the user dragged stays) and needs each pane to stay
-    at least MIN_PANE_ROWS high, else the worker gets a new window; `tiled` is the plain grid."""
+    at least MIN_PANE_ROWS high, else the worker gets a new window; `tiled` is the plain grid. `master` (from
+    `master_pane`): the master's own tmux, see `new_pane_master`."""
+    if master:
+        return new_pane_master(master, name, notes, cwd, command, column)
     server_setup()
     rows = [r for r in panes() if r["session"] == session]
     ours = [r for r in rows if r["worker"] and r["dead"] != "1"]  # iTerm's -CC attach may add empty shell windows: never place a worker in one
@@ -507,6 +661,59 @@ def no_client(session, command):
             f"; see the pane): run `{command}` by hand")
 
 
+def master_viewer(master, mode, detach, notes):
+    """The workers' column in the master's own tmux. `--detach` hides it: every column pane is broken out into a
+    window of its own (`@bridge_hidden`), the workers keep running and the master is full width again (a phone's
+    narrow screen); `viewer` joins the hidden panes back under the same placement rules as a new worker (a column
+    of 4, MIN_COLS wide window). Panes in overflow windows stay where they are. `cc` has no meaning here (NOTICE)."""
+    if mode == "none" and not detach:
+        return
+    bind(master["server"])
+    rows = [r.split("\t") for r in (tmux("list-panes", "-a", "-F", "#{pane_id}\t#{window_id}\t#{@worker}\t#{@bridge_master}\t#{@bridge_hidden}",
+                                         check=False) or "").splitlines()]
+    mine = [r for r in rows if len(r) == 5 and r[2] and r[3] == master["pane"]]
+    shown = [r for r in mine if r[1] == master["window"]]
+    if mode == "cc" and not detach:
+        out("NOTICE", "--viewer cc needs the bridge server: the workers are panes next to the master, as with split")
+    if detach:
+        for pane, _, name, _, _ in shown:
+            tmux("break-pane", "-d", "-s", pane, "-n", name, check=False)
+            tmux("set-option", "-p", "-t", pane, "@bridge_hidden", "1", check=False)
+        out(*(("VIEWER_DETACHED", master["session"]) if shown else ("NOTICE", "no worker column to hide")))
+        return
+    hidden = [r for r in mine if r[4] == "1" and r[1] != master["window"]]
+    joined = 0
+    with common.locked(os.path.join(notes, "state", "column-" + re.sub(r"[^0-9A-Za-z]", "_", master["session"] + "-" + master["window"]) + ".lock")) \
+            if notes else contextlib.nullcontext():
+        for pane, _, _, _, _ in hidden:
+            slot = column_slot(master)
+            if not slot:
+                break
+            tmux("join-pane", "-d", *(("-h", "-l", "50%") if slot[0] == "h" else ("-v",)), "-s", pane, "-t", slot[1])
+            tmux("set-option", "-p", "-t", pane, "-u", "@bridge_hidden", check=False)
+            even_column(master, slot, pane)
+            joined += 1
+    if joined:
+        out("VIEWER_OPENED", master["session"], "-", "column", f"joined={joined}")
+    elif shown:
+        out("VIEWER_ATTACHED", master["session"])
+    elif not hidden:
+        out("NOTICE", "no hidden workers: the workers are in the master's window or in their own tmux windows (C-b n)")
+    if len(hidden) > joined:
+        out("NOTICE", f"{len(hidden) - joined} hidden worker(s) stay in their own tmux windows: the window is under {MIN_COLS} columns, or the column is full")
+
+
+def workers_in_users_tmux(notes):
+    """Names of the live workers whose pane is in a user's own tmux (meta `server`): the bridge-server viewer shows
+    none of them (the master runs outside tmux now)."""
+    names = []
+    for path in sorted(glob.glob(os.path.join(notes, "workers", "*", "meta.json"))):
+        meta = common.load_json(path, None)
+        if isinstance(meta, dict) and meta.get("backend") == "tmux" and meta.get("server") and not meta.get("stopped") and find_pane(meta):
+            names.append(meta.get("name", "?"))
+    return names
+
+
 def viewer(session, mode="split", detach=False, notes=None):
     """Show the session. `split`: a pane to the right of the master's iTerm pane (same tab) running a plain tmux
     attach; `cc`: a new iTerm window with native splits (-CC); `plain`: a new window, plain attach. Only the client
@@ -514,7 +721,16 @@ def viewer(session, mode="split", detach=False, notes=None):
     other clients (a phone, the user's own attach) are never counted or detached. Detach ends only the client: the
     panes live in the tmux server, `viewer` shows them again. Never raises: workers run without it. `split`
     falls back to `cc` (NOTICE) when it cannot be opened (not in iTerm, a stale iTerm id, pane gone, iTerm off); a
-    viewer that opened but never attached is a NOTICE, not a second window."""
+    viewer that opened but never attached is a NOTICE, not a second window. In the master's own tmux there is no
+    client to open or detach: see `master_viewer`."""
+    master, _ = master_pane()
+    if master:
+        return master_viewer(master, mode, detach, notes)
+    elsewhere = workers_in_users_tmux(notes) if notes else []
+    if elsewhere:
+        out("NOTICE", f"worker(s) {', '.join(elsewhere)} run in your own tmux (the master is not in it now): `viewer` shows only the "
+                      f"bridge server; attach to that tmux to see them")
+    bind("")
     if detach:
         ours = own_clients(session)
         for c in ours:
@@ -558,6 +774,24 @@ def viewer(session, mode="split", detach=False, notes=None):
 
 
 # -- verbs ------------------------------------------------------------------
+def use_master(a):
+    """The master's tmux pane when the master runs in tmux (see `master_pane`), and the tool talks to that server
+    from now on; else None and the bridge server (a NOTICE says why when $TMUX is set but unusable). `--viewer cc`
+    needs the bridge server: in the master's tmux it is the same as `split` (NOTICE)."""
+    master, why = master_pane()
+    if why:
+        out("NOTICE", f"not using your tmux ({why}): the workers go to the bridge server")
+    bind(master["server"] if master else "")
+    if master and getattr(a, "viewer", "split") == "cc":
+        out("NOTICE", "--viewer cc needs the bridge server: the worker is a pane next to the master, as with split")
+    return master
+
+
+def placement(master):
+    """The meta.json fields that say where the worker lives: none for the bridge server (older workers have none)."""
+    return {"server": master["server"], "session": master["session"], "master_pane": master["pane"]} if master else {}
+
+
 def start(a, notes, d, old, brief, register, session, extra=None):
     need_tmux()
     if os.path.isdir(d):
@@ -568,20 +802,26 @@ def start(a, notes, d, old, brief, register, session, extra=None):
             tmux("kill-pane", "-t", old["pane"], check=False)
         shutil.rmtree(d)
     sid = a.resume or str(uuid.uuid4())
+    master = use_master(a)  # binds the server: the master's own tmux, else the bridge server
     meta = {"name": a.name, "backend": "tmux", "cwd": a.cwd, "session_id": sid, "model": a.model or "",
             "permission_mode": a.permission_mode, "session": session, "focus": a.focus, "started": common.now_iso(),
             "read_off": 0, "wait_off": 0}
+    meta.update(placement(master))
     meta.update(extra(sid) if extra else {})
     try:
         os.makedirs(d, mode=0o700)
     except FileExistsError:
         raise common.BridgeError(f"worker {a.name} exists (another start of it is running): `worker.py status --name {a.name}`")
-    meta["pane"] = new_pane(session, a.name, notes, a.cwd, pane_command(meta, bool(a.resume)), layout_of(a))
+    meta["pane"] = new_pane(session, a.name, notes, a.cwd, pane_command(meta, bool(a.resume)), layout_of(a), master,
+                            getattr(a, "viewer", "split") in ("split", "cc"))
     common.write_json(os.path.join(d, "meta.json"), meta)
     os.chmod(os.path.join(d, "meta.json"), 0o600)
     out("STARTED", a.name, sid, meta["backend"], meta["pane"])
     register(sid)  # before the brief: the worker's first Stop is then `stop`, never `unowned`
-    if getattr(a, "viewer", "split") != "none":
+    if master and not find_pane(meta):  # claude exited before the pane could be set up
+        out("NOTICE", f"worker {a.name} ended at once (its pane is gone): `worker.py resume --name {a.name}` continues it")
+        return
+    if getattr(a, "viewer", "split") != "none" and not master:  # in the master's tmux the pane is already there
         viewer(session, a.viewer, notes=notes)
     record_sent(d, brief)
     ready = wait_ready(meta["pane"])
@@ -595,7 +835,7 @@ def start(a, notes, d, old, brief, register, session, extra=None):
 
 
 def check_send(a, d, meta, text):
-    state, busy = state_and_busy(meta)
+    state, busy = state_and_busy(meta)  # binds the worker's server
     name = a.name
     if state == "dialog" and not a.force:
         out("NEEDS_USER", name, "dialog")
@@ -612,6 +852,7 @@ def check_send(a, d, meta, text):
 
 
 def deliver(a, d, meta, text):
+    bind(meta)
     if a.buffered:
         update_meta(d, buffered=False)
         submit(meta, d, "brief-" + a.name)
@@ -746,7 +987,7 @@ def status(a, d, meta):
 
 
 def stop(a, d, meta):
-    if find_pane(meta):
+    if find_pane(meta):  # binds
         tmux("kill-pane", "-t", meta["pane"], check=False)
     update_meta(d, stopped=True)
     out("WORKER_STOPPED", a.name, meta.get("session_id") or "-")
@@ -755,18 +996,21 @@ def stop(a, d, meta):
 def resume(a, notes, d, meta, session, brief, register):
     """The same session id in a pane again: the dead pane is respawned in place, a gone one gets a new pane."""
     need_tmux()
-    state, _ = state_and_busy(meta)
+    state, _ = state_and_busy(meta)  # binds the worker's server
     if state in ("alive", "dialog"):
         raise common.BridgeError(f"worker {a.name} is running (pane {meta.get('pane')}): send to it")
-    meta = {**meta, "session": session}
-    command = pane_command(meta, True)
-    row = find_pane(meta) if state == "dead" else None
-    if row:
-        tmux("respawn-pane", "-k", "-t", row["id"], "-c", meta["cwd"], command)
-        pane = row["id"]
-    else:
-        pane = new_pane(session, a.name, notes, meta["cwd"], command, layout_of(a))
-    meta = update_meta(d, pane=pane, session=session, focus=a.focus, stopped=False, buffered=False)
+    probe = meta if meta.get("server") else {**meta, "session": session}  # a bridge pane of another focus is not found
+    row = find_pane(probe) if state == "dead" else None
+    if row:  # respawned in place: same server
+        tmux("respawn-pane", "-k", "-t", row["id"], "-c", meta["cwd"], pane_command(probe, True))
+        pane, where = row["id"], {"session": probe["session"]}
+    else:  # a gone pane: a new one where the master is now (its own tmux, else the bridge server)
+        master = use_master(a)
+        where = {"server": "", "master_pane": "", **placement(master)} if master else {"server": "", "session": session}
+        meta = {**meta, **where}
+        pane = new_pane(session, a.name, notes, meta["cwd"], pane_command(meta, True), layout_of(a), master,
+                        getattr(a, "viewer", "split") in ("split", "cc"))
+    meta = update_meta(d, pane=pane, focus=a.focus, stopped=False, buffered=False, **where)
     out("STARTED", a.name, meta["session_id"], meta.get("backend", "tmux"), pane)
     register()  # `stop` took the worker out of its focus: a resumed one is owned again
     if brief:
@@ -787,14 +1031,17 @@ def pane_option(pane, option):
 def died(a):
     """The pane-died hook: the pane's process ended. Tell the owning focus as a stop, so the master looks.
     The worker's name and notes folder come from the pane's own options (argv to tmux, no shell)."""
-    if not PANE_ID.fullmatch(a.pane or ""):
+    server = getattr(a, "server", None) or ""
+    if not PANE_ID.fullmatch(a.pane or "") or (server and not SOCKET_PATH.fullmatch(server)):
         return
+    bind(server)
     name, notes = pane_option(a.pane, "@worker"), pane_option(a.pane, "@notes")
     if not notes or not name or not os.path.isabs(notes):
         return
     d = folder(notes, name)
     meta = common.load_json(os.path.join(d, "meta.json"), None)
-    if not meta or meta.get("backend") not in BACKENDS or meta.get("stopped") or meta.get("pane") != a.pane:
+    if not meta or meta.get("backend") not in BACKENDS or meta.get("stopped") or meta.get("pane") != a.pane \
+            or (meta.get("server") or "") != server:
         return
     host = "cli_" + meta["session_id"]
     owner = focus.owner_of(focus.load_all(notes), host) or focus.owner_of(focus.load_all(notes), meta["session_id"])
