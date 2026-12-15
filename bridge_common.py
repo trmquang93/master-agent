@@ -335,7 +335,11 @@ DO = {
                      "manual command on the line to see them",
     "ATTACH_CMD": "the worker is stopped and marked attached; give the user this command line to run in their own "
                   "terminal. After they exit: worker.py read, then worker.py start --name <n> --resume --brief -",
-    "TIMEOUT": "no result yet: run worker.py wait again, or worker.py read to see what it does",
+    "TIMEOUT": "no result yet: run worker.py wait --name <n> --full again (the whole final message; plain wait gives one "
+               "redacted line), or worker.py read to see what it does",
+    "INTERRUPTED": "worker.py run was cut by a signal. `stopped`: the worker is stopped, its session stays resumable "
+                   "(worker.py start --name <n> --resume --brief -). `kept` (--keep): the pane still works, "
+                   "worker.py wait --name <n> --full. `not-started`: nothing was running",
     "ERROR": "a script failed: read the line; if it repeats, tell the user",
     "PLAN_PENDING": "a planning session waits on the owner: the owner's answers go to that session (it rewrites the "
                     "plan); on the owner's ok run `plan.py approve <sid>`; never archive it before",

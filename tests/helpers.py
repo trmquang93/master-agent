@@ -27,7 +27,7 @@ class ProjectCase(unittest.TestCase):
         self.registry = os.path.join(self._tmp.name, "bridges.json")
         os.makedirs(self.repo)
 
-    def run_script(self, script, args, me=A, app="Claude", cli=None, stdin="", extra_env=None, timeout=30, cwd=None):
+    def script_env(self, me=A, app="Claude", cli=None, extra_env=None):
         env = {
             "PATH": os.environ["PATH"],
             "HOME": self._tmp.name,
@@ -43,8 +43,26 @@ class ProjectCase(unittest.TestCase):
         if me:
             env["CLAUDE_CODE_HOST_SESSION_ID"] = me
         env.update(extra_env or {})
+        return env
+
+    def run_script(self, script, args, me=A, app="Claude", cli=None, stdin="", extra_env=None, timeout=30, cwd=None):
+        env = self.script_env(me, app, cli, extra_env)
         return subprocess.run([sys.executable, "-I", os.path.join(SKILL, script)] + args,
                               input=stdin, capture_output=True, text=True, env=env, timeout=timeout, cwd=cwd)
+
+    def popen_script(self, script, args, me=A, stdin="", extra_env=None):
+        """A script left running (to signal it): (Popen, collect(sig=None, timeout=30) -> output)."""
+        p = subprocess.Popen([sys.executable, "-I", os.path.join(SKILL, script)] + args, stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=self.script_env(me, extra_env=extra_env))
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        p.stdin.write(stdin)
+        p.stdin.close()
+
+        def collect(sig=None, timeout=30):
+            if sig:
+                p.send_signal(sig)
+            return p.communicate(timeout=timeout)[0]
+        return p, collect
 
     def focus(self, cmd, *args, ok=True, **kw):
         r = self.run_script("focus.py", [cmd, "--notes", self.notes] + list(args), **kw)

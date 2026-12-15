@@ -54,6 +54,8 @@ class SkillTextTest(ProjectCase):
                 script, *args = self.argv(command, other)
                 if args[:1] == ["watch"]:
                     args.append("--once")
+                if args[:1] == ["wait"]:
+                    args += ["--timeout", "2"]  # the first wait took the worker's result: a second one only has to be accepted
                 if args[:2] == ["hooks", "install"]:
                     continue  # covered by test_hooks, needs a settings file
                 fake = {"BRIDGE_CLAUDE": f"{shlex.quote(sys.executable)} {shlex.quote(os.path.join(SKILL, 'tests', 'fake_claude.py'))}"}

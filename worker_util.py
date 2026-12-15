@@ -164,15 +164,16 @@ def result_text(event):
     return text
 
 
+CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029]")  # all but \n and \t: a line of a report stays one line
 REPORT_CHARS = 4000  # the longest final message `--full` prints
 
 
 def report_out(name, is_error, text):
     """`wait --full`, `run`, `ask`: `RESULT name done|error`, then the worker's whole final message as `REPORT name <line>`
     lines: redacted whole, then cut at REPORT_CHARS (the cut never hides a secret) with a closing `[truncated]` line."""
-    text = redact(text).strip() or "no text"
+    text = CONTROL.sub("", redact(text)).strip() or "no text"
     out("RESULT", name, "error" if is_error else "done")
-    for line in text[:REPORT_CHARS].replace("\r", "").split("\n"):
+    for line in text[:REPORT_CHARS].split("\n"):
         out("REPORT", name, line.replace("\t", " "))
     if len(text) > REPORT_CHARS:
         out("REPORT", name, "[truncated]")

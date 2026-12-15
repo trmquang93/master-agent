@@ -137,6 +137,14 @@ def read_events(d, offset):
     return events, offset + used
 
 
+def sync_point(d, meta):
+    """(offset in out.jsonl, results still owed) now: the answer to a message sent next is the result after skipping that
+    many. A turn that timed out earlier and ended since has its result before the offset; one still running owes it."""
+    events, offset = read_events(d, 0)
+    results = sum(1 for _, e in events if e.get("type") == "result")
+    return offset, max(0, meta.get("sent", 0) - results)
+
+
 def fifo_write(d, line):
     """One line into the worker's stdin. No reader (the process is gone) is an error, never a hang."""
     try:
@@ -251,8 +259,13 @@ def wait(a, notes, d):
         not_attached(meta)
         state = state_of(meta)  # before reading: a dead process cannot add to the log after this
         events, _ = read_events(d, meta.get("wait_off", 0))
+        skip = meta.get("wait_skip", 0)  # results of earlier messages (`ask` after a timeout) that are not this answer
         for end, event in events:
             if event.get("type") == "result":
+                if skip > 0:
+                    skip -= 1
+                    update_meta(d, wait_off=end, wait_skip=skip)
+                    continue
                 update_meta(d, wait_off=end)
                 result_out(a, result_text(event), bool(event.get("is_error")))
                 return

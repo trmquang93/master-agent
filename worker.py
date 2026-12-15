@@ -60,7 +60,10 @@ Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, run, ask, se
                                    --keep leaves the pane running, for the user to watch or steer). A worker that
                                    needs the user (a NEEDS_USER case of start or wait) returns that line at once and
                                    is not stopped; TIMEOUT also keeps it. A name that is running is refused (ERROR:
-                                   `ask`, or `stop` first). Any backend (native follows tmux)
+                                   `ask`, or `stop` first). Any backend (native follows tmux). SIGTERM or SIGINT
+                                   mid-job: without --keep the worker it started is stopped like `stop`, then
+                                   INTERRUPTED name stopped session_id; with --keep INTERRUPTED name kept session_id and
+                                   the pane stays (`wait --full`); INTERRUPTED name not-started before anything ran
   ask --name NAME --message TEXT|- [--timeout S] [--keep] [--any-focus]
                                    `send` (its refusals: busy, dialog, dead...; native: typed into the pane) +
                                    `wait --full`, for the answer to this message. Never stops the pane (--keep is
@@ -140,6 +143,7 @@ Refusals print `ERROR <reason>` and exit 2.
 import argparse
 import contextlib
 import os
+import signal
 import sys
 from types import SimpleNamespace
 
@@ -321,20 +325,51 @@ def await_report(a, notes, mark):
     return any(line.startswith("RESULT\t") for line in LINES[mark:])
 
 
+class Interrupted(BaseException):
+    """SIGTERM or SIGINT reached `run`: not an Exception, so no broad `except Exception` below swallows it."""
+
+
+def on_signal(signum, frame):
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)  # a second signal must not cut the clean-up short
+    raise Interrupted(signum)
+
+
 def cmd_run(a, notes):
     mark = len(LINES)
-    with worker_lock(notes, a.name):
-        d = folder(notes, a.name)
-        old = common.load_json(meta_path(d), {}) if os.path.isdir(d) else {}
-        if old:
-            check_owner(a, notes, old)
-            live = headless.state_of(old) if backend_of(old) is headless else tmuxb.state_and_busy(old)[0]
-            if live in ("alive", "dialog"):
-                raise common.BridgeError(f"worker {a.name} is running: `worker.py ask --name {a.name} --message -` sends it a "
-                                         f"follow-up and waits for the answer; `worker.py stop --name {a.name}` first to start over")
-        start_locked(a, notes)
-    if not blocked(mark) and await_report(a, notes, mark) and not a.keep:
-        cmd_stop(a, notes)
+    began = False  # set once `run` itself is about to start the worker: only then is there something of its own to stop
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, on_signal)
+    try:
+        with worker_lock(notes, a.name):
+            d = folder(notes, a.name)
+            old = common.load_json(meta_path(d), {}) if os.path.isdir(d) else {}
+            if old:
+                check_owner(a, notes, old)
+                live = headless.state_of(old) if backend_of(old) is headless else tmuxb.state_and_busy(old)[0]
+                if live in ("alive", "dialog"):
+                    raise common.BridgeError(f"worker {a.name} is running: `worker.py ask --name {a.name} --message -` sends it a "
+                                             f"follow-up and waits for the answer; `worker.py stop --name {a.name}` first to start over")
+            began = True
+            start_locked(a, notes)
+        if not blocked(mark) and await_report(a, notes, mark) and not a.keep:
+            cmd_stop(a, notes)
+    except Interrupted:
+        interrupted(a, notes, began)
+
+
+def interrupted(a, notes, began):
+    """`run` was cut by a signal: stop the worker it started (as `stop` does) unless --keep, and say so in one line."""
+    d = folder(notes, a.name)
+    meta = common.load_json(meta_path(d), {}) if began and os.path.isdir(d) else {}
+    if not meta or meta.get("stopped"):
+        return out("INTERRUPTED", a.name, "not-started", "-")
+    if not a.keep:
+        try:
+            cmd_stop(a, notes)
+        except common.BridgeError as e:
+            out("ERROR", e)
+    out("INTERRUPTED", a.name, "kept" if a.keep else "stopped", meta.get("session_id") or "-")
 
 
 def cmd_ask(a, notes):
@@ -344,10 +379,13 @@ def cmd_ask(a, notes):
     a.queue = a.raw = a.buffered = a.force = False
     a.pane = True
     tmuxlike = backend_of(meta) is not headless
-    before = tmuxb.transcript_size(meta) if tmuxlike else None
+    # A turn that ended (or still runs) before this message is not its answer: the wait starts from here.
+    before = tmuxb.transcript_size(meta) if tmuxlike else headless.sync_point(folder(notes, a.name), meta)
     cmd_send(a, notes)
-    if tmuxlike:  # a turn that ended before this message is not its answer
+    if tmuxlike:
         update_meta(folder(notes, a.name), wait_off=before)
+    else:
+        update_meta(folder(notes, a.name), wait_off=before[0], wait_skip=before[1])
     await_report(a, notes, mark)
 
 

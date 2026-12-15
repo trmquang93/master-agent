@@ -3,16 +3,22 @@ fake_claude.py, tmux and native on fake tmux)."""
 import fcntl
 import json
 import os
+import signal
 import subprocess
 import threading
 import time
 
 from helpers import lines
 
-from test_worker import WorkerCase
+from test_worker import FAKE, WorkerCase
 from test_real_tmux import RealCase
 from test_worker_native import NativeCase
 from test_worker_tmux import BUSY, IDLE, TRUST, TmuxCase
+
+
+def file_text(path):
+    with open(path) as f:
+        return f.read()
 
 
 def report(out, name="api"):
@@ -100,6 +106,52 @@ class HeadlessRunTest(WorkerCase):
         self.assertNotIn("WORKER_STOPPED", out)
         self.assertTrue(self.alive())
 
+    def wait_for(self, check, seconds=15):
+        give_up = time.time() + seconds
+        while not check() and time.time() < give_up:
+            time.sleep(0.1)
+        self.assertTrue(check())
+
+    def test_ask_after_a_run_timeout_gets_its_own_answer_not_the_uncollected_first_turn(self):
+        # Regression: a turn that finished after `run` timed out was returned as the answer to the next `ask`.
+        self.run_job("api", "slow", "--timeout", "1")
+        out_file = self.path("workers", "api", "out.jsonl")
+        self.wait_for(lambda: '"result"' in file_text(out_file))  # the first turn has ended, nobody collected it
+        asked = self.worker("ask", "--name", "api", "--message", "SECOND")
+        self.assertEqual(report(asked), ["turn 2 line1", "line2: SECOND"])
+        self.assertEqual(report(self.worker("ask", "--name", "api", "--message", "THIRD")), ["turn 3 line1", "line2: THIRD"])
+
+    def test_ask_while_the_timed_out_turn_still_runs_waits_for_its_own_answer(self):
+        self.run_job("api", "slow", "--timeout", "1")
+        asked = self.worker("ask", "--name", "api", "--message", "SECOND")  # turn 1 is still sleeping
+        self.assertEqual(report(asked), ["turn 2 line1", "line2: SECOND"])
+
+    def interrupt(self, *extra):
+        env = {"BRIDGE_CLAUDE": FAKE, "FAKE_CLAUDE_LOG": self.log}
+        p, collect = self.popen_script("worker.py", ["run", "--name", "api", "--cwd", self.repo, "--brief", "-", "--notes",
+                                                     self.notes, *extra], stdin="slow", extra_env=env)
+        self.wait_for(lambda: os.path.exists(self.path("workers", "api", "meta.json"))
+                      and self.data("workers", "api", "meta.json").get("session_id"))
+        time.sleep(0.5)
+        return collect(signal.SIGTERM)
+
+    def test_sigterm_mid_run_stops_the_worker_it_started_and_prints_interrupted(self):
+        out = self.interrupt()
+        self.assertEqual(lines(out, "INTERRUPTED")[0][:3], ["INTERRUPTED", "api", "stopped"])
+        self.assertIn("do INTERRUPTED:", out)
+        self.assertEqual(lines(out, "WORKER_STOPPED")[0][1], "api")
+        self.assertTrue(self.data("workers", "api", "meta.json")["stopped"])
+        self.wait_for(lambda: not self.alive())
+        self.assertEqual(self.record(self.fid)["workers"], [])
+        self.assertIn("stopped", self.worker("status", "--name", "api"))
+
+    def test_sigterm_mid_run_with_keep_leaves_the_worker_and_still_prints_interrupted(self):
+        out = self.interrupt("--keep")
+        self.assertEqual(lines(out, "INTERRUPTED")[0][:3], ["INTERRUPTED", "api", "kept"])
+        self.assertNotIn("WORKER_STOPPED", out)
+        self.assertTrue(self.alive())
+        self.assertEqual(report(self.worker("wait", "--name", "api", "--full")), ["turn 1 line1", "line2: slow"])
+
     def test_ask_to_a_stopped_or_unknown_worker_is_an_error(self):
         self.assertIn("no such worker", self.worker("ask", "--name", "nope", "--message", "x", ok=False))
         self.run_job("api", "first")
@@ -176,6 +228,61 @@ class TmuxRunTest(TmuxCase):
         self.assertEqual(self.pane()["submitted"][-1], "and now?")
         self.assertEqual(len(self.state()["panes"]), 1)
         self.assertNotIn("WORKER_STOPPED", asked)
+
+    def interrupt(self, *extra):
+        p, collect = self.popen_script("worker.py", ["run", "--name", "api", "--cwd", self.repo, "--brief", "-", "--viewer",
+                                                     "none", "--notes", self.notes, *extra], stdin="x", extra_env=self.env)
+        PlayClaude.wait_submitted(self, 1)  # mid-turn: the brief is typed and nothing answers
+        return collect(signal.SIGTERM)
+
+    def test_sigterm_mid_run_kills_the_pane_it_started_frees_the_name_and_prints_interrupted(self):
+        # Regression: SIGTERM printed nothing, left the pane working and the worker in the focus (run then refused the name).
+        out = self.interrupt()
+        self.assertEqual(lines(out, "INTERRUPTED")[0][:3], ["INTERRUPTED", "api", "stopped"])
+        self.assertEqual(lines(out, "WORKER_STOPPED")[0][1], "api")
+        self.assertEqual(self.state()["panes"], [])
+        self.assertTrue(self.meta()["stopped"])
+        self.assertEqual(self.record(self.fid)["workers"], [])
+        PlayClaude(self, ["again"])
+        self.assertEqual(report(self.run_job("api", "x")), ["again"])  # the name is free again
+
+    def test_sigterm_mid_run_with_keep_leaves_the_pane_and_says_how_to_collect(self):
+        out = self.interrupt("--keep")
+        self.assertEqual(lines(out, "INTERRUPTED")[0][:3], ["INTERRUPTED", "api", "kept"])
+        self.assertIn("wait --name <n> --full", out)
+        self.assertNotIn("WORKER_STOPPED", out)
+        self.assertEqual(len(self.state()["panes"]), 1)
+
+    def test_a_turn_cut_by_esc_is_a_finished_turn_with_the_text_so_far_and_an_interrupted_note(self):
+        # Regression: the transcript ends with the interrupt mark and no end_turn: run waited out the whole timeout.
+        sid = self.start()[2]
+        self.transcript(sid, self.says("half an answer", stop="tool_use"),
+                        {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}},
+                        self.says("No response requested.", stop="stop_sequence"))
+        self.set_screen(IDLE)
+        out = self.worker("wait", "--name", "api", "--full", "--timeout", "5")
+        self.assertEqual(lines(out, "RESULT")[0], ["RESULT", "api", "done"])
+        self.assertEqual(report(out), ["half an answer"])
+        self.assertEqual(lines(out, "NOTICE")[0][:2], ["NOTICE", "api"])
+        self.assertIn("interrupted", lines(out, "NOTICE")[0][2])
+
+    def test_an_interrupted_turn_while_the_pane_still_works_is_not_a_result_and_a_normal_end_has_no_note(self):
+        sid = self.start()[2]
+        self.transcript(sid, {"type": "user", "message": {"role": "user", "content": "[Request interrupted by user for tool use]"}})
+        self.set_screen(BUSY)
+        self.assertIn("TIMEOUT", self.worker("wait", "--name", "api", "--timeout", "1"))
+        self.transcript(sid, self.says("new answer"))
+        self.set_screen(IDLE)
+        out = self.worker("wait", "--name", "api", "--full", "--timeout", "5")
+        self.assertEqual(report(out), ["new answer"])
+        self.assertEqual(lines(out, "NOTICE"), [])
+
+    def test_control_characters_are_stripped_from_report_lines(self):
+        sid = self.start()[2]
+        self.transcript(sid, self.says("a\x1bb\x0bc\x0cd\u2028e\u2029f\rg\nsecond\x85line"))
+        self.set_screen(IDLE)
+        out = self.worker("wait", "--name", "api", "--full", "--timeout", "5")
+        self.assertEqual(report(out), ["abcdefg", "secondline"])
 
     def edit_pane(self, **fields):
         PlayClaude.locked(self, lambda s: s.update(fields))
