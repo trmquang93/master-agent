@@ -118,10 +118,25 @@ def one_line(text):
     return " ".join(str(text).split())
 
 
-def scrub(text, secret=""):
-    """Error text safe to print: no user:pass@ in a URL, never the token itself."""
+def scrub(text, *secrets):
+    """Error text safe to print: no user:pass@ in a URL, no Authorization / token header value,
+    and none of the secrets (the token, the credentials of the remote URL) wherever they appear."""
     text = re.sub(r"(?<=://)[^/@\s]+@", "", str(text))
-    return text.replace(secret, "***") if secret else text
+    text = re.sub(r"(?i)\b(authorization|private-token|job-token)(\s*[:=]\s*)(bearer\s+|basic\s+)?\S+",
+                  r"\1\2***", text)
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "***")
+    return text
+
+
+def url_secrets(url):
+    """The user and password a remote URL carries (they must never be printed)."""
+    try:
+        u = urllib.parse.urlsplit(url.strip())
+        return [x for x in (u.username, u.password) if x]
+    except ValueError:
+        return []
 
 
 def parse_remote(url):
@@ -174,7 +189,7 @@ class Root:
         self.path, self.notes = path, notes
         self.name = re.sub(r"\s+", "_", os.path.basename(path) or path)
         self.provider, self.remote = "github", None
-        self.trees, self.active = {}, False
+        self.trees, self.active, self.secrets = {}, False, []
 
     def key(self, number):
         return str(number) if self.notes else f"{self.path}#{number}"
@@ -410,6 +425,7 @@ class Sweep:
                 c, url, _ = run(["git", "remote", "get-url", "origin" if "origin" in remotes else remotes[0]],
                                 cwd=root.path)
                 root.remote = parse_remote(url) if c == 0 else None
+                root.secrets = url_secrets(url) if c == 0 else []
         if root.remote:
             _, host, port, _ = root.remote
             if "gitlab" in host or host in self.gitlab_hosts or (port and f"{host}:{port}" in self.gitlab_hosts):
@@ -453,7 +469,7 @@ class Sweep:
             args = [glab] + glab_args if glab_args else [glab, "api", f"projects/{urllib.parse.quote(project, safe='')}/{api_path}"]
             code, out, err = run(args, cwd=root.path)
             if code != 0:
-                text = scrub(err or out)
+                text = scrub(err or out, os.environ.get(self.token_env, ""), *root.secrets)
                 if any(h in text.lower() for h in AUTH_HINTS):
                     raise NeedsUser(f"glab cannot sign in to {shown}: run `glab auth login --hostname {host}`")
                 raise RuntimeError(f"glab {' '.join(args[1:3])}: {one_line(text)}")
@@ -470,7 +486,7 @@ class Sweep:
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"GitLab API {shown}: HTTP {e.code} for {project}") from None
         except (urllib.error.URLError, OSError, ValueError) as e:
-            raise RuntimeError(scrub(f"GitLab API {shown}: {one_line(e)}", token)) from None
+            raise RuntimeError(scrub(f"GitLab API {shown}: {one_line(e)}", token, *root.secrets)) from None
 
     def guard(self, root, step, *args):
         """Run one PR step of a root; whatever fails stays that root's business."""

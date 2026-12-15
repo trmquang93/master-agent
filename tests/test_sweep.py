@@ -687,6 +687,33 @@ class GitLabTest(SweepCase):
         self.assertEqual(self.actions(out), [("NEEDS_USER", self.gl)])
         self.assertIn("glab auth login --hostname 127.0.0.1", out)
 
+    def test_secrets_never_leave_a_failing_gitlab_call(self):
+        """The remote URL carries credentials, the env holds a token, and the failing call echoes both."""
+        url_secret, env_token = "SECRETTOKEN", "ENVTOK-9f3a"
+        remote = f"https://user:{url_secret}@gitlab.example.com/g/p.git"
+        subprocess.run(["git", "-C", self.gl, "remote", "set-url", "origin", remote], check=True)
+        path = os.path.join(self.fake, "glab")
+        with open(path, "w") as f:
+            f.write(FAKE_GLAB)
+        os.chmod(path, 0o755)
+        self.config()
+        self.own(B, W1, "--repo", self.gl, "--pr", "7")
+        echo = (f"GET https://user:{url_secret}@gitlab.example.com/api/v4/projects/g%2Fp/merge_requests: "
+                f"500 Internal Server Error\nAuthorization: Bearer {env_token}\nPRIVATE-TOKEN: {env_token}\n"
+                f"remote origin {remote} password {url_secret}")
+        self.glab[self.gl] = {"error": echo}
+        outputs = [self.sweep(B, ok=False, env={"GITLAB_TOKEN": env_token}),
+                   self.sweep(B, "--all", "--verbose", ok=False, env={"GITLAB_TOKEN": env_token})]
+        self.assertIn(self.gl, lines(outputs[0], "CD_ALERT")[0][2])  # the alert is there and names the root
+        self.assertIn("500", outputs[0])
+        for secret in (url_secret, env_token):
+            for out in outputs:
+                self.assertNotIn(secret, out)
+            for folder, _, files in os.walk(self.notes):
+                for name in files:
+                    with open(os.path.join(folder, name), errors="ignore") as f:
+                        self.assertNotIn(secret, f.read(), name)
+
     def test_same_iid_on_github_and_gitlab_stays_apart(self):
         self.gitlab_config(bot="robot")
         self.own(B, W1, "--repo", self.gl, "--pr", "3")
