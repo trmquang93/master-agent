@@ -24,7 +24,7 @@ Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, send, stop, 
         [--viewer split|cc|plain|none] [--resume [SESSION_ID]]
         The brief (the whole text, never a file) comes from stdin and is the first user message. bypassPermissions
         is the default; MODE overrides it. tmux: prints STARTED name session_id tmux %pane, opens the viewer
-        when none is attached (VIEWER_OPENED, VIEWER_ATTACHED or VIEWER_FAILED; --viewer none skips it), waits for
+        when none is attached (VIEWER_OPENED, VIEWER_ATTACHED, VIEWER_FAILED or a NOTICE; --viewer none skips it), waits for
         the input box and types the brief. A dialog in the pane (the folder-trust prompt is never answered by the
         tool) prints NEEDS_USER name dialog and keeps the brief in tmux's memory: after the user answered it, run
         `send --name NAME --buffered`. headless: waits up to 30 s for the session, prints STARTED name session_id
@@ -65,15 +65,20 @@ Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, send, stop, 
   viewer [--viewer split|cc|plain|none] [--detach]
                                    tmux: show the focus's session, once (VIEWER_OPENED / VIEWER_ATTACHED /
                                    VIEWER_FAILED, + the manual command). split (default): a split on the RIGHT of
-                                   the master's own iTerm pane (found by ITERM_SESSION_ID, same tab) running a plain
-                                   `tmux attach`: the tab is two columns, the master and the workers stacked in one
-                                   tmux window (4 per window; a 5th opens a new window in the same client: C-b n / p).
-                                   Not in iTerm, pane not found or iTerm not running: NOTICE, then the `cc` window.
-                                   The master keeps the keyboard. cc: a new iTerm window with native splits (tmux
-                                   -CC); plain: a new window, normal attach. A client already attached counts as
-                                   shown (no second split); closed by the user: `viewer` reopens it, the workers
-                                   live in the tmux server. --detach: VIEWER_DETACHED (detaches the client: the
-                                   right pane closes, the workers keep running). cc: detach, never close the
+                                   the master's own iTerm pane (same tab) running a plain `tmux attach`: the tab is
+                                   two columns, the master and the workers stacked in one tmux window (4 live panes
+                                   per window, each at least 8 rows high, else a new window in the same client:
+                                   C-b n / p). Only when the master is really in that pane (TERM_PROGRAM=iTerm.app,
+                                   not in tmux, ITERM_SESSION_ID's iTerm session on the master's own tty): else
+                                   NOTICE, then the `cc` window. The master keeps the keyboard. cc: a new iTerm
+                                   window with native splits (tmux -CC); plain: a new window, normal attach. Only
+                                   the client this tool opened counts as shown (no second split; two calls at once
+                                   open one); another client (a phone, your own attach) neither blocks it nor gets
+                                   detached. A viewer that opened but never attached: NOTICE with the reason and
+                                   the command to run by hand, no VIEWER_OPENED, no second window. Closed by the
+                                   user: `viewer` reopens it, the workers live in the tmux server. --detach:
+                                   VIEWER_DETACHED (detaches that client: the right pane closes, the workers keep
+                                   running; NOTICE when none of ours is attached). cc: detach, never close the
                                    window (closing a -CC window kills its panes)
   attach --name NAME [--permission-mode MODE]
                                    headless only: hand an idle worker's session to the user: stops the process,
@@ -311,7 +316,7 @@ def cmd_resume(a, notes):
 
 def cmd_viewer(a, notes):
     tmuxb.need_tmux()
-    tmuxb.viewer(session_name(notes), a.viewer, a.detach)
+    tmuxb.viewer(session_name(notes), a.viewer, a.detach, notes)
 
 
 def main(argv):
