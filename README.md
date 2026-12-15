@@ -30,7 +30,8 @@ flowchart LR
 | Claude desktop app (Code tab), or the plain CLI | The app gives session tools (`mcp__ccd_session__*`, `mcp__ccd_session_mgmt__*`, `mcp__ccd_pr__*`). In the CLI the master is `cli_<session id>` (new on every restart: `start` asks which focus to continue; attach with the user's word, `--force` inside the heartbeat window) and a worker is a real `claude` from `worker.py`, started in its project's folder (so that project's `CLAUDE.md` loads): `start`, `send`, `wait` (run in the background: its exit wakes the master with the worker's `RESULT`), `read`, `status`, `resume`, `stop` (also takes the worker out of its focus; `--keep` leaves it; an ended worker idle for 7 days is retired by `sweep.py`, `focus.py join` and `focus.py prune`), `viewer` (see Visible workers). One focus owns each worker: another master's `send`, `stop`, `resume` or `attach` is refused unless `--any-focus`. `--backend headless` keeps the old invisible pipe (`read --follow`, and `attach`, which hands an idle worker's session to you as a `claude --resume` command; `start --resume` takes it back). Permissions: `bypassPermissions` by default (`--permission-mode` overrides); `BRIDGE_CLAUDE` picks another claude binary. State: `<notes>/workers/<name>/`. The tool only starts a session at the `--cwd` it is given and carries messages: no worktrees, claims, plan checks or git. Background `Agent`s stay for short read-only jobs (no cwd, so no project `CLAUDE.md`) |
 | `tmux` (`brew install tmux`), optional iTerm | The default worker backend: each worker is an interactive `claude` in a pane of a dedicated tmux server (`-L bridge`). Without tmux `start` falls back to headless with a `NOTICE` line (`BRIDGE_BACKEND` set to anything but `tmux`/`headless` is an ERROR, never a silent fallback). The server ignores your `~/.tmux.conf` (`-f /dev/null`). iTerm only displays the panes |
 | `python3` (3.9+) | The helper scripts (stdlib only) |
-| `gh` CLI, signed in | PR, review and CI status in the sweep |
+| `gh` CLI, signed in | PR, review and CI status in the sweep (GitHub repos) |
+| `glab` signed in, or a GitLab token | Merge requests of GitLab repos, see [GitLab and other repos](#gitlab-and-other-repos) |
 | A git repository | The notes folder lives in `<repo>/.claude/session-bridge-notes/` |
 
 ## Install
@@ -99,12 +100,29 @@ Example project rule, a done-check for projects whose workers run in their own w
 
 Messages the tool types are kept as hashes and a time in `workers/<name>/sent.jsonl`, so the master's own brief and `send` are not echoed back as `USER_MSG`: each entry covers one message, within 10 minutes (a later identical `ok` you type still arrives); the file is capped at 200 entries. Text is cleaned first (escape sequences and control characters removed: tmux would paste an ESC as `^[`). A message whose first non-blank character is `/` or `!` is refused unless `--raw` (a brief gets a `Brief:` first line instead). `send --force` types into a pane the tool takes for a dialog or busy by mistake. `worker.py` redacts secrets in every worker text it prints (screen, history, tool lines, results). The worker gets your environment minus every `CLAUDE*` and `BRIDGE_*` variable except `CLAUDE_CONFIG_DIR`, the provider/login ones (`CLAUDE_CODE_USE_BEDROCK|VERTEX|FOUNDRY`, `CLAUDE_CODE_SKIP_*_AUTH`, `CLAUDE_CODE_OAUTH_TOKEN`) and `BRIDGE_REGISTRY|SETTINGS`. Known gap: a message you type while the worker is busy is injected mid-turn and produces no `USER_MSG`. Env overrides: `BRIDGE_TMUX` (tmux command), `BRIDGE_TMUX_SOCKET` (default `bridge`), `BRIDGE_OSASCRIPT`, `BRIDGE_BACKEND` (`tmux`|`headless`).
 
+### GitLab and other repos
+
+The sweep watches the PRs of the notes repo and of every repo the focus's workers work in (found from each worker's worktree and remembered in the worker's record, so a removed worktree still places it; `focus.py own --worker <sid> --repo <abs path>` for a worker without one). A folder with no git, no remote, or a remote that is not on a known host is skipped without a word (a GitHub Enterprise or other host the sweep does not recognize stays skipped: only GitHub hosts known to `gh` and GitLab hosts, below, are read). A worker whose worktree is gone and sits in no git repo is never guessed to be the notes repo's: one `NEEDS_USER` line asks for `focus.py own --worker <sid> --repo <abs path>`. Lines of another repo end their first detail line with `repo=<folder>`; the CD (`cd_host`) and its alerts stay with the notes repo.
+
+A repo whose `origin` host contains `gitlab`, or is listed in `gitlab_hosts` (self-hosted), is read as GitLab merge requests (same tags: `ROUTE`, `CONFLICT`, `MERGED`, ...; detail lines carry `provider=gitlab`; no review bot is read there; `ci=` shows the head pipeline only when glab or the API returns one). Set up one of:
+
+1. `glab auth login --hostname <host>` (glab is used when installed; it holds its own login), or
+2. export a token with `read_api` scope in the env var named by `gitlab_token_env` (default `GITLAB_TOKEN`) where the sweep runs. The token is sent only to `gitlab.com` and to hosts listed in `gitlab_hosts`, never to a host that merely contains "gitlab", and is never printed or stored.
+
+```json
+{ "gitlab_hosts": ["git.example.com"], "gitlab_token_env": "GITLAB_TOKEN" }
+```
+
+Limits of the REST fallback: it reads `<https|http>://<host>[:<port>]/api/v4` (an ssh or `git@host:` remote uses https on the default port), up to 5 pages of 100 open merge requests, and a GitLab served under a sub-path (`https://host/gitlab/...`) is not supported: use glab there.
+
+Without a login or token (or with a "gitlab" host not in `gitlab_hosts`), the sweep prints one `NEEDS_USER` line per repo per day and keeps a `WAIT` line (shown with `--verbose`) so the sweep does not end `QUIET` while that repo's PRs are unwatched. A failing call is a `CD_ALERT` naming the repo, once per error text and again after 24 hours; a repo that keeps failing for 3 days gets one last notice and drops out of the alert until it recovers. Git never prompts in a sweep, each call is cut off after 90 s (30 s for repos other than the notes repo), and the sweep stops starting new repos after 150 s (`BRIDGE_SWEEP_BUDGET`); skipped repos are reported once and go first next time.
+
 ### Notes folder
 
 | Path in `.claude/session-bridge-notes/` | Holds | Written by |
 | --- | --- | --- |
 | `notes.md` | shared memory: rules, facts, decisions; `## Log` keeps the newest 30 entries, older ones go to `archive/notes-log-<month>.md` | `memory.py` |
-| `config.json` | `repo`; optional `docs`, `bot`, `cd_host` + `cd_command`, `deploy_prefixes`, `evidence_dir`, `guard_bash` | first start; then by hand |
+| `config.json` | `repo`; optional `docs`, `bot`, `cd_host` + `cd_command`, `deploy_prefixes`, `evidence_dir`, `guard_bash`, `gitlab_hosts`, `gitlab_token_env` | first start; then by hand |
 | `focus/<id>/focus.json` | the focus: session, workers, claims, past work (archived workers kept 14 days) | scripts and hooks |
 | `focus/<id>/items.json`, `open-items.md` | open items; the `.md` is generated (`open-items.legacy.md` keeps a hand-written one) | `items.py`, hooks |
 | `focus/<id>/briefs/`, `agents/` | plans the master writes by hand (briefs go in the start prompt, never here); worker question files | master, workers |

@@ -121,7 +121,7 @@ def own(notes, sid, name):
     worker = "cli_" + sid
     try:
         me = common.identity()
-        ns = SimpleNamespace(worker=worker, name=name, worktree=None, branch=None, pr=None, docs_pr=None, remove=False)
+        ns = SimpleNamespace(worker=worker, name=name, worktree=None, branch=None, repo=None, pr=None, docs_pr=None, remove=False)
         with common.locked(os.path.join(notes, "state", "focus.lock")):
             focus.cmd_own(ns, notes, me)
     except common.BridgeError as e:
@@ -164,7 +164,7 @@ def disown(notes, meta):
             records = focus.load_all(notes)
             for worker in ("cli_" + sid, sid):
                 if focus.owner_of(records, worker):
-                    ns = SimpleNamespace(worker=worker, name=None, worktree=None, branch=None, pr=None, docs_pr=None,
+                    ns = SimpleNamespace(worker=worker, name=None, worktree=None, branch=None, repo=None, pr=None, docs_pr=None,
                                          remove=True)
                     focus.cmd_own(ns, notes, me)
                     return
