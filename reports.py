@@ -35,6 +35,11 @@ def read_sessions(notes):
     text = "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read()
     if not text.strip():
         rows = common.cached_sessions(notes)
+        if rows is None and focus.is_cli_host():  # the plain CLI has no List sessions: `claude agents`
+            rows = focus.refresh_cli_sessions(notes)
+            if rows is None:
+                print("NOTICE\tno session list (`claude agents` gave none)")
+                return []
         if rows is None:
             raise common.BridgeError("NEED_SESSIONS: call List sessions (include_archived true, limit 200) first")
         return rows

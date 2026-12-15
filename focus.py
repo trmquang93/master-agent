@@ -126,11 +126,59 @@ def owner_of(records, worker):
 
 
 # -- status -----------------------------------------------------------------
+AGENTS_TIMEOUT_S = 8
+
+
+def is_cli_host():
+    return common.host_id().startswith("cli_")
+
+
+def claude_sessions(timeout=AGENTS_TIMEOUT_S):
+    """The plain CLI has no List sessions: `claude agents --json --all` lists its live sessions. Rows in the
+    list_sessions shape, or None on any failure (no claude, timeout, bad JSON): the caller goes on without."""
+    import datetime
+    import shlex
+    import shutil
+    import subprocess
+    cmd = shlex.split(os.environ.get("BRIDGE_CLAUDE") or "claude")
+    if len(cmd) == 1 and "/" not in cmd[0]:
+        cmd = [shutil.which(cmd[0]) or cmd[0]]
+    try:
+        r = subprocess.run(cmd + ["agents", "--json", "--all"], capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+        data = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not isinstance(data, list):
+        return None
+    rows = []
+    for a in data:
+        if not isinstance(a, dict) or not a.get("sessionId"):
+            continue
+        row = {"sessionId": a["sessionId"], "name": a.get("name") or "", "title": a.get("name") or "",
+               "cwd": a.get("cwd") or "", "isArchived": False, "isRunning": a.get("status") == "busy"}
+        if isinstance(a.get("startedAt"), (int, float)):
+            row["lastActivityAt"] = datetime.datetime.fromtimestamp(a["startedAt"] / 1000,
+                                                                    datetime.timezone.utc).isoformat()
+        rows.append(row)
+    return rows
+
+
+def refresh_cli_sessions(notes):
+    """claude_sessions() into the sessions cache; the rows, or None when `claude agents` gave none."""
+    rows = claude_sessions()
+    if rows is not None:
+        common.save_sessions(notes, rows)
+    return rows
+
+
 def read_sessions(source, notes):
-    """{sessionId: archived} from list_sessions JSON (a file or `-`), else from the fresh cache; None
-    when neither is there."""
+    """{sessionId: archived} from list_sessions JSON (a file or `-`), else from the fresh cache (the plain CLI:
+    `claude agents` when there is none); None when none of them is there."""
     if source is None:
         rows = common.cached_sessions(notes)
+        if rows is None and is_cli_host():
+            rows = refresh_cli_sessions(notes)
         return None if rows is None else {s["sessionId"]: bool(s.get("isArchived")) for s in rows
                                           if isinstance(s, dict) and s.get("sessionId")}
     try:
@@ -585,8 +633,10 @@ def cmd_move(a, notes, me):
 
 def cmd_prune(a, notes, me):
     listed = read_sessions(a.sessions, notes)
-    if listed is None and not me["host"].startswith("cli_"):  # the plain CLI has no session list: only its workers
-        raise common.BridgeError("NEED_SESSIONS: call List sessions (include_archived true, limit 200) first")
+    if listed is None:
+        if not me["host"].startswith("cli_"):
+            raise common.BridgeError("NEED_SESSIONS: call List sessions (include_archived true, limit 200) first")
+        out("NOTICE", "no session list (`claude agents` gave none): only the CLI workers were checked")
     mine = my_focus(load_all(notes), me)
     gone = prune(mine, listed or {}) + retire_stale_cli(notes, mine)
     touch(mine, me)

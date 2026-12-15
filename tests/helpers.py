@@ -37,6 +37,8 @@ class ProjectCase(unittest.TestCase):
             # no test reaches the real tmux server or iTerm: a test that wants them names a fake (fake_tmux.py)
             "BRIDGE_TMUX": "/nonexistent/tmux",
             "BRIDGE_OSASCRIPT": "/nonexistent/osascript",
+            # nor the real claude (`claude agents` in a CLI host): a test that wants one names a fake
+            "BRIDGE_CLAUDE": "/nonexistent/claude",
         }
         if me:
             env["CLAUDE_CODE_HOST_SESSION_ID"] = me
