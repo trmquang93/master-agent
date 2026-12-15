@@ -54,6 +54,17 @@ class LifeCycleTest(HookCase):
         self.assertEqual(r.stdout, "")
         self.assertEqual([w["id"] for w in self.record(fid)["workers"]], [W1])  # not pruned: inert
 
+    def test_doctor_checks_the_sessions_cache_only_in_the_app(self):
+        self.bridge("start", "--notes", self.notes, "--title", "web", "--new")
+        names = {l[1] for l in lines(self.bridge("doctor", "--notes", self.notes), "FIX") + lines(
+            self.bridge("doctor", "--notes", self.notes), "OK")}
+        self.assertIn("sessions-cache", names)
+        self.bridge("start", "--notes", self.notes, "--title", "cli", "--new", me=None, cli="cli-abcd1234")
+        out = self.bridge("doctor", "--notes", self.notes, me=None, cli="cli-abcd1234")
+        names = {l[1] for l in lines(out, "FIX") + lines(out, "OK")}
+        self.assertIn("focus", names)
+        self.assertNotIn("sessions-cache", names)
+
     def test_doctor_names_each_fix(self):
         self.bridge("start", "--notes", self.notes, "--title", "web", "--new")
         out = self.bridge("doctor", "--notes", self.notes)

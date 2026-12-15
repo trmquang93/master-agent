@@ -177,9 +177,8 @@ def out(*fields):
 def find(notes, fid, data, target):
     """The (path, entry) a target names: a session id, a worker name, or a plan path."""
     plans = data["plans"]
-    if target.startswith("local_"):
-        found = [(p, e) for p, e in plans.items() if e.get("worker") == target]
-    else:
+    found = [(p, e) for p, e in plans.items() if e.get("worker") == target]  # any worker id (an app or CLI agent id)
+    if not found:
         found = [(p, e) for p, e in plans.items() if e.get("name") == target]
         if not found:
             path = resolve(notes, target)

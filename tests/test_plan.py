@@ -107,6 +107,17 @@ class AttachTest(ProjectCase):
         self.assertEqual(len(entry["sha"]), 64)
 
 
+    def test_a_cli_worker_id_is_found_by_id(self):
+        agent = "a3f9c2d41b7e5a60"  # a CLI worker is an Agent id: no `local_` prefix
+        self.focus("own", "--worker", agent, "--name", "cli-plan")
+        self.plan("mark", agent)
+        out = self.plan("attach", agent, "--path", self.elsewhere)
+        self.assertEqual(lines(out, "PLAN_ATTACHED")[0][1:3], [agent, "cli-plan"])
+        self.assertIn("PLAN_APPROVED", self.plan("approve", agent))
+        entry = self.plans()[os.path.realpath(self.elsewhere)]
+        self.assertEqual((entry["worker"], entry["state"]), (agent, "approved"))
+
+
 class DocLinkTest(ProjectCase):
     """A Claude Docs link as the plan: no file to hash, so the owner approves a rev of it."""
 

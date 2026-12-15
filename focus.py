@@ -7,11 +7,15 @@ Commands (all take --notes N; --sessions is the JSON array from
 `list_sessions {"include_archived": true, "limit": 200}`, a file or `-` for stdin)
   join [--title T] [--new] [--sessions F]   at start. Prints MINE (already attached), or the focuses and
                                             ASK <ids> when unattended ones have open work (nothing is
-                                            created: attach one, or repeat with --new), or CREATED <id>
+                                            created: attach one, or repeat with --new), or CREATED <id>.
+                                            In the plain CLI a focus held by another cli_ session counts
+                                            too (it is never provably dead): after a restart the old
+                                            focus is asked about, not left behind
   list [--sessions F]                       FOCUS id status title items= workers= heartbeat=
                                             status: live | closed | released | unseen
   attach ID [--force] [--sessions F]        take over a focus; prunes archived workers (PRUNED), prints
-                                            its WORKER lines
+                                            its WORKER lines. A CLI focus held by another cli_ session
+                                            within the heartbeat window needs --force (the user's word)
   prune [--sessions F]                      archived workers -> past_work (PRUNED sid name); past_work
                                             older than 14 days is forgotten
   --sessions defaults to the cache the List sessions hook keeps (<notes>/state/sessions.json, fresh for
@@ -169,6 +173,14 @@ def unattended(record, status):
     return status in ("released", "closed") or (status == "unseen" and is_stale(record))
 
 
+def cli_rival(record, me):
+    """A CLI master's view of a focus another CLI session holds: the CLI has no session list, so that
+    session is never provably dead (it may be a second master in the same project). Never taken silently."""
+    session = record["session"]
+    return bool(session) and me["host"].startswith("cli_") and session["host"].startswith("cli_") \
+        and session["host"] != me["host"]
+
+
 def open_items(notes, fid):
     """Open entries of a focus: the items of items.py plus the rows of the hand-written legacy file;
     without items.json, the rows of a hand-written open-items.md."""
@@ -276,7 +288,7 @@ def cmd_join(a, notes, me):
     for record in records.values():
         status = status_of(record, listed, me)
         describe(notes, record, status)
-        if unattended(record, status) and (record["workers"] or open_items(notes, record["id"])):
+        if (unattended(record, status) or cli_rival(record, me)) and (record["workers"] or open_items(notes, record["id"])):
             waiting.append(record["id"])
     if (waiting or lost) and not a.new:
         out("ASK", ",".join(waiting) or "-", "attach one, or join again with --new --title")
@@ -321,6 +333,9 @@ def cmd_attach(a, notes, me):
         raise common.BridgeError(f"no such focus: {a.id}")
     if not (target["session"] and target["session"]["host"] == me["host"]):
         status = status_of(target, listed, me)
+        if not a.force and cli_rival(target, me) and not unattended(target, status):
+            raise common.BridgeError(f"{a.id} is held by another CLI session ({target['session']['host']}), which may still "
+                                     "be running; attaching it needs the user's go-ahead: --force")
         if not a.force and not unattended(target, status):
             raise common.BridgeError(f"{a.id} is {status} (session {target['session']['host']}); "
                                      "--force only if the user says to take it over")

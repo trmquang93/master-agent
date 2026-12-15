@@ -81,6 +81,49 @@ class JoinTest(ProjectCase):
         self.assertIn("CLAUDE_CODE_SESSION_ID", out)
 
 
+class CliRestartTest(ProjectCase):
+    """A restarted CLI master gets a new cli_ id: the focus of its dead predecessor is asked about, never
+    left behind and never taken silently (a second CLI master may be alive in the same project)."""
+    OLD, NEW = "cli-old11111", "cli-new22222"
+
+    def setUp(self):
+        super().setUp()
+        self.fid = self.create("web", me=None, cli=self.OLD)
+        self.focus("own", "--worker", "a3f9c2d41b7e5a60", me=None, cli=self.OLD)
+
+    def test_start_asks_about_the_focus_of_another_cli_session(self):
+        out = self.focus("join", "--title", "web again", me=None, cli=self.NEW)
+        self.assertEqual(lines(out, "ASK")[0][1], self.fid)
+        self.assertEqual(lines(out, "CREATED") + lines(out, "NEW_NEEDS_TITLE"), [])
+        self.assertEqual(self.focus_ids(), [self.fid])
+        self.assertIn("CREATED", self.focus("join", "--title", "web again", "--new", me=None, cli=self.NEW))
+
+    def test_bridge_start_without_a_title_asks_too(self):
+        out = self.tool("bridge.py", "start", "--notes", self.notes, me=None, cli=self.NEW)
+        self.assertEqual(lines(out, "ASK")[0][1], self.fid)
+        self.assertEqual(lines(out, "NEW_NEEDS_TITLE"), [])
+
+    def test_a_cli_focus_without_work_is_not_asked_about(self):
+        self.focus("own", "--worker", "a3f9c2d41b7e5a60", "--remove", me=None, cli=self.OLD)
+        self.assertIn("CREATED", self.focus("join", "--title", "web again", me=None, cli=self.NEW))
+
+    def test_attach_within_the_heartbeat_window_needs_the_users_go_ahead(self):
+        out = self.focus("attach", self.fid, me=None, cli=self.NEW, ok=False)
+        self.assertIn("another CLI session", out)
+        self.assertIn("go-ahead", out)
+        self.assertIn("--force", out)
+        self.assertEqual(self.record(self.fid)["session"]["host"], "cli_" + self.OLD)
+        self.assertIn("ATTACHED", self.focus("attach", self.fid, "--force", me=None, cli=self.NEW))
+        self.assertEqual(self.record(self.fid)["session"]["host"], "cli_" + self.NEW)
+
+    def test_attach_after_the_heartbeat_went_stale_needs_no_force(self):
+        self.age(self.fid, 60)
+        self.assertIn("ATTACHED", self.focus("attach", self.fid, me=None, cli=self.NEW))
+
+    def test_a_desktop_master_is_not_asked_about_a_cli_focus(self):
+        self.assertIn("CREATED", self.focus("join", "--title", "ios", me=A))
+
+
 class ListTest(ProjectCase):
     def test_status_per_focus(self):
         a = self.create("live", me=A)
