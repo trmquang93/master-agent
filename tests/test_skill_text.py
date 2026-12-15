@@ -54,6 +54,8 @@ class SkillTextTest(ProjectCase):
                 script, *args = self.argv(command, other)
                 if args[:1] == ["watch"]:
                     args.append("--once")
+                if args[:1] == ["wait"]:
+                    args += ["--timeout", "2"]  # the first wait took the worker's result: a second one only has to be accepted
                 if args[:2] == ["hooks", "install"]:
                     continue  # covered by test_hooks, needs a settings file
                 fake = {"BRIDGE_CLAUDE": f"{shlex.quote(sys.executable)} {shlex.quote(os.path.join(SKILL, 'tests', 'fake_claude.py'))}"}
@@ -67,7 +69,7 @@ class SkillTextTest(ProjectCase):
                        "memory.py add", "memory.py lock", "memory.py unlock", "items.py add", "items.py done",
                        "bridge-inbox.py watch", "pending-start.py owner", "pending-start.py add",
                        "pending-start.py agent-start", "pending-start.py agent-done", "pending-start.py done",
-                       "worker.py start", "worker.py wait", "worker.py send", "worker.py attach", "worker.py read", "worker.py target",
+                       "worker.py start", "worker.py run", "worker.py ask", "worker.py wait", "worker.py send", "worker.py attach", "worker.py read", "worker.py target",
                        "plan.py approve", "plan.py attach", "plan.py drop", "plan.py list"):
             self.assertIn(needed, found)
 

@@ -60,7 +60,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.dont_write_bytecode = True  # keep the skill folder clean
 import bridge_common as common  # noqa: E402
 import focus  # noqa: E402
-from worker_util import folder, load_meta, one_line, out, record_sent, redact, render, update_meta  # noqa: E402
+from worker_util import folder, load_meta, one_line, out, record_sent, redact, render, result_out, update_meta  # noqa: E402
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 DEFAULT_SOCKET = "bridge"
@@ -941,19 +941,35 @@ def assistant_text(record):
     return "\n".join(b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") == "text").strip()
 
 
+def interrupt_mark(record):
+    """A user pressed Esc: the transcript gets a user record `[Request interrupted by user]` (and no end_turn)."""
+    if record.get("type") != "user" or record.get("isSidechain"):
+        return False
+    content = (record.get("message") or {}).get("content")
+    if isinstance(content, list):
+        content = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and isinstance(b.get("text"), str))
+    return isinstance(content, str) and content.strip().startswith("[Request interrupted by user")
+
+
 def turn_end(meta):
-    """(offset to continue from, text of the turn's last answer) once a turn has ended since wait_off, else None.
-    A turn ends with an assistant record whose stop_reason is end_turn; the pane must be idle too (the Stop
-    hooks and the trailing records come after it, so the offset is the end of the file as it is now)."""
+    """(offset to continue from, text of the turn's last answer, interrupted) once a turn has ended since wait_off,
+    else None. A turn ends with an assistant record whose stop_reason is end_turn, or is cut by Esc (the interrupt
+    mark: `interrupted`, the text is what was said so far); the pane must be idle too (the Stop hooks and the
+    trailing records come after it, so the offset is the end of the file as it is now)."""
     records, end = new_records(meta, meta.get("wait_off", 0))
-    ended, text = False, ""
+    ended, interrupted, text = False, False, ""
     for _, record in records:
+        if interrupt_mark(record):
+            ended, interrupted = True, True
+            continue
         message = record.get("message") if record.get("type") == "assistant" else None
         if not isinstance(message, dict) or record.get("isSidechain"):
             continue
-        text = assistant_text(record) or text
-        ended = ended or message.get("stop_reason") == "end_turn"
-    return (end, text) if ended else None
+        if message.get("stop_reason") != "stop_sequence":  # the synthetic "No response requested." of an interrupt
+            text = assistant_text(record) or text
+        if message.get("stop_reason") == "end_turn":
+            ended, interrupted = True, False
+    return (end, text, interrupted) if ended else None
 
 
 def screen_result(text):
@@ -977,7 +993,9 @@ def wait(a, notes, d):
         found = turn_end(meta)
         if found and not busy:
             update_meta(d, wait_off=found[0])
-            out("RESULT", a.name, "false", one_line(redact(found[1] or "no text")))
+            result_out(a, found[1] or "no text")
+            if found[2]:
+                out("NOTICE", a.name, "interrupted: the turn was cut short with Esc; the text above is what it said so far")
             return
         if state != "alive":
             raise common.BridgeError(f"worker {a.name} is {state} and gave no result: `worker.py resume --name {a.name}` "
@@ -992,7 +1010,7 @@ def wait(a, notes, d):
             result = screen_result(capture(row["id"]) if row else "")
             if result and result == last_screen:
                 update_meta(d, screen_for=meta.get("last_send", 0))
-                out("RESULT", a.name, "false", one_line(redact(result)))
+                result_out(a, result)
                 return
             last_screen = result
         if time.time() >= give_up:
