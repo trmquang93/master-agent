@@ -58,7 +58,7 @@ class SweepTest(CliSessionsCase):
             self.assertNotIn("SESSIONS", out)
             self.assertNotIn("List sessions", out)
         rows = {r["sessionId"]: r for r in self.cache()}  # the row with no sessionId is dropped
-        self.assertEqual(set(rows), {"s-1", "s-2"})
+        self.assertEqual(set(rows), {"s-1", "s-2", "cli_s-1", "cli_s-2"})  # bare and cli_<id> rows
         self.assertEqual(rows["s-1"], {"sessionId": "s-1", "name": "api", "title": "api", "cwd": "/x/repo",
                                        "isArchived": False, "isRunning": True,
                                        "lastActivityAt": "2027-01-15T08:00:00+00:00"})
@@ -70,7 +70,7 @@ class SweepTest(CliSessionsCase):
         self.cli_sweep()
         self.assertIsNone(self.cache())
         self.cli_sweep()
-        self.assertEqual([r["sessionId"] for r in self.cache()], ["s-1"])
+        self.assertEqual([r["sessionId"] for r in self.cache()], ["s-1", "cli_s-1"])
 
     def test_a_missing_failing_or_garbled_claude_stays_quiet(self):
         self.live(self.row("s-1"))
@@ -108,7 +108,7 @@ class FocusAndReportsTest(CliSessionsCase):
         out = self.cli_focus("prune")
         self.assertNotIn("NEED_SESSIONS", out)
         self.assertNotIn("NOTICE", out)
-        self.assertEqual([r["sessionId"] for r in self.cache()], [W1])
+        self.assertEqual({r["sessionId"] for r in self.cache()}, {W1, "cli_" + W1})
 
     def test_prune_with_no_claude_agents_goes_on_with_one_notice(self):
         out = self.cli_focus("prune", env={"BRIDGE_CLAUDE": "/nonexistent/claude"})
@@ -132,6 +132,66 @@ class FocusAndReportsTest(CliSessionsCase):
                         extra_env={"BRIDGE_CLAUDE": "/nonexistent/claude"})
         self.assertEqual(len(lines(out, "NOTICE")), 1)
         self.assertNotIn("ERROR", out)
+
+
+CLI_W = "cli_33333333-0000-0000-0000-000000000000"  # how worker.py owns a real CLI worker
+CLI_SID = CLI_W[4:]
+
+
+class OwnedCliWorkerTest(CliSessionsCase):
+    """worker.py owns a CLI worker as cli_<session id>; `claude agents` rows carry the bare id."""
+
+    def setUp(self):
+        super().setUp()
+        self.focus("own", "--worker", CLI_W, "--name", "real", me=None, cli=CLI)
+
+    def reports(self):
+        return lines(self.tool("reports.py", "--notes", self.notes, me=None, cli=CLI, extra_env=self.env()), "READ")
+
+    def age_cache(self):
+        data = self.data("state", "sessions.json")
+        data["at"] = common_iso(-120)  # 2 minutes old: stale for a CLI host, fresh under the old 10 minutes
+        with open(self.path("state", "sessions.json"), "w") as f:
+            json.dump(data, f)
+
+    def test_reports_read_an_owned_cli_worker_once_per_turn(self):
+        self.live(self.row(CLI_SID, "real", "busy"))
+        self.assertEqual(self.reports(), [])  # running: nothing to read yet
+        self.age_cache()
+        self.live(self.row(CLI_SID, "real", "idle"))
+        self.assertEqual([l[1] for l in self.reports()], [CLI_W])
+        self.assertEqual(self.reports(), [])  # already read
+
+    def test_a_new_turn_is_read_again_from_the_transcript_mtime(self):
+        projects = os.path.join(self._tmp.name, ".claude", "projects", "x")
+        os.makedirs(projects)
+        transcript = os.path.join(projects, CLI_SID + ".jsonl")
+        open(transcript, "w").close()
+        os.utime(transcript, (1_800_000_000, 1_800_000_000))
+        self.live(self.row(CLI_SID, "real", "idle"))
+        self.assertEqual(len(self.reports()), 1)
+        os.utime(transcript, (1_800_000_100, 1_800_000_100))  # the worker answered another turn
+        self.age_cache()
+        self.assertEqual(len(self.reports()), 1)
+
+    def test_status_changes_show_within_a_minute_not_ten(self):
+        self.live(self.row(CLI_SID, "real", "busy"))
+        self.assertEqual(self.reports(), [])
+        self.age_cache()
+        self.live(self.row(CLI_SID, "real", "idle"))
+        self.assertEqual([l[1] for l in self.reports()], [CLI_W])
+
+    def test_prune_and_status_list_an_owned_cli_worker_as_present_not_archived(self):
+        self.live(self.row(CLI_SID, "real", "idle"))
+        env = {"HOME": self._tmp.name, "CLAUDE_CODE_SESSION_ID": CLI, "BRIDGE_CLAUDE": FAKE, "FAKE_AGENTS": self.agents}
+        with mock.patch.dict(os.environ, env):
+            listed = focus.read_sessions(None, self.notes)
+        self.assertIs(listed.get(CLI_W), False)  # what prune / status_of key on: the owned id, in the list
+
+
+def common_iso(offset_s):
+    import datetime
+    return (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=offset_s)).isoformat()
 
 
 if __name__ == "__main__":
