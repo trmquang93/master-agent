@@ -3,6 +3,7 @@ master gets back. Nothing here starts a real tmux server, claude or iTerm."""
 import json
 import os
 import shlex
+import subprocess
 import sys
 import threading
 import time
@@ -1040,6 +1041,255 @@ class RedactionTest(TmuxCase):
         self.assert_clean(self.worker("wait", "--name", "api", "--timeout", "5"))
         self.set_screen("\n".join(self.SECRETS) + "\n❯ ")
         self.assert_clean(self.worker("read", "--name", "api"))
+
+
+SOCK = "/tmp/fake-tmux/default"
+
+
+class MasterTest(TmuxCase):
+    """The master runs in the user's own tmux (TMUX, TMUX_PANE, the master pane's tty): workers are panes of THAT
+    server, a right-hand column of the master's window; the bridge server and iTerm are not used."""
+
+    def setUp(self):
+        super().setUp()
+        self.menv = {"TMUX": SOCK + ",4242,0", "TMUX_PANE": "%0", "BRIDGE_PS": FAKE_PS}
+        self.make_master(200)
+
+    def fake(self, *argv):
+        """Run a tmux command on the fake as the user would (a pane closed by hand, ...)."""
+        subprocess.run([sys.executable, "-I", os.path.join(SKILL, "tests", "fake_tmux.py"), *argv], check=True,
+                       env={**os.environ, "FAKE_TMUX_STATE": self.state_file})
+
+    def make_master(self, width):
+        self.fake("new-session", "-d", "-s", "master", "-x", str(width), "-y", "50", "sh")
+
+    def mstart(self, name="w1", *extra, env=None):
+        extra = list(extra) + ([] if "--viewer" in extra else ["--viewer", "split"])
+        out = self.worker("start", "--name", name, "--cwd", self.repo, "--brief", "-", *extra, stdin="hi",
+                          env={**self.menv, **(env or {})})
+        return out
+
+    def geometry(self):
+        return {p["id"]: (p["window"], p["left"], p["width"], p["top"], p["height"]) for p in self.state()["panes"]}
+
+    def test_the_first_worker_splits_to_the_right_of_the_master_pane_and_the_master_keeps_its_width_and_focus(self):
+        out = self.mstart("w1")
+        self.assertEqual(lines(out, "STARTED")[0][3:], ["tmux", "%1"])
+        geo = self.geometry()
+        self.assertEqual(geo["%0"], ("@0", 0, 99, 0, 50))  # the master pane: full height, half the width
+        self.assertEqual(geo["%1"], ("@0", 100, 100, 0, 50))
+        split, = self.calls("split-window")
+        self.assertEqual(split["argv"][:7], ["split-window", "-d", "-h", "-l", "50%", "-t", "%0"])  # no -Z: it would zoom
+        self.assertEqual(split["head"][:2], ["-S", SOCK])  # the master's own server, not `-L bridge`
+        self.assertEqual(self.state()["windows"]["@0"]["active"], "%0")
+        meta = self.meta("w1")
+        self.assertEqual((meta["server"], meta["session"], meta["master_pane"]), (SOCK, "$0", "%0"))
+        self.assertNotIn("VIEWER", out)
+        self.assertEqual(self.osa_calls(), 0)
+
+    def osa_calls(self):
+        return os.path.getsize(self.osa_log) if os.path.exists(self.osa_log) else 0
+
+    def test_the_next_workers_stack_in_the_right_column_evenly_and_the_fifth_gets_its_own_window(self):
+        for i in range(1, 5):
+            self.mstart(f"w{i}")
+        geo = self.geometry()
+        self.assertEqual(geo["%0"][1:3], (0, 99))  # never narrower, never moved
+        column = [geo[f"%{i}"] for i in range(1, 5)]
+        self.assertEqual({c[0] for c in column}, {"@0"})
+        self.assertEqual({(c[1], c[2]) for c in column}, {(100, 100)})
+        self.assertEqual([c[3] for c in column], sorted(c[3] for c in column))
+        heights = [c[4] for c in column]
+        self.assertLessEqual(max(heights) - min(heights), 1, heights)
+        self.assertEqual(sum(heights) + 3, 50)
+        # evened only when the halves were uneven (the 3rd and 4th worker): with an even column tmux's `-E` would
+        # spread the level above, the master's width too
+        self.assertEqual([c["argv"][:2] for c in self.calls("select-layout")], [["select-layout", "-E"]] * 2)
+        self.mstart("w5")
+        self.assertEqual(self.geometry()["%5"][0], "@1")  # a window of its own, the master's window is not split again
+        self.assertEqual(self.calls("new-window")[0]["argv"][:3], ["new-window", "-d", "-t"])
+        self.assertEqual(self.calls("new-window")[0]["argv"][3], "$0:")
+
+    def test_a_window_narrower_than_120_columns_gets_a_tmux_window_not_a_column(self):
+        self.state_reset()
+        self.make_master(100)
+        self.mstart("w1")
+        self.assertEqual(self.geometry()["%1"][0], "@1")
+        self.assertEqual(self.geometry()["%0"][1:3], (0, 100))
+        self.assertEqual(self.calls("split-window"), [])
+        self.mstart("w2", env={"BRIDGE_TMUX_MIN_COLS": "100"})  # the limit is a setting
+        self.assertEqual(self.geometry()["%2"][0], "@0")
+
+    def state_reset(self):
+        os.unlink(self.state_file)
+
+    def test_nothing_global_is_set_on_the_users_server_and_the_pane_carries_its_own_options_and_hook(self):
+        self.mstart("w1")
+        for call in self.state()["log"]:
+            argv = call["argv"]
+            self.assertNotIn(argv[0], ("start-server", "kill-server"))
+            if argv[0] in ("set-option", "set-hook"):
+                self.assertIn("-p", argv, argv)  # pane-level only: never -g or -s
+        pane = self.state()["panes"][1]
+        self.assertEqual((pane["opts"]["remain-on-exit"], pane["opts"]["@bridge_master"], pane["opts"]["@worker"]), ("on", "%0", "w1"))
+        hook = pane["hooks"]["pane-died"]
+        self.assertIn("_died --server " + SOCK + " --pane #{pane_id}", hook)
+        for field in ("#{@notes}", "#{@worker}", self.repo):
+            self.assertNotIn(field, hook)
+        self.assertEqual(self.state()["hooks"], {})
+        self.assertNotIn("BRIDGE_TMUX_SOCKET", hook)
+
+    def test_a_died_hook_of_the_masters_server_reaches_the_owning_focus(self):
+        sid = self.mstart("w1") and self.meta("w1")["session_id"]
+        r = self.run_script("worker.py", ["_died", "--server", SOCK, "--pane", "%1", "--status=3"], me=None, extra_env=self.env)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        event, = self.inbox(self.fid)
+        self.assertEqual((event["host"], event["text"]), ("cli_" + sid, "[pane ended, exit status 3]"))
+        self.run_script("worker.py", ["_died", "--pane", "%1", "--status=3"], me=None, extra_env=self.env)  # the bridge server's hook: not this worker
+        self.assertEqual(len(self.inbox(self.fid)), 1)
+
+    def test_an_unusable_tmux_environment_falls_back_to_the_bridge_server_and_says_why(self):
+        for why, env in (("TMUX_PANE %7", {"TMUX_PANE": "%7"}),  # a pane the server does not have
+                         ("own terminal", {"FAKE_PS_TTY": "ttys999"}),  # the pane is somebody else's
+                         ("older than 3.3", {"FAKE_TMUX_VERSION": "3.2"}),
+                         ("not usable", {"TMUX": "relative/socket,1,0"})):
+            with self.subTest(why):
+                name = "w" + str(abs(hash(why)) % 1000)
+                out = self.mstart(name, env=env)
+                self.assertIn("not using your tmux", out)
+                self.assertIn(why, out)
+                meta = self.meta(name)
+                self.assertEqual((meta.get("server", ""), meta["session"]), ("", "bridge-" + self.fid))
+        self.assertNotIn("not using your tmux", self.mstart("quiet", env={"BRIDGE_TMUX_MASTER": "0"}))
+
+    def test_a_zoomed_master_and_a_dragged_border_are_left_alone(self):
+        self.mstart("w1")
+        self.mstart("w2")
+        state = self.state()
+        state["windows"]["@0"]["zoomed"] = True
+        self.edit(windows=state["windows"])
+        before = len(self.calls("select-layout"))
+        self.mstart("w3")
+        self.assertIn("-Z", self.calls("split-window")[-1]["argv"])  # only a zoomed window: it stays zoomed
+        self.assertNotIn("-Z", self.calls("split-window")[0]["argv"])
+        self.assertEqual(len(self.calls("select-layout")), before)  # not evened while zoomed
+        state = self.state()
+        state["windows"]["@0"]["zoomed"] = False
+        state["panes"][1]["height"] += 5  # the user dragged a border
+        self.edit(windows=state["windows"], panes=state["panes"])
+        self.mstart("w4")
+        self.assertEqual(len(self.calls("select-layout")), before)  # a layout step would undo the drag
+
+    def test_scrubbed_names_the_users_server_holds_are_unset_in_the_pane_command(self):
+        self.edit(server_env=["CLAUDE_CODE_HOST_SESSION_ID=host-1", "-BRIDGE_LEFTOVER", "CLAUDE_CONFIG_DIR=/keep", "PATH=/x"])
+        self.mstart("w1")
+        command = shlex.split(self.state()["panes"][1]["command"])
+        unset = [command[i + 1] for i, x in enumerate(command) if x == "-u"]
+        self.assertIn("CLAUDE_CODE_HOST_SESSION_ID", unset)
+        self.assertIn("BRIDGE_LEFTOVER", unset)
+        self.assertNotIn("CLAUDE_CONFIG_DIR", unset)
+        self.assertNotIn("PATH", unset)
+
+    def test_a_bridge_worker_and_a_master_worker_each_use_their_own_server(self):
+        self.worker("start", "--name", "old", "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="hi")  # not in tmux
+        self.mstart("new")
+        self.assertEqual(self.meta("old").get("server", ""), "")
+        self.assertEqual(self.meta("new")["server"], SOCK)
+        self.worker("status")  # both, without any tmux environment
+        for name, head in (("old", ["-L"]), ("new", ["-S", SOCK])):
+            self.worker("stop", "--name", name)
+            kill = [c for c in self.calls("kill-pane") if c["argv"][2] == self.meta(name)["pane"]][-1]
+            self.assertEqual(kill["head"][:len(head)], head, name)
+        self.assertEqual(self.meta("old")["pane"], "%1")
+        self.assertEqual([c["head"][0] for c in self.state()["log"] if "list-panes" in c["argv"] and c["head"][0] == "-L"][:1], ["-L"])
+
+    def test_a_gone_master_worker_is_resumed_as_a_new_pane_in_the_column(self):
+        self.mstart("w1")
+        self.fake("kill-pane", "-t", "%1")  # the user closed it
+        self.assertIn("gone", self.worker("status"))
+        self.worker("resume", "--name", "w1", env=self.menv)
+        meta = self.meta("w1")
+        self.assertEqual((meta["server"], meta["pane"]), (SOCK, "%2"))
+        self.assertEqual(self.geometry()["%2"][1], 100)
+        self.assertIn("alive", self.worker("status"))
+
+    def test_viewer_plain_and_none_open_a_tmux_window_and_cc_is_a_notice_that_acts_as_split(self):
+        self.mstart("w1", "--viewer", "plain")
+        self.mstart("w2", "--viewer", "none")
+        self.assertEqual([self.geometry()[p][0] for p in ("%1", "%2")], ["@1", "@2"])
+        out = self.mstart("w3", "--viewer", "cc")
+        self.assertIn("--viewer cc needs the bridge server", out)
+        self.assertEqual(self.geometry()["%3"][:3], ("@0", 100, 100))
+
+    def test_viewer_detach_breaks_the_column_into_windows_and_viewer_brings_it_back(self):
+        for name in ("w1", "w2"):
+            self.mstart(name)
+        out = self.worker("viewer", "--detach", env=self.menv)
+        self.assertIn("VIEWER_DETACHED", out)
+        geo = self.geometry()
+        self.assertEqual(geo["%0"], ("@0", 0, 200, 0, 50))  # the master is full width again
+        self.assertEqual(sorted(geo[p][0] for p in ("%1", "%2")), ["@1", "@2"])
+        self.assertIn("alive", self.worker("status"))  # the workers keep running
+        self.assertIn("no worker column", self.worker("viewer", "--detach", env=self.menv))
+        out = self.worker("viewer", env=self.menv)
+        self.assertIn("joined=2", out)
+        geo = self.geometry()
+        self.assertEqual((geo["%0"][1:3], geo["%1"][:3], geo["%2"][:3]), ((0, 99), ("@0", 100, 100), ("@0", 100, 100)))
+        self.assertNotIn("@bridge_hidden", self.state()["panes"][1]["opts"])
+        self.assertIn("VIEWER_ATTACHED", self.worker("viewer", env=self.menv))
+
+    def test_viewer_does_not_join_hidden_panes_into_a_narrow_window(self):
+        self.mstart("w1")
+        self.worker("viewer", "--detach", env=self.menv)
+        out = self.worker("viewer", env={**self.menv, "BRIDGE_TMUX_MIN_COLS": "300"})
+        self.assertIn("stay in their own tmux windows", out)
+        self.assertEqual(self.geometry()["%1"][0], "@1")
+
+    def test_the_pane_command_unsets_tmux_and_tmux_pane_so_a_worker_never_takes_itself_for_a_master(self):
+        for name, env in (("m1", self.menv), ("b1", {})):  # the master's tmux and the bridge server
+            self.mstart(name, env=env) if env else self.worker("start", "--name", name, "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="hi")
+            command = shlex.split(self.state()["panes"][-1]["command"])
+            unset = [command[i + 1] for i, x in enumerate(command) if x == "-u"]
+            self.assertIn("TMUX", unset, name)
+            self.assertIn("TMUX_PANE", unset, name)
+
+    def test_a_claude_that_exits_at_once_is_a_notice_and_a_gone_worker_that_resume_continues(self):
+        self.edit(vanish=True)
+        out = self.mstart("w1")
+        self.assertIn("STARTED\tw1", out)
+        self.assertIn("ended at once", out)
+        self.assertNotIn("failed", out)
+        self.assertIn("gone", self.worker("status"))
+        self.assertTrue(os.path.exists(self.path("workers", "w1", "meta.json")))
+        self.edit(vanish=False)
+        self.worker("resume", "--name", "w1", env=self.menv)
+        self.assertIn("alive", self.worker("status"))
+
+    def test_viewer_from_outside_tmux_says_the_workers_are_in_the_users_tmux(self):
+        self.mstart("w1")
+        out = self.worker("viewer", "--viewer", "none")  # the master is not in tmux now
+        self.assertIn("NOTICE", out)
+        self.assertIn("w1", out)
+        self.assertIn("your own tmux", out)
+        self.worker("stop", "--name", "w1")
+        self.assertNotIn("your own tmux", self.worker("viewer", "--viewer", "none"))
+
+    def test_two_starts_in_one_window_wait_for_the_column_lock(self):
+        # Without it both starts see an empty column and split the master's pane twice.
+        import fcntl
+        lock_path = self.path("state", "column-_0__0.lock")
+        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+        results = []
+        with open(lock_path, "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            thread = threading.Thread(target=lambda: results.append(self.mstart("w1")))
+            thread.start()
+            thread.join(1.5)
+            self.assertTrue(thread.is_alive(), "a start placed its pane while the column lock was held")
+            self.assertEqual(len(self.state()["panes"]), 1)
+            fcntl.flock(held, fcntl.LOCK_UN)
+        thread.join(20)
+        self.assertIn("STARTED\tw1", results[0])
 
 
 if __name__ == "__main__":
