@@ -13,7 +13,7 @@
   const color = (c) => (c === null || c === undefined ? null : c === "dfg" ? "var(--fg)" : c === "dbg" ? "var(--bg)" : typeof c === "number" ? palette(c) : c);
 
   const state = { ws: null, mode: "read-only", typing: false, panes: {}, tree: null, sel: null, ended: false, tries: 0, maxInput: 60000 };
-  const FONT_MIN = 8, FONT_MAX = 14, USER_MIN = 4, USER_MAX = 40, CW = 0.602, LH = 1.25;
+  const FONT_MIN = 6, FONT_MAX = 14, USER_MIN = 4, USER_MAX = 40, CW = 0.602, LH = 1.25;
   const FILL_TAIL = /[ \u00b7]*\u00b7{3,}$/;  // tmux fill at the end of a history line
 
   // Per pane preferences (text size, raw) survive reloads. localStorage may be missing or full: never fatal.
@@ -29,6 +29,14 @@
   }
   // Columns worth showing: the whole grid, or without the tmux fill (the server computes the crop).
   const useful = (p) => (p.raw ? p.cols : Math.max(1, Math.min(p.crop || p.cols, p.cols)));
+
+  // Name shown for a pane: its title, else "Pane N" (its place in the list), never blank.
+  function paneLabel(p) {
+    const name = (p.name || "").replace(/[\u0000-\u001f\s]+/g, " ").trim();
+    if (name) return name;
+    const i = Object.keys(state.panes).indexOf(p.id);
+    return "Pane " + (i < 0 ? 1 : i + 1);
+  }
 
   function setStatus(text) { $("status").textContent = text; }
   function showMessage(text) { const m = document.createElement("div"); m.id = "msg"; m.textContent = text; $("main").replaceChildren(m); }
@@ -61,7 +69,7 @@
       for (const ch of chars) {
         if (cell >= limit) break outer;
         const span = document.createElement("span");
-        span.textContent = (flags & HIDDEN) ? " " : ch;
+        span.textContent = ((flags & HIDDEN) || ch < " ") ? " " : ch;  // NUL (a never-written cell) and other control characters are blanks
         let f = color(fg), b = color(bg);
         if (flags & INVERSE) { const t = f || "var(--fg)"; f = b || "var(--bg)"; b = t; }
         if (cell === cur) { span.className = "cur"; placed = true; } else {
@@ -89,7 +97,7 @@
   }
 
   function paneHead(p) {
-    p.title.textContent = p.name || p.id.slice(0, 8);
+    p.title.textContent = paneLabel(p);
     const u = useful(p);
     p.dims.textContent = u < p.cols ? `${u} of ${p.cols}x${p.nrows}` : `${p.cols}x${p.nrows}`;
   }
@@ -102,7 +110,7 @@
     const w = p.body.clientWidth - 6, h = p.body.clientHeight - 6;
     let fs = w / (useful(p) * CW);
     if (!narrow) fs = Math.min(fs, h / (p.nrows * LH)); else fs = Math.min(fs, FONT_MAX);
-    fs = Math.max(FONT_MIN, Math.floor(fs * 2) / 2);
+    fs = Math.max(FONT_MIN, Math.floor(fs * 2) / 2);  // the largest size where the useful width fits, else the floor (then the box scrolls)
     if (p.userFs !== null) fs = p.userFs;
     p.fs = fs; p.term.style.fontSize = fs + "px"; p.hist.style.fontSize = fs + "px";
   }
@@ -166,7 +174,7 @@
     const box = $("switch"); box.replaceChildren();
     for (const p of Object.values(state.panes)) {
       const b = document.createElement("button");
-      b.textContent = p.name || p.id.slice(0, 6);
+      b.textContent = paneLabel(p);
       if (p.id === state.sel) b.className = "sel";
       if (p.unseen) { const d = document.createElement("span"); d.className = "dot"; d.textContent = " ●"; b.append(d); }
       b.addEventListener("click", () => select(p.id));
@@ -181,6 +189,7 @@
       p.name = info.name; p.cols = info.cols; p.nrows = info.rows; paneHead(p);
     }
     for (const id of Object.keys(state.panes)) if (!m.panes[id]) dropPane(id);
+    for (const p of Object.values(state.panes)) paneHead(p);  // labels depend on the pane's place in the list
     state.tree = m.tree;
     if (!state.sel || !state.panes[state.sel]) {
       const first = Object.keys(m.panes)[0];
@@ -214,7 +223,7 @@
 
   function drawTarget() {
     const p = state.panes[state.sel];
-    $("target").textContent = state.typing && p ? `typing goes to: ${p.name || p.id.slice(0, 8)}` : "typing is off";
+    $("target").textContent = state.typing && p ? `typing goes to: ${paneLabel(p)}` : "typing is off";
   }
 
   function setTyping(on) {

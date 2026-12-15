@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -416,6 +417,26 @@ class PageTest(unittest.TestCase):
         self.assertRegex(js, r"d: clipBytes\(text, state\.maxInput\)")
         self.assertIn("TextEncoder", js)
         self.assertNotIn("text.slice(0, state.maxInput)", js)
+
+    def test_the_pane_box_scrolls_inside_itself_and_the_page_never_widens(self):
+        html = self.read("termweb_page.html")
+        body = re.search(r"\.pbody \{([^}]*)\}", html).group(1)
+        self.assertIn("overflow-x:auto", body.replace(" ", ""))
+        self.assertIn("-webkit-overflow-scrolling:touch", body.replace(" ", ""))
+        self.assertRegex(re.search(r"\.pane \{([^}]*)\}", html).group(1), r"overflow:\s*hidden")
+        self.assertRegex(re.search(r"html, body \{([^}]*)\}", html).group(1), r"overflow:\s*hidden")
+        self.assertNotIn("100vw", html)
+        self.assertRegex(self.read("termweb_page.js"), r"FONT_MIN = 6,")
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the page's label function")
+    def test_a_pane_without_a_name_gets_a_pane_n_label(self):
+        js = self.read("termweb_page.js")
+        fn = re.search(r"function paneLabel\(p\) \{.*?\n  \}\n", js, re.S).group(0)
+        script = "const state = {panes: {a: {id: 'a', name: 'work'}, b: {id: 'b', name: ''}, c: {id: 'c', name: ' \\t '}}};\n" + fn + \
+                 "console.log(JSON.stringify(['a', 'b', 'c'].map((k) => paneLabel(state.panes[k]))));"
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(json.loads(out.stdout), ["work", "Pane 2", "Pane 3"], out.stderr)
+        self.assertIn("paneLabel(p)", js.split("function drawSwitch")[1].split("function onLayout")[0])
 
     def test_the_bar_has_size_fit_and_raw_buttons(self):
         html = self.read("termweb_page.html")
