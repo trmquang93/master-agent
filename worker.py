@@ -21,9 +21,9 @@ another claude binary (split like a shell command; tests use fakes).
 
 Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, send, stop, resume, attach also take --any-focus)
   start --name NAME --cwd ABS_REPO --brief - [--backend tmux|headless] [--model M] [--permission-mode MODE]
-        [--viewer cc|plain|none] [--resume [SESSION_ID]]
+        [--viewer split|cc|plain|none] [--resume [SESSION_ID]]
         The brief (the whole text, never a file) comes from stdin and is the first user message. bypassPermissions
-        is the default; MODE overrides it. tmux: prints STARTED name session_id tmux %pane, opens the iTerm viewer
+        is the default; MODE overrides it. tmux: prints STARTED name session_id tmux %pane, opens the viewer
         when none is attached (VIEWER_OPENED, VIEWER_ATTACHED or VIEWER_FAILED; --viewer none skips it), waits for
         the input box and types the brief. A dialog in the pane (the folder-trust prompt is never answered by the
         tool) prints NEEDS_USER name dialog and keeps the brief in tmux's memory: after the user answered it, run
@@ -62,11 +62,19 @@ Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, send, stop, 
                                    --keep leaves it there; `resume` takes it back). The transcript stays: `resume`
                                    continues it. WORKER_STOPPED. An ended worker idle for 7 days is retired anyway
                                    (sweep.py, focus.py join, focus.py prune)
-  viewer [--viewer cc|plain|none] [--detach]
-                                   tmux: open an iTerm window on the focus's session (-CC: native splits; plain:
-                                   a normal tmux attach), once: VIEWER_OPENED / VIEWER_ATTACHED / VIEWER_FAILED
-                                   (+ the manual command). --detach: VIEWER_DETACHED, the workers keep running.
-                                   Detach, never close the window: closing a -CC window kills its panes
+  viewer [--viewer split|cc|plain|none] [--detach]
+                                   tmux: show the focus's session, once (VIEWER_OPENED / VIEWER_ATTACHED /
+                                   VIEWER_FAILED, + the manual command). split (default): a split on the RIGHT of
+                                   the master's own iTerm pane (found by ITERM_SESSION_ID, same tab) running a plain
+                                   `tmux attach`: the tab is two columns, the master and the workers stacked in one
+                                   tmux window (4 per window; a 5th opens a new window in the same client: C-b n / p).
+                                   Not in iTerm, pane not found or iTerm not running: NOTICE, then the `cc` window.
+                                   The master keeps the keyboard. cc: a new iTerm window with native splits (tmux
+                                   -CC); plain: a new window, normal attach. A client already attached counts as
+                                   shown (no second split); closed by the user: `viewer` reopens it, the workers
+                                   live in the tmux server. --detach: VIEWER_DETACHED (detaches the client: the
+                                   right pane closes, the workers keep running). cc: detach, never close the
+                                   window (closing a -CC window kills its panes)
   attach --name NAME [--permission-mode MODE]
                                    headless only: hand an idle worker's session to the user: stops the process,
                                    marks it attached, prints ATTACH_CMD cd <cwd> && claude --resume <id>
@@ -325,7 +333,7 @@ def main(argv):
     start.add_argument("--model")
     start.add_argument("--resume", nargs="?", const="auto")
     start.add_argument("--permission-mode", default="bypassPermissions")
-    start.add_argument("--viewer", choices=("cc", "plain", "none"), default="cc")
+    start.add_argument("--viewer", choices=("split", "cc", "plain", "none"), default="split")
     start.add_argument("--any-focus", action="store_true")
     send = command("send", cmd_send)
     send.add_argument("--text")
@@ -354,7 +362,7 @@ def main(argv):
     resume.add_argument("--permission-mode")
     resume.add_argument("--any-focus", action="store_true")
     viewer = command("viewer", cmd_viewer, needs_name=False)
-    viewer.add_argument("--viewer", choices=("cc", "plain", "none"), default="cc")
+    viewer.add_argument("--viewer", choices=("split", "cc", "plain", "none"), default="split")
     viewer.add_argument("--detach", action="store_true")
     died = sub.add_parser("_died")  # the pane-died hook of the tmux server; prints nothing
     died.add_argument("--pane")

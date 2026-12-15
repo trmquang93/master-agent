@@ -465,6 +465,104 @@ class ViewerTest(TmuxCase):
         self.assertEqual(lines(self.worker("status"), "CLI_WORKER")[0][2], "alive")
 
 
+MASTER_UUID = "3F2A9C1E-7B44-4D0A-9E15-0A1B2C3D4E5F"
+IN_ITERM = {"ITERM_SESSION_ID": "w0t2p0:" + MASTER_UUID}
+
+
+class SplitViewerTest(TmuxCase):
+    """The default viewer: a split on the right of the master's own iTerm pane, running a plain tmux attach."""
+
+    def osa(self):
+        if not os.path.exists(self.osa_log):
+            return []
+        with open(self.osa_log) as f:
+            return [json.loads(l) for l in f]
+
+    def start_in_iterm(self, name, viewer="split", env=None):
+        extra = ["--viewer", viewer] if viewer else []
+        return self.worker("start", "--name", name, "--cwd", self.repo, "--brief", "-", *extra, stdin="x",
+                           env={**IN_ITERM, **(env or {})})
+
+    def test_the_default_viewer_splits_the_masters_pane_to_the_right_with_a_plain_attach(self):
+        out = self.start_in_iterm("a", viewer=None)
+        opened, = lines(out, "VIEWER_OPENED")
+        self.assertEqual(opened[3], "split")
+        self.assertNotIn("NOTICE", out)
+        script, = self.osa()
+        self.assertIn(MASTER_UUID, script)
+        self.assertIn("split vertically with default profile command", script)
+        self.assertIn("attach -t =bridge-" + self.fid, script)
+        self.assertNotIn("-CC", script)
+        self.assertNotIn("create window", script)
+        self.assertLess(script.index("split vertically"), script.index("select s"))  # the master keeps the keyboard
+        self.assertEqual(self.state()["clients"], [{"session": "bridge-" + self.fid, "control": False}])
+        self.assertEqual(self.state()["options"]["@viewer_iterm"], "FAKE-ITERM-SPLIT-1")
+
+    def test_without_iterm_session_id_or_when_the_pane_is_not_found_or_iterm_is_off_it_opens_the_old_window(self):
+        for label, env in (("no id", {}), ("not found", {**IN_ITERM, "FAKE_OSA_MODE": "notfound"}),
+                           ("not running", {**IN_ITERM, "FAKE_OSA_MODE": "notrunning"}),
+                           ("bad id", {"ITERM_SESSION_ID": 'w0t0p0:x" & (do shell script "id") & "'})):
+            with self.subTest(label):
+                self.edit(clients=[])
+                os.path.exists(self.osa_log) and os.remove(self.osa_log)
+                r = self.run_script("worker.py", ["viewer", "--notes", self.notes], extra_env={**self.env, **env})
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                notice, = lines(r.stdout, "NOTICE")
+                self.assertIn("opening an iTerm window instead", notice[1])
+                self.assertEqual(len(lines(r.stdout, "VIEWER_OPENED")), 1)
+                self.assertIn('create window with default profile command', self.osa()[-1])
+                self.assertIn("-CC attach -t =bridge-" + self.fid, self.osa()[-1])
+                self.assertNotIn("do shell script", "".join(self.osa()))
+
+    def test_a_second_viewer_does_not_open_a_second_split(self):
+        self.start_in_iterm("a")
+        second = self.start_in_iterm("b")
+        self.assertEqual(lines(second, "VIEWER_ATTACHED")[0][1], "bridge-" + self.fid)
+        self.assertEqual(len(self.osa()), 1)
+        self.assertIn("VIEWER_ATTACHED", self.worker("viewer", env=IN_ITERM))
+        self.assertEqual(len(self.osa()), 1)
+
+    def test_closing_the_right_pane_leaves_the_workers_and_viewer_reopens_it(self):
+        self.start_in_iterm("a")
+        self.edit(clients=[])  # the user closed the right pane with the mouse: only the client is gone
+        self.assertEqual(len(self.state()["panes"]), 1)
+        self.assertEqual(lines(self.worker("status"), "CLI_WORKER")[0][2], "alive")
+        self.assertIn("VIEWER_OPENED", self.worker("viewer", env=IN_ITERM))
+        self.assertEqual(len(self.osa()), 2)
+        self.assertIn("split vertically", self.osa()[1])
+        self.assertEqual(len(self.state()["clients"]), 1)
+
+    def test_detach_in_split_mode_only_detaches_and_never_kills_a_pane(self):
+        self.start_in_iterm("a")
+        self.start_in_iterm("b")
+        self.assertIn("VIEWER_DETACHED", self.worker("viewer", "--detach", env=IN_ITERM))
+        self.assertEqual(self.state()["clients"], [])
+        self.assertEqual(len(self.state()["panes"]), 2)
+        self.assertEqual(self.calls("kill-pane"), [])
+        self.assertIn("VIEWER_OPENED", self.worker("viewer", env=IN_ITERM))
+
+    def test_workers_stack_in_one_window_four_deep_and_the_fifth_opens_a_window_in_the_same_client(self):
+        for i in range(5):
+            self.start_in_iterm(f"w{i}")
+        panes = self.state()["panes"]
+        self.assertEqual([p["window"] for p in panes], ["@0"] * 4 + ["@1"])
+        layouts = [c["argv"] for c in self.calls("select-layout")]
+        self.assertEqual(len(layouts), 3)  # after each split-window (workers 2, 3, 4)
+        self.assertTrue(all(a[-1] == "even-vertical" and a[a.index("-t") + 1] == "@0" for a in layouts), layouts)
+        self.assertEqual(len(self.calls("new-window")), 1)
+        self.assertEqual(len(self.osa()), 1)  # one split, one client: the 5th window is reached with C-b n / p
+        self.assertEqual(len(self.state()["clients"]), 1)
+
+    def test_viewer_cc_still_opens_the_new_window_even_inside_iterm(self):
+        out = self.start_in_iterm("a", viewer="cc")
+        self.assertEqual(len(lines(out, "VIEWER_OPENED")[0]), 3)
+        script, = self.osa()
+        self.assertIn("create window with default profile command", script)
+        self.assertIn("-CC attach", script)
+        self.assertNotIn("split vertically", script)
+        self.assertNotIn("NOTICE", out)
+
+
 class PaneDiedTest(TmuxCase):
     def died(self, pane, status="0"):
         r = self.run_script("worker.py", ["_died", "--pane", pane, f"--status={status}"], me=None, extra_env=self.env)

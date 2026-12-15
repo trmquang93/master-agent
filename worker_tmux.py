@@ -7,7 +7,9 @@ never loaded, so it cannot change pane behavior), one session `bridge-<focus id>
 4 panes. Sessions are always targeted exact (`=bridge-ab` never reaches `bridge-abc`), panes by id. Pane options
 `@worker` (name) and `@notes` identify the worker; `%N` alone is never trusted (ids restart with the server). tmux
 is BRIDGE_TMUX (split like a command), else /opt/homebrew/bin/tmux, /usr/local/bin/tmux, then PATH. The viewer is
-an iTerm window made with osascript (BRIDGE_OSASCRIPT overrides). The server and its panes get the master's
+made with osascript (BRIDGE_OSASCRIPT overrides): by default (`split`) a split on the RIGHT of the master's own
+iTerm pane (found by ITERM_SESSION_ID) running a plain `tmux attach`, so the master's tab is two columns: the
+master, and the workers stacked in one tmux window (even-vertical). `cc` is a new iTerm window (tmux -CC). The server and its panes get the master's
 environment minus every CLAUDE* and BRIDGE_* variable but the few bridge_common.KEEP_ENV names.
 Server options set on every start: remain-on-exit on (a dead pane keeps its last screen), exit-empty off, and a
 `pane-died` hook running `worker.py _died --pane %N`. No pane data (a path, a name) is ever put into the hook's
@@ -110,8 +112,8 @@ def exact(session):
     return "=" + session
 
 
-def viewer_command(session, mode="cc"):
-    """The command an iTerm window (or the user) runs to see the session."""
+def viewer_command(session, mode="split"):
+    """The command an iTerm window or split (or the user) runs to see the session: `cc` is control mode."""
     flags = ["-CC"] if mode == "cc" else []
     return " ".join(shlex.quote(x) for x in need_tmux() + ["-L", socket()] + flags + ["attach", "-t", exact(session)])
 
@@ -252,7 +254,7 @@ def new_pane(session, name, notes, cwd, command):
         room = [w for w in dict.fromkeys(r["window"] for r in ours) if count[w] < PER_WINDOW]
         if room:
             pane = tmux("split-window", "-t", room[-1], "-c", cwd, *target, command)
-            tmux("select-layout", "-t", room[-1], "tiled", check=False)
+            tmux("select-layout", "-t", room[-1], "even-vertical", check=False)  # one column, stacked
         else:
             pane = tmux("new-window", "-t", exact(session) + ":", "-n", name, "-c", cwd, *target, command)
     pane = pane.strip()
@@ -329,27 +331,94 @@ def clients(session):
     return [l.strip() for l in text.splitlines() if l.strip() != ""]
 
 
-def viewer(session, mode="cc", detach=False):
-    """Open an iTerm window on the session (native splits with -CC), once. Never raises: workers run without it."""
+ITERM_ID = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
+VIEWER_WAIT_S = float(os.environ.get("BRIDGE_TMUX_VIEWER_S", "5"))  # for the new split's tmux client to attach
+
+
+def applescript_text(text):
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def split_script(uuid_, command):
+    """AppleScript: split the master's iTerm session (unique id uuid_) to the right, same tab, running `command`;
+    the master's pane keeps the keyboard. Prints `OK <new unique id>`, `NOTFOUND` or `NOTRUNNING`."""
+    return "\n".join([
+        'if application "iTerm" is not running then return "NOTRUNNING"',
+        'tell application "iTerm"',
+        '  repeat with w in windows',
+        '    repeat with t in tabs of w',
+        '      repeat with s in sessions of t',
+        '        if (unique id of s) is "%s" then' % uuid_,
+        '          tell s to set n to (split vertically with default profile command "%s")' % applescript_text(command),
+        '          select s',
+        '          return "OK " & (unique id of n)',
+        '        end if',
+        '      end repeat',
+        '    end repeat',
+        '  end repeat',
+        '  return "NOTFOUND"',
+        'end tell'])
+
+
+def run_osascript(script):
+    """(stdout, error): error is "" when osascript ran fine."""
+    try:
+        r = subprocess.run(shlex.split(os.environ.get("BRIDGE_OSASCRIPT") or "osascript") + ["-e", script],
+                           capture_output=True, text=True, timeout=30)
+        return r.stdout.strip(), "" if r.returncode == 0 else one_line((r.stderr or r.stdout).strip() or f"exit {r.returncode}")
+    except (OSError, subprocess.SubprocessError) as e:
+        return "", one_line(str(e))
+
+
+def open_split(session, command):
+    """Split the master's own iTerm pane (ITERM_SESSION_ID is `w0t0p0:<unique id>`) to the right. Returns
+    (new iTerm unique id, "") or ("", why not): the caller falls back to a window then."""
+    mine = os.environ.get("ITERM_SESSION_ID", "").rpartition(":")[2]
+    if not ITERM_ID.fullmatch(mine):
+        return "", "ITERM_SESSION_ID is missing: the master does not run in iTerm"
+    text, error = run_osascript(split_script(mine, command))
+    if error:
+        return "", error
+    if text.startswith("OK "):
+        return text[3:].strip(), ""
+    return "", "iTerm is not running" if text == "NOTRUNNING" else "the master's iTerm pane was not found (closed?)"
+
+
+def wait_client(session):
+    """The new split's tmux client takes a moment to attach: a second `viewer` right now must see it."""
+    give_up = time.time() + VIEWER_WAIT_S
+    while not clients(session) and time.time() < give_up:
+        time.sleep(0.2)
+
+
+def viewer(session, mode="split", detach=False):
+    """Show the session. `split`: a pane to the right of the master's iTerm pane (same tab) running a plain tmux
+    attach; `cc`: a new iTerm window with native splits (-CC); `plain`: a new window, plain attach. A client
+    already attached (any kind) means it is shown: once. Detach ends only the client: the panes live in the
+    tmux server, `viewer` shows them again. Never raises: workers run without it. `split` falls back to `cc`
+    (NOTICE) when the master is not in iTerm, its pane is gone or iTerm is not running."""
     if detach:
         tmux("detach-client", "-s", exact(session), check=False)
         out("VIEWER_DETACHED", session)
         return
     if mode == "none":
         return
-    shown = clients(session)
-    if shown:
+    if clients(session):
         out("VIEWER_ATTACHED", session)
         return
+    if mode == "split":
+        command = viewer_command(session, "plain")
+        iterm_id, why = open_split(session, command)
+        if iterm_id:
+            tmux("set-option", "-t", exact(session), "@viewer_iterm", iterm_id, check=False)  # remembered: this split
+            wait_client(session)
+            out("VIEWER_OPENED", session, command, "split", iterm_id)
+            return
+        out("NOTICE", f"no split next to the master ({why}): opening an iTerm window instead")
+        mode = "cc"
     command = viewer_command(session, mode)
-    script = 'tell application "iTerm" to create window with default profile command "%s"' % \
-        command.replace("\\", "\\\\").replace('"', '\\"')
-    try:
-        r = subprocess.run(shlex.split(os.environ.get("BRIDGE_OSASCRIPT") or "osascript") + ["-e", script],
-                           capture_output=True, text=True, timeout=30)
-        error = "" if r.returncode == 0 else one_line((r.stderr or r.stdout).strip() or f"exit {r.returncode}")
-    except (OSError, subprocess.SubprocessError) as e:
-        error = one_line(str(e))
+    script = 'tell application "iTerm" to create window with default profile command "%s"' % applescript_text(command)
+    _, error = run_osascript(script)
     if error:
         out("VIEWER_FAILED", error, command)
     else:
@@ -379,7 +448,7 @@ def start(a, notes, d, old, brief, register, session):
     os.chmod(os.path.join(d, "meta.json"), 0o600)
     out("STARTED", a.name, sid, "tmux", meta["pane"])
     register(sid)  # before the brief: the worker's first Stop is then `stop`, never `unowned`
-    if getattr(a, "viewer", "cc") != "none":
+    if getattr(a, "viewer", "split") != "none":
         viewer(session, a.viewer)
     record_sent(d, brief)
     ready = wait_ready(meta["pane"])
