@@ -33,6 +33,31 @@ def bump_sent(d):
         os.chmod(meta_path(d), 0o600)
 
 
+def ps_fields(pid):
+    """(stat, start time, command) of a process as ps prints them (C locale, so the same text every time), or
+    None when there is no such process."""
+    try:
+        r = subprocess.run(["ps", "-o", "stat=", "-o", "lstart=", "-o", "command=", "-p", str(int(pid))],
+                           capture_output=True, text=True, timeout=5, env={**os.environ, "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError, OverflowError):
+        return None
+    parts = r.stdout.strip().split(None, 6)  # lstart is five words: `Tue Dec 15 12:34:56 2026`
+    if r.returncode != 0 or len(parts) < 6:
+        return None
+    return parts[0], " ".join(parts[1:6]), parts[6] if len(parts) > 6 else ""
+
+
+def process_start(pid):
+    found = ps_fields(pid)
+    return found[1] if found else ""
+
+
+def process_exe(pid):
+    """The program of the process (first word of its command line, its base name), or ''."""
+    found = ps_fields(pid)
+    return os.path.basename(found[2].split(None, 1)[0]) if found and found[2].strip() else ""
+
+
 def alive(pid):
     try:
         os.kill(pid, 0)
@@ -42,11 +67,27 @@ def alive(pid):
         return True
     except (TypeError, ValueError, OverflowError):
         return False
-    try:  # a zombie answers kill 0 but is gone
-        stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
-        return not stat.stdout.strip().startswith("Z")
-    except (OSError, subprocess.SubprocessError):
-        return True
+    found = ps_fields(pid)  # a zombie answers kill 0 but is gone
+    return not (found and found[0].startswith("Z"))
+
+
+def ours(meta):
+    """The pid in meta.json is still the worker's own process: alive, started at the time recorded when the
+    worker started (a pid that was reused has another start time), the same program, and the leader of its own
+    process group (the worker runs in a session of its own). Only then may it be signalled."""
+    pid, recorded = meta.get("pid"), meta.get("pid_start")
+    if not recorded or not alive(pid):
+        return False
+    found = ps_fields(pid)
+    if not found or found[1] != recorded:
+        return False
+    exe = meta.get("pid_exe")
+    if exe and process_exe(pid) != exe:
+        return False
+    try:
+        return os.getpgid(pid) == pid
+    except OSError:
+        return False
 
 
 def state_of(meta):
@@ -54,7 +95,9 @@ def state_of(meta):
         return "attached"
     if meta.get("stopped"):
         return "stopped"
-    return "alive" if alive(meta.get("pid")) else "dead"
+    if meta.get("pid_start"):  # a recorded start time: a pid some other process reused is not the worker
+        return "alive" if ours(meta) else "dead"
+    return "alive" if alive(meta.get("pid")) else "dead"  # a worker from before the start time was recorded
 
 
 def not_attached(meta):
@@ -148,7 +191,7 @@ def start(a, notes, d, old, brief, register):
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
     out_fd, err_fd = os.open(os.path.join(d, "out.jsonl"), flags, 0o600), os.open(os.path.join(d, "err"), flags, 0o600)
     in_fd = os.open(fifo, os.O_RDWR)  # the child inherits a write end of its own stdin: it never sees EOF
-    env = {k: v for k, v in os.environ.items() if k not in common.SCRUB_ENV}
+    env = common.worker_env()
     try:
         proc = subprocess.Popen(cmd, cwd=a.cwd, stdin=in_fd, stdout=out_fd, stderr=err_fd, env=env,
                                 start_new_session=True, close_fds=True)
@@ -163,7 +206,8 @@ def start(a, notes, d, old, brief, register):
     os.chmod(os.path.join(d, "pid"), 0o600)
     common.write_json(meta_path(d), {"name": a.name, "backend": "headless", "cwd": a.cwd, "session_id": a.resume or "",
                                      "model": a.model or "", "started": common.now_iso(), "pid": proc.pid,
-                                     "read_off": 0, "wait_off": 0, "sent": 1})
+                                     "pid_start": process_start(proc.pid), "focus": a.focus, "read_off": 0,
+                                     "wait_off": 0, "sent": 1})
     os.chmod(meta_path(d), 0o600)
     try:
         fifo_write(d, user_line(brief))
@@ -181,7 +225,7 @@ def start(a, notes, d, old, brief, register):
         os.killpg(proc.pid, signal.SIGKILL)
         proc.wait()
         raise common.BridgeError(f"worker {a.name} gave no session within {START_WAIT_S}s and was killed: {err_tail(d)}")
-    update_meta(d, session_id=sid)
+    update_meta(d, session_id=sid, pid_exe=process_exe(proc.pid))  # after it ran a while: its title is settled
     out("STARTED", a.name, sid, proc.pid)
     register(sid)
 
@@ -257,23 +301,27 @@ def status(a, d, meta):
 
 
 def halt(d, name, meta):
-    """Terminate the worker's process group and remove its fifo and pid file."""
+    """Terminate the worker's process group and remove its fifo and pid file. Only a pid verified as the
+    worker's own (`ours`) is signalled, by its process group, and checked again before the second signal: a pid
+    that another process took over after the worker ended is never touched."""
     pid = meta.get("pid")
     if state_of(meta) == "alive":
+        if not ours(meta):
+            raise common.BridgeError(f"worker {name}: pid {pid} cannot be verified as its process (no start time was "
+                                     f"recorded); not signalled: end it by hand if it is the worker")
         for sig in (signal.SIGTERM, signal.SIGKILL):
+            if not ours(meta):
+                break
             try:
                 os.killpg(pid, sig)
-            except (ProcessLookupError, PermissionError):
-                try:
-                    os.kill(pid, sig)
-                except OSError:
-                    pass
-            give_up = time.time() + 5
-            while alive(pid) and time.time() < give_up:
-                time.sleep(0.1)
-            if not alive(pid):
+            except ProcessLookupError:
                 break
-        if alive(pid):
+            except PermissionError as e:
+                raise common.BridgeError(f"worker {name} (pid {pid}) cannot be signalled: {e}")
+            give_up = time.time() + 5
+            while ours(meta) and time.time() < give_up:
+                time.sleep(0.1)
+        if ours(meta):
             raise common.BridgeError(f"worker {name} (pid {pid}) did not stop")
     for leftover in ("in", "pid"):
         try:

@@ -1,13 +1,16 @@
 """A stand-in for `claude -p --input-format stream-json --output-format stream-json`: one result per user line.
 
 Test hooks (in the user text): `die` exits at once, `ask` ends the turn with a question, `tool` also runs a tool, `slow` takes 4 s.
-FAKE_CLAUDE_LOG (a file) receives one JSON line per start: argv, cwd and whether the master's ids leaked in.
+FAKE_CLAUDE_LOG (a file) receives one JSON line per start: argv, cwd and the CLAUDE*/BRIDGE_* variables that leaked in.
 """
 import json
 import os
 import sys
 import time
 
+ALLOWED = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+           "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH", "CLAUDE_CODE_OAUTH_TOKEN", "BRIDGE_REGISTRY",
+           "BRIDGE_SETTINGS")  # what a worker's environment may keep
 sid = (sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else "fake-%d" % os.getpid())
 
 
@@ -19,7 +22,7 @@ def emit(event):
 if os.environ.get("FAKE_CLAUDE_LOG"):
     with open(os.environ["FAKE_CLAUDE_LOG"], "a") as log:
         log.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(),
-                              "leak": [k for k in ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_EXECPATH") if k in os.environ]}) + "\n")
+                              "leak": [k for k in os.environ if k.startswith(("CLAUDE", "BRIDGE_")) and k not in ALLOWED]}) + "\n")
 emit({"type": "system", "subtype": "hook_started"})
 turn = 0
 for line in sys.stdin:

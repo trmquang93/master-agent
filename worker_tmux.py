@@ -2,22 +2,30 @@
 can watch (and type in) every worker while the master sends, reads and waits through tmux alone. Not a CLI;
 worker.py dispatches here when the worker's meta.json says backend "tmux".
 
-Server: `tmux -L <socket>` (socket `bridge`, BRIDGE_TMUX_SOCKET overrides), one session `bridge-<focus id>` per focus,
-a window holds at most 4 panes. Pane options `@worker` (name) and `@notes` identify the worker; `%N` alone is never
-trusted (ids restart with the server). tmux is BRIDGE_TMUX (split like a command), else /opt/homebrew/bin/tmux,
-/usr/local/bin/tmux, then PATH. The viewer is an iTerm window made with osascript (BRIDGE_OSASCRIPT overrides).
+Server: `tmux -L <socket> -f /dev/null` (socket `bridge`, BRIDGE_TMUX_SOCKET overrides; the user's tmux.conf is
+never loaded, so it cannot change pane behavior), one session `bridge-<focus id>` per focus, a window holds at most
+4 panes. Sessions are always targeted exact (`=bridge-ab` never reaches `bridge-abc`), panes by id. Pane options
+`@worker` (name) and `@notes` identify the worker; `%N` alone is never trusted (ids restart with the server). tmux
+is BRIDGE_TMUX (split like a command), else /opt/homebrew/bin/tmux, /usr/local/bin/tmux, then PATH. The viewer is
+an iTerm window made with osascript (BRIDGE_OSASCRIPT overrides). The server and its panes get the master's
+environment minus every CLAUDE* and BRIDGE_* variable but the few bridge_common.KEEP_ENV names.
 Server options set on every start: remain-on-exit on (a dead pane keeps its last screen), exit-empty off, and a
-`pane-died` hook running `worker.py _died`, which tells the owning focus's inbox that the pane ended.
+`pane-died` hook running `worker.py _died --pane %N`. No pane data (a path, a name) is ever put into the hook's
+shell text: `_died` reads `@worker` and `@notes` from the pane itself, through tmux argv.
 
 State: <notes>/workers/<name>/{meta.json, sent.jsonl}. A brief or message never touches argv, send-keys or a file:
-stdin -> `load-buffer` -> `paste-buffer -p` (bracketed paste) -> Enter. A busy pane is told by the status line
-(`esc to interrupt`), a transcript that just moved, or a send under 2 s ago.
+stdin -> `load-buffer` (a buffer named for this one send, deleted by the paste) -> `paste-buffer -p` (bracketed
+paste) -> Enter. The text is cleaned first (worker_util.clean_text): tmux would paste an ESC as a literal `^[`.
+The pane's state is read from its live bottom region only, never the whole screen: a dialog is its title line,
+the cursor on a numbered option and nothing below but options and a footer; busy is a spinner status line
+`<glyph> ... esc to interrupt` among the last lines (above the input box), a transcript that just moved, or a
+send under 2 s ago. Text a worker prints (source, a PR) that mentions those words is neither.
 """
 import collections
 import glob
-import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -29,7 +37,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.dont_write_bytecode = True  # keep the skill folder clean
 import bridge_common as common  # noqa: E402
 import focus  # noqa: E402
-from worker_util import folder, load_meta, one_line, out, record_sent, render, update_meta  # noqa: E402
+from worker_util import folder, load_meta, one_line, out, record_sent, redact, render, update_meta  # noqa: E402
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 DEFAULT_SOCKET = "bridge"
@@ -40,8 +48,12 @@ PAUSE_S = float(os.environ.get("BRIDGE_TMUX_PAUSE", "0.4"))  # between the paste
 BUSY_SEND_S = float(os.environ.get("BRIDGE_TMUX_BUSY_S", "2"))  # a send this recent: the TUI has not repainted yet
 BUSY_FILE_S = float(os.environ.get("BRIDGE_TMUX_FILE_S", "1.5"))  # a transcript this fresh: a turn is writing it
 BUSY_MARK = "esc to interrupt"
-DIALOGS = ("Is this a project you created or one you trust", "Yes, I trust this folder", "Do you trust the files",
-           "Yes, I accept", "Bypass Permissions mode")
+# The first line of each dialog the tool never answers (it must START the line: the title is a box line of its own).
+DIALOG_TITLES = re.compile(r"(?:Quick safety check:\s*)?(?:Is this a project you created or one you trust|Do you trust the files"
+                           r"|WARNING: Claude Code running in Bypass Permissions mode|Bypass Permissions mode)", re.I)
+CURSOR_OPTION = re.compile(r"[❯>]\s*\d+\.\s+\S")  # the selected row of a numbered list
+LIST_OR_FOOTER = re.compile(r"(?:[❯>]\s*)?\d+\.\s+.*|(?:Enter|Esc|Press|Use|Tab|↑|↓).*", re.I)
+STATUS_LINES = 6  # the live part of the screen: the status line sits above the 3-line input box and a hint line
 PROMPT = "❯"  # the input box
 TRANSCRIPTS = os.path.join("~", ".claude", "projects", "*", "%s.jsonl")
 
@@ -76,12 +88,12 @@ def need_tmux():
 
 
 def tmux(*args, stdin=None, check=True):
-    """Run one tmux command on the bridge server, with the master's identity scrubbed from its environment.
+    """Run one tmux command on the bridge server, with the master's identity scrubbed from its environment (the
+    server and every pane inherit it) and no user config (-f /dev/null).
     Returns stdout; with check=False returns None when tmux failed (no server, no such pane)."""
-    env = {k: v for k, v in os.environ.items() if k not in common.SCRUB_ENV}
-    cmd = need_tmux() + ["-L", socket()] + list(args)
+    cmd = need_tmux() + ["-L", socket(), "-f", "/dev/null"] + list(args)  # -f: only the first call (the server's start) loads
     try:
-        r = subprocess.run(cmd, input=stdin, capture_output=True, text=True, env=env, timeout=30)
+        r = subprocess.run(cmd, input=stdin, capture_output=True, text=True, env=common.worker_env(), timeout=30)
     except (OSError, subprocess.SubprocessError) as e:
         if check:
             raise common.BridgeError(f"tmux failed: {e}")
@@ -93,10 +105,15 @@ def tmux(*args, stdin=None, check=True):
     return r.stdout
 
 
+def exact(session):
+    """A session as an exact-match tmux target: `bridge-ab` alone would also reach `bridge-abc`."""
+    return "=" + session
+
+
 def viewer_command(session, mode="cc"):
     """The command an iTerm window (or the user) runs to see the session."""
     flags = ["-CC"] if mode == "cc" else []
-    return " ".join(shlex.quote(x) for x in need_tmux() + ["-L", socket()] + flags + ["attach", "-t", session])
+    return " ".join(shlex.quote(x) for x in need_tmux() + ["-L", socket()] + flags + ["attach", "-t", exact(session)])
 
 
 # -- panes ------------------------------------------------------------------
@@ -145,6 +162,31 @@ def file_age(path):
         return 1e9
 
 
+def dialog_shown(text):
+    """A dialog the tool never answers is on screen: its title starts a line in the live bottom region, the
+    cursor is on a numbered option under it, and nothing but options and a footer line follows. The same words
+    in a worker's output (source, a PR, a quoted list) are followed by more output or the input box."""
+    tail = [l.strip().strip("│| ").strip() for l in tail_of(text, 16)]
+    for i, line in enumerate(tail):
+        if not DIALOG_TITLES.match(line):
+            continue
+        rest = tail[i + 1:]
+        cursor = next((j for j, l in enumerate(rest) if CURSOR_OPTION.match(l)), None)
+        if cursor is not None and all(LIST_OR_FOOTER.fullmatch(l) or not l for l in rest[cursor + 1:]):
+            return True
+    return False
+
+
+def busy_shown(text):
+    """The status line of a working pane: a spinner glyph, then text, `esc to interrupt`; it sits above the input
+    box, so only the last few lines count, and a plain line that merely says the words does not."""
+    for line in tail_of(text, STATUS_LINES):
+        line = line.strip().strip("│| ").strip()
+        if line[:1] and (ord(line[0]) > 127 or line[0] == "*") and BUSY_MARK in line.lower():
+            return True
+    return False
+
+
 def state_and_busy(meta):
     """(state, busy): state is alive|dead|gone|dialog|stopped."""
     if meta.get("stopped"):
@@ -155,9 +197,9 @@ def state_and_busy(meta):
     if row["dead"] == "1":
         return "dead", False
     text = capture(row["id"])
-    if any(m in text for m in DIALOGS):
+    if dialog_shown(text):
         return "dialog", False
-    busy = BUSY_MARK in "\n".join(tail_of(text)).lower() or time.time() - meta.get("last_send", 0) < BUSY_SEND_S \
+    busy = busy_shown(text) or time.time() - meta.get("last_send", 0) < BUSY_SEND_S \
         or file_age(transcript(meta)) < BUSY_FILE_S
     return "alive", busy
 
@@ -167,19 +209,34 @@ def pane_command(meta, resume):
     claude = shlex.split(os.environ.get("BRIDGE_CLAUDE") or "claude")
     if len(claude) == 1 and "/" not in claude[0]:
         claude = [shutil.which(claude[0]) or claude[0]]
-    cmd = ["env"] + [x for k in common.SCRUB_ENV for x in ("-u", k)] + claude
+    gone = sorted(set(common.SCRUB_ENV) | {k for k in os.environ if common.scrubbed(k)})  # the server may hold more
+    cmd = ["env"] + [x for k in gone for x in ("-u", k)] + claude
     cmd += ["--resume" if resume else "--session-id", meta["session_id"], "--permission-mode", meta["permission_mode"]]
     if meta.get("model"):
         cmd += ["--model", meta["model"]]
     return " ".join(shlex.quote(x) for x in cmd)
 
 
+SOCKET_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+PANE_ID = re.compile(r"%\d+")
+
+
+def hook_command():
+    """The shell text of the pane-died hook. Static: this python, worker.py, the tmux and socket of this server
+    (all quoted here, once), and two numbers tmux fills in. Never a path or a name from a pane: tmux would paste
+    them into the shell text, and a quote in a folder name would end the quoting (`_died` asks the pane itself)."""
+    if not SOCKET_NAME.fullmatch(socket()):
+        raise common.BridgeError(f"BRIDGE_TMUX_SOCKET must match [A-Za-z0-9_.-]+: {socket()}")
+    tmux_cmd = " ".join(shlex.quote(x) for x in need_tmux())
+    fixed = " ".join(shlex.quote(x) for x in ["env", "BRIDGE_TMUX=" + tmux_cmd, "BRIDGE_TMUX_SOCKET=" + socket(),
+                                             sys.executable, "-I", os.path.join(HERE, "worker.py"), "_died", "--pane"])
+    return fixed + " #{pane_id} --status=#{pane_dead_status}"  # a pane id (%N) and a number: tmux's own, never text
+
+
 def server_setup():
     """Idempotent: keep the server alive when empty, keep dead panes, tell worker.py when a pane dies."""
-    died = " ".join(shlex.quote(x) for x in [sys.executable, "-I", os.path.join(HERE, "worker.py"), "_died", "--pane", "#{pane_id}", "--notes", "#{@notes}", "--name",
-                                             "#{@worker}", "--status", "#{pane_dead_status}"])
     tmux("start-server", ";", "set-option", "-s", "exit-empty", "off", ";", "set-option", "-g", "remain-on-exit", "on",
-         ";", "set-hook", "-g", "pane-died", "run-shell -b " + shlex.quote(died))
+         ";", "set-hook", "-g", "pane-died", "run-shell -b " + shlex.quote(hook_command()))
 
 
 def new_pane(session, name, notes, cwd, command):
@@ -197,7 +254,7 @@ def new_pane(session, name, notes, cwd, command):
             pane = tmux("split-window", "-t", room[-1], "-c", cwd, *target, command)
             tmux("select-layout", "-t", room[-1], "tiled", check=False)
         else:
-            pane = tmux("new-window", "-t", session + ":", "-n", name, "-c", cwd, *target, command)
+            pane = tmux("new-window", "-t", exact(session) + ":", "-n", name, "-c", cwd, *target, command)
     pane = pane.strip()
     tmux("set-option", "-p", "-t", pane, "@worker", name)
     tmux("set-option", "-p", "-t", pane, "@notes", notes)
@@ -210,9 +267,9 @@ def wait_ready(pane):
     give_up = time.time() + READY_WAIT_S
     while True:
         text = capture(pane)
-        if any(m in text for m in DIALOGS):
+        if dialog_shown(text):
             return "dialog"
-        if PROMPT in text and BUSY_MARK not in "\n".join(tail_of(text)).lower():
+        if PROMPT in "\n".join(tail_of(text, STATUS_LINES)) and not busy_shown(text):
             return "ready"
         if time.time() >= give_up:
             return "timeout"
@@ -233,8 +290,7 @@ def started_turn(meta, before):
     give_up = time.time() + SUBMIT_WAIT_S
     while True:
         row = find_pane(meta)
-        if not row or row["dead"] == "1" or transcript_size(meta) > before \
-                or BUSY_MARK in "\n".join(tail_of(capture(meta["pane"]))).lower():
+        if not row or row["dead"] == "1" or transcript_size(meta) > before or busy_shown(capture(meta["pane"])):
             return True
         if time.time() >= give_up:
             return False
@@ -242,9 +298,14 @@ def started_turn(meta, before):
 
 
 def submit(meta, d, buffer):
-    """Paste the named tmux buffer into the pane (bracketed, so newlines stay in one message) and press Enter."""
+    """Paste the named tmux buffer into the pane (bracketed, so newlines stay in one message; -d deletes it, even
+    when the paste fails) and press Enter."""
     before = transcript_size(meta)
-    tmux("paste-buffer", "-p", "-d", "-b", buffer, "-t", meta["pane"])
+    try:
+        tmux("paste-buffer", "-p", "-d", "-b", buffer, "-t", meta["pane"])
+    except common.BridgeError:
+        tmux("delete-buffer", "-b", buffer, check=False)
+        raise
     time.sleep(PAUSE_S)
     update_meta(d, last_send=time.time())
     tmux("send-keys", "-t", meta["pane"], "Enter")
@@ -256,7 +317,7 @@ def submit(meta, d, buffer):
 
 
 def type_text(meta, d, text):
-    buffer = "send-" + meta["name"]
+    buffer = f"send-{meta['name']}-{uuid.uuid4().hex[:8]}"  # one per send: two senders never share a buffer
     tmux("load-buffer", "-b", buffer, "-", stdin=text)
     submit(meta, d, buffer)
 
@@ -264,14 +325,14 @@ def type_text(meta, d, text):
 # -- viewer -----------------------------------------------------------------
 def clients(session):
     """The control-mode flag of every client attached to the session."""
-    text = tmux("list-clients", "-t", session, "-F", "#{client_control_mode}", check=False) or ""
+    text = tmux("list-clients", "-t", exact(session), "-F", "#{client_control_mode}", check=False) or ""
     return [l.strip() for l in text.splitlines() if l.strip() != ""]
 
 
 def viewer(session, mode="cc", detach=False):
     """Open an iTerm window on the session (native splits with -CC), once. Never raises: workers run without it."""
     if detach:
-        tmux("detach-client", "-s", session, check=False)
+        tmux("detach-client", "-s", exact(session), check=False)
         out("VIEWER_DETACHED", session)
         return
     if mode == "none":
@@ -307,9 +368,12 @@ def start(a, notes, d, old, brief, register, session):
         shutil.rmtree(d)
     sid = a.resume or str(uuid.uuid4())
     meta = {"name": a.name, "backend": "tmux", "cwd": a.cwd, "session_id": sid, "model": a.model or "",
-            "permission_mode": a.permission_mode, "session": session, "started": common.now_iso(), "read_off": 0,
-            "wait_off": 0}
-    os.makedirs(d, mode=0o700)
+            "permission_mode": a.permission_mode, "session": session, "focus": a.focus, "started": common.now_iso(),
+            "read_off": 0, "wait_off": 0}
+    try:
+        os.makedirs(d, mode=0o700)
+    except FileExistsError:
+        raise common.BridgeError(f"worker {a.name} exists (another start of it is running): `worker.py status --name {a.name}`")
     meta["pane"] = new_pane(session, a.name, notes, a.cwd, pane_command(meta, bool(a.resume)))
     common.write_json(os.path.join(d, "meta.json"), meta)
     os.chmod(os.path.join(d, "meta.json"), 0o600)
@@ -331,20 +395,18 @@ def start(a, notes, d, old, brief, register, session):
 def check_send(a, d, meta, text):
     state, busy = state_and_busy(meta)
     name = a.name
-    if state == "dialog":
+    if state == "dialog" and not a.force:
         out("NEEDS_USER", name, "dialog")
-        raise common.BridgeError(f"worker {name} shows a dialog only the user answers (in its pane)")
-    if state != "alive":
+        raise common.BridgeError(f"worker {name} shows a dialog only the user answers (in its pane); if the pane shows "
+                                 f"none (misdetected), --force types anyway")
+    if state not in ("alive", "dialog"):
         raise common.BridgeError(f"worker {name} is {state}: `worker.py resume --name {name}` continues it")
-    if a.buffered:
-        if not meta.get("buffered"):
-            raise common.BridgeError(f"worker {name} has no buffered brief")
-    elif not a.raw and "\n" not in text.strip() and text.lstrip()[:1] in ("/", "!"):
-        raise common.BridgeError("a message starting with / or ! would run a slash command or a shell line in the pane; "
-                                 "--raw sends it as it is")
-    if busy and not a.queue:
+    if a.buffered and not meta.get("buffered"):
+        raise common.BridgeError(f"worker {name} has no buffered brief")
+    if busy and not (a.queue or a.force):
         raise common.BridgeError(f"busy: worker {name} is working; wait for its result (`worker.py wait --name {name}`), "
-                                 f"or --queue to type it anyway (it joins the running turn: one combined answer)")
+                                 f"or --queue to type it anyway (it joins the running turn: one combined answer); "
+                                 f"--force when the pane is idle and this is a misdetection")
 
 
 def deliver(a, d, meta, text):
@@ -410,7 +472,7 @@ def wait(a, notes, d):
         found = turn_end(meta)
         if found and not busy:
             update_meta(d, wait_off=found[0])
-            out("RESULT", a.name, "false", one_line(found[1] or "no text"))
+            out("RESULT", a.name, "false", one_line(redact(found[1] or "no text")))
             return
         if state != "alive":
             raise common.BridgeError(f"worker {a.name} is {state} and gave no result: `worker.py resume --name {a.name}` "
@@ -419,13 +481,6 @@ def wait(a, notes, d):
             out("TIMEOUT", a.name, int(a.timeout))
             return
         time.sleep(1)
-
-
-def inbox_module():
-    spec = importlib.util.spec_from_file_location("bridge_inbox", os.path.join(HERE, "bridge-inbox.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def read(a, notes, d, meta):
@@ -447,7 +502,7 @@ def read(a, notes, d, meta):
             raise common.BridgeError(f"worker {a.name} is {state}: no screen; `worker.py read --name {a.name} --history` "
                                      f"shows its transcript")
         shown = 0
-        for line in inbox_module().redact(text).rstrip().splitlines():
+        for line in redact(text).rstrip().splitlines():
             out("SCREEN", a.name, one_line(line.rstrip()))
             shown += 1
     out("READ", a.name, state, f"lines={shown}")
@@ -472,7 +527,7 @@ def stop(a, d, meta):
     out("WORKER_STOPPED", a.name, meta.get("session_id") or "-")
 
 
-def resume(a, notes, d, meta, session, brief):
+def resume(a, notes, d, meta, session, brief, register):
     """The same session id in a pane again: the dead pane is respawned in place, a gone one gets a new pane."""
     need_tmux()
     state, _ = state_and_busy(meta)
@@ -486,8 +541,9 @@ def resume(a, notes, d, meta, session, brief):
         pane = row["id"]
     else:
         pane = new_pane(session, a.name, notes, meta["cwd"], command)
-    meta = update_meta(d, pane=pane, session=session, stopped=False, buffered=False)
+    meta = update_meta(d, pane=pane, session=session, focus=a.focus, stopped=False, buffered=False)
     out("STARTED", a.name, meta["session_id"], "tmux", pane)
+    register()  # `stop` took the worker out of its focus: a resumed one is owned again
     if brief:
         record_sent(d, brief)
         ready = wait_ready(pane)
@@ -497,17 +553,27 @@ def resume(a, notes, d, meta, session, brief):
         type_text(meta, d, brief)
 
 
+def pane_option(pane, option):
+    """A pane option's value as tmux stores it (a path may hold any character, a newline too), or None."""
+    text = tmux("show-options", "-p", "-v", "-t", pane, option, check=False)
+    return None if text is None else text[:-1] if text.endswith("\n") else text
+
+
 def died(a):
-    """The pane-died hook: the pane's process ended. Tell the owning focus as a stop, so the master looks."""
-    if not a.notes or not a.name:
+    """The pane-died hook: the pane's process ended. Tell the owning focus as a stop, so the master looks.
+    The worker's name and notes folder come from the pane's own options (argv to tmux, no shell)."""
+    if not PANE_ID.fullmatch(a.pane or ""):
         return
-    d = folder(a.notes, a.name)
+    name, notes = pane_option(a.pane, "@worker"), pane_option(a.pane, "@notes")
+    if not notes or not name or not os.path.isabs(notes):
+        return
+    d = folder(notes, name)
     meta = common.load_json(os.path.join(d, "meta.json"), None)
     if not meta or meta.get("backend") != "tmux" or meta.get("stopped") or meta.get("pane") != a.pane:
         return
     host = "cli_" + meta["session_id"]
-    owner = focus.owner_of(focus.load_all(a.notes), host) or focus.owner_of(focus.load_all(a.notes), meta["session_id"])
+    owner = focus.owner_of(focus.load_all(notes), host) or focus.owner_of(focus.load_all(notes), meta["session_id"])
     if owner:
-        common.append_line(os.path.join(a.notes, "focus", owner["id"], "state", "inbox.jsonl"),
+        common.append_line(os.path.join(notes, "focus", owner["id"], "state", "inbox.jsonl"),
                            {"type": "stop", "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "session": meta["session_id"],
                             "host": host, "cwd": meta["cwd"], "text": f"[pane ended, exit status {a.status or '?'}]"})

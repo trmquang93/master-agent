@@ -1,3 +1,4 @@
+import datetime
 import json
 import os
 import subprocess
@@ -360,6 +361,68 @@ class UserMsgTest(InboxCase):
                  said("use blue instead"), said("PONG-1 but the user typed more"))
         self.assertEqual(self.typed(), ["use blue instead", "PONG-1 but the user typed more"])
 
+    T0 = datetime.datetime(2026, 12, 8, 7, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+
+    def ledger(self, *entries):
+        """(text, seconds after 07:00:00Z, or None for an older ledger entry without a time)."""
+        path = self.path("workers", "e2e-w", "sent.jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as f:
+            for text, after in entries:
+                entry = {"h": bridge_common.echo_hash(text)}
+                if after is not None:
+                    entry["t"] = self.T0 + after
+                f.write(json.dumps(entry) + "\n")
+
+    def entries(self):
+        with open(self.path("workers", "e2e-w", "sent.jsonl")) as f:
+            return [json.loads(l) for l in f]
+
+    def test_the_masters_ok_is_dropped_once_and_a_later_ok_the_user_types_still_arrives(self):
+        # Regression: the ledger was a set of hashes: after the master sent "ok", every later "ok" was dropped.
+        self.ledger(("ok", 0))
+        self.add(said("ok", timestamp="2026-12-08T07:00:04.000Z"))
+        self.assertEqual(self.typed(), [])
+        self.assertEqual(self.entries(), [])  # used up
+        self.add(said("ok", timestamp="2026-12-08T07:30:00.000Z"))
+        self.assertEqual(self.typed(), ["ok"])
+
+    def test_one_ledger_entry_covers_one_message_even_when_two_arrive_together(self):
+        self.ledger(("continue", 0))
+        self.add(said("continue", timestamp="2026-12-08T07:00:02.000Z"),
+                 said("continue", timestamp="2026-12-08T07:00:03.000Z"))
+        self.assertEqual(self.typed(), ["continue"])
+
+    def test_an_entry_only_covers_a_message_within_ten_minutes_of_it(self):
+        sent = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)
+        path = self.path("workers", "e2e-w", "sent.jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(json.dumps({"h": bridge_common.echo_hash("yes"), "t": sent.timestamp()}) + "\n")
+        self.add(said("yes", timestamp=(sent + datetime.timedelta(minutes=20)).isoformat()))
+        self.assertEqual(self.typed(), ["yes"])
+        self.assertEqual(len(self.entries()), 1)  # still there: a late echo of it may come
+
+    def test_an_older_entry_without_a_time_is_used_once_at_any_time(self):
+        self.ledger(("PONG-9", None))
+        self.add(said("PONG-9", timestamp="2027-01-01T00:00:00.000Z"), said("PONG-9", timestamp="2027-01-01T00:00:05.000Z"))
+        self.assertEqual(self.typed(), ["PONG-9"])
+
+    def test_the_ledger_forgets_old_entries_and_keeps_at_most_200(self):
+        inbox = inbox_module()
+        now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        os.makedirs(self.path("workers", "e2e-w"), exist_ok=True)
+        with open(self.path("workers", "e2e-w", "sent.jsonl"), "w") as f:
+            for i in range(300):
+                f.write(json.dumps({"h": bridge_common.echo_hash(f"m{i}"), "t": now}) + "\n")
+            f.write(json.dumps({"h": bridge_common.echo_hash("ancient"), "t": now - 2 * 86400}) + "\n")
+        left = inbox.drop_echoes(self.notes, {"name": "e2e-w"}, [("k1", "", "m299")])
+        self.assertEqual(left, [])
+        kept = self.entries()
+        self.assertEqual(len(kept), 200)
+        self.assertNotIn(bridge_common.echo_hash("ancient"), [e["h"] for e in kept])
+        self.assertNotIn(bridge_common.echo_hash("m299"), [e["h"] for e in kept])
+
     def test_without_a_ledger_every_human_message_counts(self):
         self.add(said("PONG-1"))
         self.assertEqual(self.typed(), ["PONG-1"])
@@ -469,6 +532,17 @@ class UserMsgTest(InboxCase):
         self.stop(W1, transcript=self.transcript)
         latest = [e["text"] for e in self.inbox(self.b) if e["type"] == "user_msg"][1:]
         self.assertEqual(latest, ["+3 earlier messages: read the worker's turn", "m3", "m4", "m5", "m6", "m7"])
+
+    def test_headers_flags_and_urls_that_carry_a_secret_are_redacted_in_stopped_lines_too(self):
+        text = ('ran curl -H "Authorization: Token s3cr3tTokenValue" and -H "Authorization: abc123zzz" '
+                'https://x.test/cb?access_token=Zq81hello9&x=1 --token=hunter2hunter2 --password hunter3hunter3 '
+                '-u admin:pa55w0rdvalue')
+        self.stop(W1, text=text)
+        out = self.inbox_tool("watch", "--once", me=B, extra_env=FAST)
+        stopped, = lines(out, "STOPPED")
+        for leak in ("s3cr3tTokenValue", "abc123zzz", "Zq81hello9", "hunter2hunter2", "hunter3hunter3", "pa55w0rdvalue"):
+            self.assertNotIn(leak, stopped[4])
+        self.assertIn("ran curl", stopped[4])
 
     def test_secret_like_text_is_redacted(self):
         secrets = ["ghp_" + "a1B2" * 9, "AKIA" + "ABCDEFGHIJ234567", "hunter2pass", "sk-ant-" + "Zx9" * 8,

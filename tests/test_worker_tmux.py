@@ -4,17 +4,20 @@ import json
 import os
 import shlex
 import sys
+import threading
 import time
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
-from helpers import A, SKILL, ProjectCase, lines
+from helpers import A, B, SKILL, ProjectCase, lines
 
 import bridge_common  # noqa: E402 (helpers puts the skill folder on sys.path)
 
 PY = shlex.quote(sys.executable)
 FAKE_TMUX = f"{PY} {shlex.quote(os.path.join(SKILL, 'tests', 'fake_tmux.py'))}"
 FAKE_OSA = f"{PY} {shlex.quote(os.path.join(SKILL, 'tests', 'fake_osascript.py'))}"
-BUSY = "Working...\nesc to interrupt\n"
+BUSY = "✻ Working… (3s · esc to interrupt)\n"
 IDLE = "done\n❯ "
 TRUST = "Is this a project you created or one you trust?\n❯ 1. Yes, I trust this folder\n  2. No, exit"
 
@@ -31,8 +34,8 @@ class TmuxCase(ProjectCase):
                     "BRIDGE_TMUX_SUBMIT_S": "0.3", "BRIDGE_TMUX_READY_S": "2", "BRIDGE_TMUX_BUSY_S": "0",
                     "BRIDGE_TMUX_FILE_S": "0", "FAKE_TMUX_WATCH": self.path("focus", self.fid, "focus.json")}
 
-    def worker(self, *args, ok=True, stdin="", env=None):
-        r = self.run_script("worker.py", list(args) + ["--notes", self.notes], me=A, stdin=stdin,
+    def worker(self, *args, ok=True, stdin="", env=None, me=A):
+        r = self.run_script("worker.py", list(args) + ["--notes", self.notes], me=me, stdin=stdin,
                             extra_env={**self.env, **(env or {})}, timeout=60)
         self.assertEqual(r.returncode, 0 if ok else 2, r.stdout + r.stderr)
         return r.stdout + r.stderr
@@ -378,6 +381,7 @@ class ResumeStopTest(TmuxCase):
         out = self.worker("stop", "--name", "api")
         self.assertEqual(lines(out, "WORKER_STOPPED")[0][1:], ["api", self.sid])
         self.assertEqual(self.state()["panes"], [])
+        self.assertEqual(self.record(self.fid)["workers"], [])  # a stopped worker leaves its focus (no `cli_` prune exists)
         self.assertEqual(lines(self.worker("status"), "CLI_WORKER")[0][2], "stopped")
         self.assertIn("ERROR", self.worker("send", "--name", "api", "--text", "x", ok=False))
         self.edit(initial_screen="❯ ", submit_screen=BUSY)
@@ -390,6 +394,10 @@ class ResumeStopTest(TmuxCase):
         self.assertEqual([w["id"] for w in self.record(self.fid)["workers"]], ["cli_" + self.sid])
         self.assertFalse(self.meta()["stopped"])
         self.assertEqual(lines(self.worker("status"), "CLI_WORKER")[0][2], "alive")
+
+    def test_stop_keep_leaves_the_worker_in_its_focus(self):
+        self.worker("stop", "--name", "api", "--keep")
+        self.assertEqual([w["id"] for w in self.record(self.fid)["workers"]], ["cli_" + self.sid])
 
     def test_a_dead_pane_is_respawned_in_place(self):
         state = self.state()
@@ -418,10 +426,10 @@ class ViewerTest(TmuxCase):
     def test_the_first_start_opens_an_iterm_window_with_native_splits_and_the_second_does_not(self):
         out = self.worker("start", "--name", "a", "--cwd", self.repo, "--brief", "-", stdin="x")
         opened, = lines(out, "VIEWER_OPENED")
-        self.assertIn("-CC attach -t bridge-" + self.fid, opened[2])
+        self.assertIn("-CC attach -t =bridge-" + self.fid, opened[2])
         script, = self.osa()
         self.assertIn('tell application "iTerm" to create window with default profile command', script)
-        self.assertIn("-CC attach -t bridge-" + self.fid, script)
+        self.assertIn("-CC attach -t =bridge-" + self.fid, script)
         self.assertIn("do VIEWER_OPENED:", out)
         second = self.worker("start", "--name", "b", "--cwd", self.repo, "--brief", "-", stdin="x")
         self.assertEqual(lines(second, "VIEWER_ATTACHED")[0][1], "bridge-" + self.fid)
@@ -432,7 +440,7 @@ class ViewerTest(TmuxCase):
                           env={"FAKE_OSA_MODE": "denied"})
         failed, = lines(out, "VIEWER_FAILED")
         self.assertIn("-1743", failed[1])
-        self.assertIn("-CC attach -t bridge-" + self.fid, failed[2])  # the command the user can run
+        self.assertIn("-CC attach -t =bridge-" + self.fid, failed[2])  # the command the user can run
         self.assertEqual(len(lines(out, "STARTED")), 1)
         self.assertEqual(self.pane()["submitted"], ["x"])
         out = self.worker("start", "--name", "b", "--cwd", self.repo, "--brief", "-", stdin="x",
@@ -444,7 +452,7 @@ class ViewerTest(TmuxCase):
         self.assertEqual(self.osa(), [])
         self.worker("viewer", "--viewer", "plain")
         script, = self.osa()
-        self.assertIn("attach -t bridge-" + self.fid, script)
+        self.assertIn("attach -t =bridge-" + self.fid, script)
         self.assertNotIn("-CC", script)
 
     def test_detach_closes_the_viewer_and_leaves_the_workers(self):
@@ -458,14 +466,13 @@ class ViewerTest(TmuxCase):
 
 
 class PaneDiedTest(TmuxCase):
-    def died(self, *args, name="api"):
-        r = self.run_script("worker.py", ["_died", "--notes", self.notes, "--name", name, *args], me=None,
-                            extra_env=self.env)
+    def died(self, pane, status="0"):
+        r = self.run_script("worker.py", ["_died", "--pane", pane, f"--status={status}"], me=None, extra_env=self.env)
         self.assertEqual((r.returncode, r.stdout), (0, ""))  # a hook: never output, never a failure
 
     def test_a_pane_that_ended_reaches_the_owner_as_a_stop(self):
         sid = self.start()[2]
-        self.died("--pane", "%0", "--status", "3")
+        self.died("%0", "3")
         event, = self.inbox(self.fid)
         self.assertEqual((event["type"], event["host"], event["session"]), ("stop", "cli_" + sid, sid))
         self.assertEqual(event["text"], "[pane ended, exit status 3]")
@@ -476,11 +483,274 @@ class PaneDiedTest(TmuxCase):
 
     def test_a_stopped_worker_a_stale_pane_and_a_foreign_pane_say_nothing(self):
         self.start()
-        self.died("--pane", "%7", "--status", "0")  # another pane
-        self.died("--pane", "%0", "--status", "0", name="nobody")
+        self.died("%7")  # no such pane
+        self.died("not-a-pane-id")
+        state = self.state()
+        state["panes"][0]["opts"]["@worker"] = "nobody"  # a pane of a worker without a folder
+        self.edit(panes=state["panes"])
+        self.died("%0")
+        state["panes"][0]["opts"]["@worker"] = "api"
+        self.edit(panes=state["panes"])
         self.worker("stop", "--name", "api")
-        self.died("--pane", "%0", "--status", "0")
+        self.died("%0")
         self.assertEqual(self.inbox(self.fid), [])
+
+    def test_the_hook_text_holds_no_pane_data_so_no_path_can_break_out_of_its_quoting(self):
+        # Regression: the hook had `--notes '#{@notes}'`: a folder name with a quote ran as shell.
+        self.start()
+        hook = self.state()["hooks"]["pane-died"]
+        for field in ("#{@notes}", "#{@worker}", "#{pane_title}", "#{pane_current_path}"):
+            self.assertNotIn(field, hook)
+        self.assertIn("#{pane_id}", hook)
+        self.assertIn("--status=#{pane_dead_status}", hook)
+
+    def test_died_reads_the_notes_from_the_pane_even_when_the_path_has_every_quote_in_it(self):
+        self.start()
+        pane = self.state()["panes"][0]
+        pane["opts"]["@notes"] = self.notes + "/x'\";$(touch pwned)`touch pwned2`\nz"
+        self.edit(panes=[pane])
+        self.died("%0")  # no such notes folder: nothing happens, nothing is run
+        self.assertEqual(self.inbox(self.fid), [])
+        self.assertFalse(os.path.exists("pwned"))
+
+
+BOX = "╭────╮\n│ ❯  │\n╰────╯\n  ? for shortcuts"
+SOURCE_SCREEN = ('DIALOGS = ("Is this a project you created or one you trust", "Yes, I trust this folder",\n'
+                 'BUSY_MARK = "esc to interrupt"\n- esc to interrupt\nesc to interrupt\n' + BOX)
+PR_SCREEN = ("Is this a project you created or one you trust?\n❯ 1. Yes, I trust this folder\n  2. No, exit\n\n"
+             "The review says the list above is a misdetection.\n" + BOX)
+WORKING = "● Reading files\n\n✻ Thinking… (12s · ↑ 1.2k tokens · esc to interrupt)\n\n" + BOX
+REAL_TRUST = ("Quick safety check: Is this a project you created or one you trust? (Like your own code)\n\n /tmp/x\n\n"
+              " ❯ 1. Yes, I trust this folder\n   2. No, exit\n\n Enter to confirm · Esc to cancel")
+
+
+class ScreenReadingTest(TmuxCase):
+    """The state of a pane is read from its live bottom region: words in a worker's output are not a dialog or work."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+        self.edit(submit_screen=BUSY)
+
+    def status(self):
+        return lines(self.worker("status"), "CLI_WORKER")[0]
+
+    def test_source_code_or_pr_text_with_the_dialog_and_busy_words_is_an_alive_idle_worker(self):
+        # Regression: the strings were searched in the whole screen: send refused, wait said NEEDS_USER, no way out.
+        for screen in (SOURCE_SCREEN, PR_SCREEN):
+            self.set_screen(screen)
+            row = self.status()
+            self.assertEqual((row[2], row[7]), ("alive", "busy=no"), screen)
+            self.assertIn("SENT", self.worker("send", "--name", "api", "--text", "go on"))
+            self.set_screen(screen)
+        self.assertEqual(self.pane()["submitted"][-1], "go on")
+
+    def test_the_real_dialogs_and_the_real_status_line_are_still_found(self):
+        for screen in (TRUST, REAL_TRUST):
+            self.set_screen(screen)
+            self.assertEqual(self.status()[2], "dialog", screen)
+        self.set_screen(WORKING)
+        self.assertEqual((self.status()[2], self.status()[7]), ("alive", "busy=yes"))
+
+    def test_force_types_into_a_pane_the_tool_takes_for_a_dialog_or_for_busy(self):
+        self.set_screen(TRUST)
+        self.assertIn("--force", self.worker("send", "--name", "api", "--text", "x", ok=False))
+        self.assertIn("SENT", self.worker("send", "--name", "api", "--text", "x", "--force"))
+        self.set_screen(WORKING)
+        self.assertIn("--force", self.worker("send", "--name", "api", "--text", "y", ok=False))
+        self.assertIn("SENT", self.worker("send", "--name", "api", "--text", "y", "--force"))
+        self.assertEqual(self.pane()["submitted"][-2:], ["x", "y"])
+
+
+class MessageTextTest(TmuxCase):
+    def setUp(self):
+        super().setUp()
+        self.start()
+        self.set_screen(IDLE)
+        self.edit(submit_screen=BUSY)
+
+    def send(self, *args, ok=True, **kw):
+        return self.worker("send", "--name", "api", *args, ok=ok, **kw)
+
+    def test_a_multiline_message_starting_with_a_slash_or_bang_is_refused_unless_raw(self):
+        # Regression: only a one-line text was checked: `/compact\nmore` ran the slash command.
+        for text in ("/compact\nthen the rest", "\n  /clear\nx", "!ls\nmore"):
+            self.assertIn("ERROR", self.send("--text", text, ok=False))
+        self.assertEqual(self.pane()["submitted"], ["the brief"])
+        self.assertIn("SENT", self.send("--text", "/compact\nmore", "--raw"))
+
+    def test_a_brief_starting_with_a_path_or_a_bang_gets_a_harmless_first_line(self):
+        for brief in ("/Volumes/x/plan.md\nread it", "!rm -rf x\nno"):
+            self.worker("stop", "--name", "api")
+            self.edit(initial_screen="❯ ")
+            self.start("api", brief)
+            self.assertEqual(self.pane()["submitted"][-1], "Brief:\n" + brief)
+        sent = [json.loads(l)["h"] for l in self.read("workers", "api", "sent.jsonl").splitlines()]
+        self.assertEqual(sent, [bridge_common.echo_hash("Brief:\n!rm -rf x\nno")])  # the ledger holds what was typed
+        self.worker("stop", "--name", "api")
+        self.edit(initial_screen="❯ ")
+        self.worker("resume", "--name", "api", "--brief", "-", stdin="/path/in/the/resume/brief")
+        self.assertEqual(self.pane()["submitted"][-1], "Brief:\n/path/in/the/resume/brief")
+
+    def test_control_characters_are_removed_before_the_ledger_hash_and_the_paste(self):
+        # Regression: tmux pastes an ESC as the literal `^[`, so the typed text never matched its ledger hash.
+        dirty = "red \x1b[31mtext\x1b[0m \x1b]0;title\x07and \x03ctrl\r\nsecond\tline\rthird"
+        clean = "red text and ctrl\nsecond\tline\nthird"
+        self.send("--text", dirty)
+        self.assertEqual(self.pane()["submitted"][-1], clean)
+        ledger = [json.loads(l)["h"] for l in self.read("workers", "api", "sent.jsonl").splitlines()]
+        self.assertEqual(ledger[-1], bridge_common.echo_hash(clean))
+        self.set_screen(IDLE)
+        self.assertIn("ERROR", self.send("--text", "\x1b[0m\x03", ok=False))  # nothing left to send
+        self.worker("stop", "--name", "api")
+        self.edit(initial_screen="❯ ")
+        self.start("api", "brief \x1b[1mbold\x1b[0m")
+        self.assertEqual(self.pane()["submitted"][-1], "brief bold")
+
+
+class WorkerSafetyTest(TmuxCase):
+    def test_every_send_has_a_buffer_of_its_own_and_the_paste_deletes_it(self):
+        self.start()
+        for text in ("one", "two"):
+            self.set_screen(IDLE)
+            self.edit(submit_screen=BUSY)
+            self.worker("send", "--name", "api", "--text", text)
+        names = [c["argv"][c["argv"].index("-b") + 1] for c in self.calls("load-buffer")]
+        self.assertEqual(len(set(names)), 3, names)  # the brief and two sends
+        self.assertTrue(all(n.startswith(("send-api-", "brief-api")) for n in names), names)
+        self.assertEqual(self.state()["buffers"], {})
+        for c in self.calls("paste-buffer"):
+            self.assertIn("-d", c["argv"])
+
+    def test_a_worker_command_waits_for_the_workers_lock(self):
+        # Regression: start, send and stop of one worker ran at the same time (orphan panes, mixed buffers).
+        import fcntl
+        self.start()
+        lock_path = self.path("state", "worker-api.lock")
+        self.assertTrue(os.path.exists(lock_path))
+        results = []
+        with open(lock_path, "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            thread = threading.Thread(target=lambda: results.append(self.worker("stop", "--name", "api")))
+            thread.start()
+            thread.join(1.5)
+            self.assertTrue(thread.is_alive(), "stop ran while another command held the worker's lock")
+            self.assertEqual(len(self.state()["panes"]), 1)
+            fcntl.flock(held, fcntl.LOCK_UN)
+        thread.join(20)
+        self.assertIn("WORKER_STOPPED", results[0])
+
+    def test_two_starts_of_one_name_make_one_pane_and_the_other_gets_a_clean_error(self):
+        results = []
+        def run():
+            r = self.run_script("worker.py", ["start", "--name", "api", "--cwd", self.repo, "--brief", "-", "--viewer", "none",
+                                              "--notes", self.notes], me=A, stdin="x", extra_env=self.env, timeout=60)
+            results.append((r.returncode, r.stdout + r.stderr))
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        self.assertEqual(sorted(code for code, _ in results), [0, 2], results)
+        self.assertNotIn("Traceback", "".join(text for _, text in results))
+        self.assertEqual(len(self.state()["panes"]), 1)
+
+    def test_a_folder_that_appeared_meanwhile_is_a_worker_error_not_a_traceback(self):
+        sys.path.insert(0, SKILL)
+        import worker_tmux
+        a = SimpleNamespace(name="api", resume=None, cwd=self.repo, model="", permission_mode="x", focus=self.fid)
+        d = os.path.join(self.notes, "workers", "api")
+        os.makedirs(d)
+        with mock.patch.dict(os.environ, {"BRIDGE_TMUX": FAKE_TMUX, "FAKE_TMUX_STATE": self.state_file}), \
+                mock.patch.object(worker_tmux.os.path, "isdir", return_value=False):
+            with self.assertRaises(bridge_common.BridgeError) as caught:
+                worker_tmux.start(a, self.notes, d, {}, "b", lambda sid: None, "bridge-x")
+        self.assertIn("exists", str(caught.exception))
+
+    def test_another_focus_cannot_send_to_stop_or_resume_this_focus_worker_without_the_flag(self):
+        self.start()
+        self.set_screen(IDLE)
+        self.assertEqual(self.meta()["focus"], self.fid)
+        other = self.create("other", me=B)
+        for args in (("send", "--text", "hi"), ("stop",), ("resume",)):
+            refused = self.worker(*args[:1], "--name", "api", *args[1:], me=B, ok=False)
+            self.assertIn(f"belongs to focus {self.fid}", refused)
+            self.assertIn(other, refused)
+        self.assertEqual(len(self.state()["panes"]), 1)
+        self.assertFalse(self.meta().get("stopped"))
+        self.assertIn("SENT", self.worker("send", "--name", "api", "--text", "hi", "--any-focus", me=B))
+        self.assertIn("WORKER_STOPPED", self.worker("stop", "--name", "api", "--any-focus", me=B))
+
+    def test_sessions_and_the_viewer_are_always_targeted_exact_so_one_focus_never_reaches_another(self):
+        # Regression: `-t bridge-ab` is a prefix match for `bridge-abc`.
+        for i in range(5):
+            self.start(f"w{i}")
+        self.worker("viewer", "--detach")
+        self.assertIn("-CC attach -t =bridge-", self.worker("viewer"))
+        targets = {}
+        for command, flag in (("new-window", "-t"), ("list-clients", "-t"), ("detach-client", "-s")):
+            targets[command] = [c["argv"][c["argv"].index(flag) + 1] for c in self.calls(command)]
+        self.assertEqual(targets["new-window"], ["=bridge-" + self.fid + ":"])
+        self.assertTrue(targets["list-clients"] and all(t == "=bridge-" + self.fid for t in targets["list-clients"]))
+        self.assertEqual(targets["detach-client"], ["=bridge-" + self.fid])
+
+    def test_the_whole_claude_and_bridge_environment_is_scrubbed_except_the_allowlist(self):
+        # Regression: a denylist let CLAUDE_EFFORT, CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS... reach the worker.
+        env = {"CLAUDE_EFFORT": "max", "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS": "1", "BRIDGE_ANYTHING": "x",
+               "CLAUDE_CONFIG_DIR": "/keep/me", "CLAUDE_CODE_USE_BEDROCK": "1"}
+        self.worker("start", "--name", "api", "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="x", env=env)
+        command = shlex.split(self.pane()["command"])
+        unset = [command[i + 1] for i, word in enumerate(command) if word == "-u"]
+        for name in ("CLAUDE_EFFORT", "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS", "BRIDGE_ANYTHING", "BRIDGE_TMUX",
+                     "CLAUDE_CODE_HOST_SESSION_ID"):
+            self.assertIn(name, unset)
+        self.assertEqual({"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "BRIDGE_REGISTRY"} & set(unset), set())
+        self.assertTrue(self.state()["log"])
+        self.assertEqual([c["leak"] for c in self.state()["log"] if c["leak"]], [])  # tmux and so the server env: clean
+
+    def test_the_dedicated_server_ignores_the_users_tmux_conf(self):
+        self.start()
+        self.assertTrue(all("-f" in c["head"] and c["head"][c["head"].index("-f") + 1] == "/dev/null"
+                            for c in self.state()["log"]), [c["head"] for c in self.state()["log"]])
+
+    def test_a_backend_typo_is_an_error_not_a_silent_headless_worker(self):
+        out = self.worker("start", "--name", "api", "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="x",
+                          env={"BRIDGE_BACKEND": "tmxu"}, ok=False)
+        self.assertIn("BRIDGE_BACKEND must be tmux or headless", out)
+        self.assertFalse(os.path.exists(self.path("workers", "api")))
+        self.assertIn("STARTED", self.worker("start", "--name", "api", "--cwd", self.repo, "--brief", "-", "--viewer", "none",
+                                             stdin="x", env={"BRIDGE_BACKEND": "tmux"}))
+
+
+class RedactionTest(TmuxCase):
+    SECRETS = ["Authorization: Bearer abcdef1234567890", 'curl -H "Authorization: Token s3cr3tTokenValue"',
+               "https://x.test/cb?access_token=Zq81hello9&x=1", "run --token=hunter2hunter2 now", "run --token hunter3hunter3 now",
+               "curl -u admin:pa55w0rdvalue https://h"]
+    LEAKS = ["abcdef1234567890", "s3cr3tTokenValue", "Zq81hello9", "hunter2hunter2", "hunter3hunter3", "pa55w0rdvalue"]
+
+    def setUp(self):
+        super().setUp()
+        self.sid = self.start()[2]
+        self.set_screen(IDLE)
+
+    def assert_clean(self, out):
+        for leak in self.LEAKS:
+            self.assertNotIn(leak, out)
+        self.assertIn("[redacted]", out)
+
+    def test_history_tool_and_result_lines_are_redacted_like_the_screen(self):
+        # Regression: only `read` of the screen redacted; --history, TOOL and RESULT lines carried the secret to the master.
+        records = [{"type": "assistant", "message": {"role": "assistant", "stop_reason": "tool_use", "content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": s}} for s in self.SECRETS] + [
+            {"type": "text", "text": "I ran " + "; ".join(self.SECRETS)}]}},
+            self.says("done: " + " | ".join(self.SECRETS))]
+        self.transcript(self.sid, *records)
+        history = self.worker("read", "--name", "api", "--history")
+        self.assertEqual(len(lines(history, "TOOL")), len(self.SECRETS))
+        self.assert_clean(history)
+        self.assert_clean(self.worker("wait", "--name", "api", "--timeout", "5"))
+        self.set_screen("\n".join(self.SECRETS) + "\n❯ ")
+        self.assert_clean(self.worker("read", "--name", "api"))
 
 
 if __name__ == "__main__":

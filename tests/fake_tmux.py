@@ -13,8 +13,11 @@ import re
 import sys
 
 STATE = os.environ["FAKE_TMUX_STATE"]
+ALLOWED = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+           "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH", "CLAUDE_CODE_OAUTH_TOKEN", "BRIDGE_REGISTRY",
+           "BRIDGE_SETTINGS")  # what a worker's environment may keep
 DEFAULT = {"server": False, "panes": [], "buffers": {}, "clients": [], "hooks": {}, "options": {}, "log": [],
-           "n_pane": 0, "n_window": 0, "initial_screen": "Welcome\n❯ ", "submit_screen": "Working...\nesc to interrupt\n", "windows": {}}
+           "n_pane": 0, "n_window": 0, "initial_screen": "Welcome\n❯ ", "submit_screen": "✻ Working… (3s · esc to interrupt)\n", "windows": {}}
 
 
 def load():
@@ -51,6 +54,11 @@ def opts(args, takes):
             rest.append(arg)
         i += 1
     return flags, rest
+
+
+def session_of(target):
+    """tmux's target-session: a leading `=` asks for an exact name (the fake always matches exact)."""
+    return target.lstrip("=").rstrip(":")
 
 
 def pane_by(state, target):
@@ -103,6 +111,14 @@ def run(state, argv, stdin):
             pane_by(state, flags["-t"])["opts"][rest[0]] = rest[1]
         else:
             state["options"][rest[0]] = rest[1]
+    elif cmd in ("show-options", "show"):
+        flags, rest = opts(args, ("-t",))
+        value = pane_by(state, flags["-t"])["opts"].get(rest[0]) if "-p" in flags else state["options"].get(rest[0])
+        if value is not None:
+            print(value)
+    elif cmd == "delete-buffer":
+        flags, _ = opts(args, ("-b",))
+        state["buffers"].pop(flags["-b"], None)
     elif cmd == "set-hook":
         flags, rest = opts(args, ("-t",))
         state["hooks"][rest[0]] = rest[1]
@@ -113,7 +129,7 @@ def run(state, argv, stdin):
             state["server"] = True
             pane = make_pane(state, flags["-s"], new_window_id(state), flags.get("-c", ""), command, flags.get("-n"))
         elif cmd == "new-window":
-            pane = make_pane(state, flags["-t"].rstrip(":"), new_window_id(state), flags.get("-c", ""), command, flags.get("-n"))
+            pane = make_pane(state, session_of(flags["-t"]), new_window_id(state), flags.get("-c", ""), command, flags.get("-n"))
         else:
             target = next((p for p in state["panes"] if p["window"] == flags["-t"]), None)
             if not target:
@@ -129,7 +145,7 @@ def run(state, argv, stdin):
     elif cmd == "list-clients":
         flags, _ = opts(args, ("-F", "-t"))
         for client in state["clients"]:
-            if client["session"] == flags.get("-t", client["session"]):
+            if client["session"] == session_of(flags.get("-t", client["session"])):
                 print(expand(flags.get("-F", ""), client=client))
     elif cmd == "select-pane":
         flags, _ = opts(args, ("-t", "-T"))
@@ -169,7 +185,7 @@ def run(state, argv, stdin):
         pane.update(dead=False, dead_status=0, command=rest[0] if rest else "", screen=state["initial_screen"])
     elif cmd == "detach-client":
         flags, _ = opts(args, ("-s",))
-        state["clients"] = [c for c in state["clients"] if c["session"] != flags.get("-s")]
+        state["clients"] = [c for c in state["clients"] if c["session"] != session_of(flags.get("-s", ""))]
     elif cmd == "kill-server":
         state.update(server=False, panes=[], clients=[])
     else:
@@ -177,15 +193,15 @@ def run(state, argv, stdin):
 
 
 def main(argv):
-    if argv[:1] == ["-L"]:
+    while argv[:1] in (["-L"], ["-f"]):
         argv = argv[2:]
     stdin = sys.stdin.read() if "load-buffer" in argv else ""
     with open(STATE + ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = load()
         entry = {"argv": argv, "stdin": stdin,
-                 "leak": [k for k in ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_EXECPATH")
-                          if k in os.environ]}
+                 "leak": [k for k in os.environ if k.startswith(("CLAUDE", "BRIDGE_")) and k not in ALLOWED],
+                 "head": sys.argv[1:5]}
         if os.environ.get("FAKE_TMUX_WATCH") and "paste-buffer" in argv:  # what that file held when the paste happened
             try:
                 with open(os.environ["FAKE_TMUX_WATCH"]) as f:

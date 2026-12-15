@@ -205,6 +205,105 @@ class WorkerTest(WorkerCase):
         self.assertFalse(os.path.exists(self.path("workers", "api")))
 
 
+class PidSafetyTest(WorkerCase):
+    """Regression: `stop` trusted the saved pid with `kill -0`; a pid the system gave to another process was killed."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+        self.pid_ = self.pid()
+        os.killpg(self.pid_, 9)  # the worker ends; its pid is free for the system to reuse
+        deadline = time.time() + 10
+        while time.time() < deadline and "alive" in self.worker("status", "--name", "api"):
+            time.sleep(0.1)
+        self.other = subprocess.Popen(["sleep", "60"], start_new_session=True)  # an unrelated process, a group leader
+        self.addCleanup(self.other.wait)  # cleanups run last-first: kill, then wait
+        self.addCleanup(self.other.kill)
+
+    def reuse_pid(self, **changes):
+        path = self.path("workers", "api", "meta.json")
+        meta = self.data("workers", "api", "meta.json")
+        meta.update(pid=self.other.pid, **changes)
+        for key in [k for k, v in changes.items() if v is None]:
+            del meta[key]
+        with open(path, "w") as f:
+            json.dump(meta, f)
+
+    def test_the_start_time_and_program_are_recorded_with_the_pid(self):
+        meta = self.data("workers", "api", "meta.json")
+        self.assertTrue(meta["pid_start"] and meta["pid_exe"])
+
+    def test_a_pid_taken_over_by_another_process_is_dead_and_stop_never_signals_it(self):
+        self.reuse_pid()  # pid_start stays the dead worker's
+        self.assertEqual(lines(self.worker("status"), "CLI_WORKER")[0][2], "dead")
+        self.assertIn("WORKER_STOPPED", self.worker("stop", "--name", "api"))
+        time.sleep(0.5)
+        self.assertIsNone(self.other.poll(), "stop killed an unrelated process")
+
+    def test_a_pid_with_no_recorded_start_is_never_signalled(self):
+        self.reuse_pid(pid_start=None, pid_exe=None)  # a worker from before the start time was recorded
+        out = self.worker("stop", "--name", "api", ok=False)
+        self.assertIn("cannot be verified", out)
+        time.sleep(0.5)
+        self.assertIsNone(self.other.poll())
+
+    def test_start_over_a_dead_worker_whose_pid_was_reused_leaves_the_other_process_alone(self):
+        self.reuse_pid()
+        self.start("api", "again")
+        self.assertIsNone(self.other.poll())
+
+
+class OwnershipTest(WorkerCase):
+    def test_stop_takes_the_worker_out_of_its_focus_unless_keep_and_resume_puts_it_back(self):
+        sid = self.start()[2]
+        out = self.worker("stop", "--name", "api", "--keep")
+        self.assertEqual([w["id"] for w in self.record(self.fid)["workers"]], ["cli_" + sid])
+        self.assertNotIn("REMOVED", out)
+        self.start("api", "back", "--resume", sid)
+        out = self.worker("stop", "--name", "api")
+        self.assertIn(f"REMOVED\tcli_{sid}\t{self.fid}", out)
+        record = self.record(self.fid)
+        self.assertEqual(record["workers"], [])
+        self.assertEqual([w["id"] for w in record["past_work"]], ["cli_" + sid])
+        self.start("api", "back again", "--resume", sid)
+        self.assertEqual([w["id"] for w in self.record(self.fid)["workers"]], ["cli_" + sid])
+
+    def age_worker(self, name, days):
+        for root, _, names in os.walk(self.path("workers", name)):
+            for n in names:
+                os.utime(os.path.join(root, n), (time.time() - days * 86400,) * 2)
+
+    def test_an_ended_worker_idle_for_a_week_is_retired_by_prune_and_join_a_fresh_one_is_not(self):
+        old = self.start("old")[2]
+        new = self.start("new")[2]
+        self.worker("stop", "--name", "old", "--keep")
+        self.worker("stop", "--name", "new", "--keep")
+        self.age_worker("old", 8)
+        self.age_worker("new", 2)
+        sessions = os.path.join(self._tmp.name, "sessions.json")
+        with open(sessions, "w") as f:
+            f.write("[]")
+        out = self.focus("prune", "--sessions", sessions, me=A)
+        self.assertEqual([l.split("\t")[1:] for l in out.splitlines() if l.startswith("PRUNED")], [["cli_" + old, "old"]])
+        self.assertEqual([w["id"] for w in self.record(self.fid)["workers"]], ["cli_" + new])
+
+    def test_a_running_worker_is_never_retired_however_old_its_files_are(self):
+        sid = self.start("live")[2]
+        self.age_worker("live", 30)
+        self.focus("join", "--title", "x", me="local_zzzz9999-0000-0000-0000-000000000000", ok=True)
+        self.assertEqual([w["id"] for w in self.record(self.fid)["workers"]], ["cli_" + sid])
+
+    def test_the_plain_cli_prunes_without_a_session_list(self):
+        out = self.focus("join", "--title", "plain", "--new", me=None, cli="cli-bbbb")
+        fid = next(l.split("\t")[1] for l in out.splitlines() if l.startswith("CREATED"))
+        self.focus("own", "--worker", "cli_old1", "--name", "old", me=None, cli="cli-bbbb")
+        self.write(json.dumps({"name": "old", "backend": "headless", "session_id": "old1", "stopped": True, "pid": 999999}),
+                   "workers", "old", "meta.json")
+        self.age_worker("old", 8)
+        self.assertIn("PRUNED\tcli_old1", self.focus("prune", me=None, cli="cli-bbbb"))
+        self.assertEqual(self.record(fid)["workers"], [])
+
+
 class AttachTest(WorkerCase):
     def attach(self, *extra, ok=True):
         return self.worker("attach", "--name", "api", *extra, ok=ok)
@@ -274,7 +373,7 @@ class AttachTest(WorkerCase):
         self.worker("wait", "--name", "api")
         master, slave = pty.openpty()
         env = {"PATH": os.environ["PATH"], "HOME": self._tmp.name, "BRIDGE_REGISTRY": self.registry,
-               "CLAUDE_CODE_SESSION_ID": "cli-x", "BRIDGE_CLAUDE": "/bin/sh -c 'pwd; echo EXEC \"$@\"' sh"}
+               "CLAUDE_CODE_SESSION_ID": "cli-x", "CLAUDE_CODE_HOST_SESSION_ID": A, "BRIDGE_CLAUDE": "/bin/sh -c 'pwd; echo EXEC \"$@\"' sh"}
         r = subprocess.run([sys.executable, "-I", os.path.join(SKILL, "worker.py"), "attach", "--name", "api", "--notes",
                             self.notes], stdin=slave, stdout=slave, env=env, timeout=30)
         shown = os.read(master, 65536).decode()  # before the slave closes: a closed pty drops what is unread

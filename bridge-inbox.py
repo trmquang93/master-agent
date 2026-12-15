@@ -188,6 +188,12 @@ SECRETS = [
     (re.compile(r"(?i)((?<![a-z0-9])\w*(?:pass(?:word|wd)?|pwd|token|secret|api[_-]?key|access[_-]?key|credentials?)"
                 r"\w*)(\s*[:=]\s*|\s+is\s+)\S+"), r"\1\2[redacted]"),
     (re.compile(r"(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1\2[redacted]"),
+    # an HTTP auth header whatever its scheme (curl -H "Authorization: Token abc"), and a flag that names a
+    # secret with its value after a space (--token abc, --password abc)
+    (re.compile(r"(?i)(\bauthorization\s*[:=]\s*)(?:(?:bearer|basic|token|digest)\s+)?[^\s\"']+"), r"\1[redacted]"),
+    (re.compile(r"(?i)(--?[\w-]*(?:token|secret|pass(?:word|wd)?|api[_-]?key|auth)[\w-]*)(\s+)(?!-)[^\s\"']+"),
+     r"\1\2[redacted]"),
+    (re.compile(r"(?i)((?:\s|^)(?:-u|--user))(\s+)[^\s:]+:[^\s\"']+"), r"\1\2[redacted]"),
     (re.compile(r"(://[^:/@\s]+:)[^@\s]+@"), r"\1[redacted]@"),  # user:password@host in a URL
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"), "[redacted]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), "[redacted]"),
@@ -288,17 +294,61 @@ def local_time(stamp):
         return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
-def sent_by_tool(notes, worker):
-    """Hashes of the messages `worker.py` typed into this worker's pane (workers/<name>/sent.jsonl): the
-    transcript marks them `human`, but they are the master's words, not the user's."""
-    name = (worker or {}).get("name") or ""
-    if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", name):
-        return set()
+SENT_WINDOW_S = 600  # a typed message shows in the transcript within this long of the ledger entry
+SENT_EARLY_S = 120  # clock slack: the transcript stamp may come a little before the ledger's
+SENT_KEEP_S = 24 * 3600  # an entry nobody matched is dropped after this long
+SENT_MAX = 200  # and the file keeps at most this many entries
+
+
+def stamp_epoch(stamp):
+    """Seconds since the epoch of an ISO stamp (a transcript's), or None."""
     try:
-        with open(os.path.join(notes, "workers", name, "sent.jsonl"), encoding="utf-8") as f:
-            return {json.loads(line).get("h") for line in f if line.strip().startswith("{")}
-    except (OSError, ValueError, AttributeError):
-        return set()
+        return datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def drop_echoes(notes, worker, found):
+    """The messages of `found` ((key, timestamp, text)) that the user typed: those `worker.py` typed into the
+    pane (workers/<name>/sent.jsonl, hash and time) are the master's own words, not the user's. Each ledger
+    entry covers one message, once, and only within SENT_WINDOW_S of its time: a later `ok` the user types
+    after the master sent `ok` still arrives. Entries without a time (older ledgers) match once at any time.
+    The file is rewritten without the used and the expired entries, and capped at SENT_MAX."""
+    name = (worker or {}).get("name") or ""
+    path = os.path.join(notes, "workers", name, "sent.jsonl")
+    if not found or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", name) or not os.path.exists(path):
+        return found
+    try:
+        with common.locked(path + ".lock"):
+            with open(path, encoding="utf-8") as f:
+                entries = []
+                for line in f:
+                    try:
+                        entry = json.loads(line) if line.strip().startswith("{") else None
+                    except ValueError:
+                        entry = None
+                    if isinstance(entry, dict) and isinstance(entry.get("h"), str):
+                        entries.append(entry)
+            kept, now = list(entries), time.time()
+            typed = []
+            for key, ts, text in found:
+                when, h = stamp_epoch(ts) or now, common.echo_hash(text)
+                match = next((e for e in kept if e["h"] == h and (not isinstance(e.get("t"), (int, float))
+                                                                  or -SENT_EARLY_S <= when - e["t"] <= SENT_WINDOW_S)), None)
+                if match:
+                    kept.remove(match)  # used: the master's message
+                else:
+                    typed.append((key, ts, text))
+            kept = [e for e in kept if not isinstance(e.get("t"), (int, float)) or now - e["t"] < SENT_KEEP_S][-SENT_MAX:]
+            if kept != entries:
+                tmp = f"{path}.{os.getpid()}.tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.writelines(json.dumps(e) + "\n" for e in kept)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, path)
+            return typed
+    except (OSError, ValueError, AttributeError, common.BridgeError):
+        return found
 
 
 def user_messages(notes, fid, worker, event, transcript):
@@ -317,8 +367,7 @@ def user_messages(notes, fid, worker, event, transcript):
         if cursor is not None:
             break
     found, cursor = typed_messages(transcript, cursor if isinstance(cursor, dict) else {})
-    sent = sent_by_tool(notes, worker)
-    found = [f for f in found if common.echo_hash(f[2]) not in sent]  # `worker.py send` and the brief, typed by the tool
+    found = drop_echoes(notes, worker, found)  # `worker.py send` and the brief, typed by the tool
     name = (worker or {}).get("name") or os.path.basename(str(event["cwd"]).rstrip("/"))
     base = {"type": "user_msg", "host": event["host"], "session": event["session"], "cwd": event["cwd"],
             "name": name}
@@ -454,7 +503,7 @@ def print_events(chunk):
     for event in stopped.values():
         out("UNOWNED" if event.get("type") == "unowned" else "STOPPED",
             os.path.basename(str(event.get("cwd", "?")).rstrip("/")), event.get("host", ""),
-            event.get("ts", ""), event.get("text", ""))
+            event.get("ts", ""), redact(event.get("text", "")))
     return typed
 
 

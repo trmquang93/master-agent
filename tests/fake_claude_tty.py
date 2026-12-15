@@ -42,7 +42,7 @@ while True:
                     log.write(json.dumps({"text": text}) + "\n")
                 if text.strip() == "/exit":
                     sys.exit(0)
-                show("\x1b[2J\x1b[HWorking...\nesc to interrupt\n")
+                show("\x1b[2J\x1b[H✻ Working… (3s · esc to interrupt)\n")
                 time.sleep(float(os.environ.get("FAKE_TTY_WORK_S", "1")))
                 show("\x1b[2J\x1b[Hanswered %d lines\n❯ " % (text.count("\n") + 1))
             else:  # tmux sends a pasted newline as CR; the TUI shows it as a line break

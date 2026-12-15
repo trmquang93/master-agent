@@ -489,6 +489,7 @@ def main(argv):
         records = focus.load_all(notes)
         mine = focus.my_focus(records, me)
         focus.touch(mine, me)  # a sweep is a heartbeat
+        focus.retire_stale_cli(notes, mine)  # silent housekeeping: ended CLI workers idle for 7 days leave the focus
         focus.save(notes, mine)
         # None: every live focus stopped watching, so whoever sweeps takes care of the rest.
         duty = focus.duty_focus(records) in (None, mine["id"])

@@ -1,9 +1,12 @@
 """Shared by worker.py and its two backends (worker_headless.py, worker_tmux.py): output lines, the worker's
-folder and meta.json, condensed event rendering, the ledger of messages the tool typed. Not a CLI."""
+folder and meta.json, condensed event rendering, the ledger of messages the tool typed, the text rules every
+message obeys (clean_text, guard_text) and the one redaction every printed worker text goes through. Not a CLI."""
+import importlib.util
 import json
 import os
 import re
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.dont_write_bytecode = True  # keep the skill folder clean
@@ -19,6 +22,46 @@ def out(*fields):
 
 def one_line(text):
     return str(text).replace("\r", "").replace("\n", "\\n").replace("\t", " ")
+
+
+_inbox = []
+
+
+def redact(text):
+    """The one redaction of worker text (screen, transcript, results): bridge-inbox.py's, which the USER_MSG
+    and STOPPED lines use too."""
+    if not _inbox:
+        spec = importlib.util.spec_from_file_location(
+            "bridge_inbox", os.path.join(os.path.dirname(os.path.realpath(__file__)), "bridge-inbox.py"))
+        _inbox.append(importlib.util.module_from_spec(spec))
+        spec.loader.exec_module(_inbox[0])
+    return _inbox[0].redact(str(text))
+
+
+# -- what may be typed into a worker ------------------------------------------
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b.", re.S)
+CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def clean_text(text):
+    """Every message and brief goes through this before it is hashed and typed: tmux's paste rewrites an ESC or
+    other control character as the literal `^[` / `^C`, so the pane would show (and the transcript hold) other
+    text than the ledger hash. Colour codes and other escape sequences are removed, any other control
+    character is dropped, CR and CRLF become a newline; newline and tab stay."""
+    text = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    return CONTROL.sub("", ANSI.sub("", text))
+
+
+def guard_text(text, raw=False, brief=False):
+    """A text whose first non-blank character is `/` or `!` would run a slash command or a shell line when it
+    is typed into a pane (one line or many: `/compact\\nmore`, a brief that starts with a path). A message is
+    refused unless `raw`; a brief gets a harmless first line, `Brief:`, so the text itself stays whole."""
+    if raw or text.lstrip()[:1] not in ("/", "!"):
+        return text
+    if brief:
+        return "Brief:\n" + text
+    raise common.BridgeError("a message starting with / or ! would run a slash command or a shell line in the pane; "
+                             "--raw sends it as it is")
 
 
 # -- state ------------------------------------------------------------------
@@ -49,9 +92,11 @@ def update_meta(d, **fields):
 
 
 def record_sent(d, text):
-    """Ledger of what the tool typed into the worker (hashes only): the inbox hook must not return it as USER_MSG."""
+    """Ledger of what the tool typed into the worker (hashes and the time only): the inbox hook must not return
+    it as USER_MSG. One entry covers one message: the hook consumes it when it matches, within a few minutes
+    of the time here (bridge-inbox.py drop_echoes)."""
     path = os.path.join(d, "sent.jsonl")
-    common.append_line(path, {"h": common.echo_hash(text)})
+    common.append_line(path, {"h": common.echo_hash(text), "t": round(time.time(), 3)})
     os.chmod(path, 0o600)
 
 
@@ -66,15 +111,15 @@ def result_text(event):
 
 
 def result_line(name, event):
-    return ["RESULT", name, "true" if event.get("is_error") else "false", one_line(result_text(event))]
+    return ["RESULT", name, "true" if event.get("is_error") else "false", one_line(redact(result_text(event)))]
 
 
 def summary(block):
     inp = block.get("input") or {}
     for key in ("command", "file_path", "path", "pattern", "url", "description", "prompt"):
         if isinstance(inp.get(key), str):
-            return one_line(inp[key])[:160]
-    return one_line(json.dumps(inp, ensure_ascii=False))[:160]
+            return one_line(redact(inp[key]))[:160]  # redacted whole, then cut: the cut never hides a secret
+    return one_line(redact(json.dumps(inp, ensure_ascii=False)))[:160]
 
 
 def render(name, events):
@@ -90,7 +135,7 @@ def render(name, events):
                 if not isinstance(block, dict):
                     continue
                 if block.get("type") == "text" and block.get("text", "").strip():
-                    text = block["text"].strip()
+                    text = redact(block["text"].strip())
                     out("TEXT", name, one_line(text[:1500]) + ("..." if len(text) > 1500 else ""))
                 elif block.get("type") == "tool_use":
                     out("TOOL", name, block.get("name", "?"), summary(block))

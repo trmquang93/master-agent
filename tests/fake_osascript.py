@@ -12,7 +12,7 @@ with open(os.environ["FAKE_OSA_LOG"], "a") as log:
 if os.environ.get("FAKE_OSA_MODE") == "denied":
     sys.stderr.write("execution error: Not authorized to send Apple events to iTerm. (-1743)\n")
     sys.exit(1)
-state_path, session = os.environ.get("FAKE_TMUX_STATE"), re.search(r"attach -t (\S+?)\\?\"", script)
+state_path, session = os.environ.get("FAKE_TMUX_STATE"), re.search(r"attach -t =?(\S+?)\\?\"", script)
 if state_path and session:
     with open(state_path) as f:
         state = json.load(f)

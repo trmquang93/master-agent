@@ -23,6 +23,26 @@ SCRUB_ENV = ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDECOD
              "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_MESSAGING_SOCKET",
              "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_EXECPATH", "CLAUDE_PID", "AI_AGENT",
              "CLAUDE_CODE_CHILD_NOTES_DIR")
+# The scrub is by prefix, not a denylist: every CLAUDE* and BRIDGE_* variable of the master is dropped from a
+# worker's environment except these (which of them a new claude needs: where its config lives, which provider
+# and login it uses; the two paths a test redirects the hooks with).
+KEEP_ENV = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+            "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH", "CLAUDE_CODE_OAUTH_TOKEN",
+            "BRIDGE_REGISTRY", "BRIDGE_SETTINGS")
+
+
+def scrubbed(name):
+    """True when the variable must not reach a worker."""
+    if name in SCRUB_ENV:
+        return True
+    return name.startswith(("CLAUDE", "BRIDGE_")) and name not in KEEP_ENV
+
+
+def worker_env(environ=None):
+    """The environment of a worker (or of the tmux server that hosts them): the master's minus its identity."""
+    return {k: v for k, v in (os.environ if environ is None else environ).items() if not scrubbed(k)}
+
+
 PASTED_TAG = re.compile(r"</?pasted_content[^>]*>")
 
 
