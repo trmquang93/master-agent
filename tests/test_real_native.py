@@ -3,7 +3,8 @@ haiku workers (a few cents). Needs a logged-in `claude` (the real HOME / CLAUDE_
 tmux. Nothing else of yours is touched: the tmux server is private (`bridge-native-smoke-<pid>`, killed afterwards, never
 the `bridge` one), the registry, settings and notes are temp files, no hooks are installed, no iTerm is opened. Two traces
 remain outside the temp folder, both removed afterwards except the first: claude's trust entry for the throwaway folder
-/private/tmp/bridge-native-smoke-cwd (a fixed folder, so the entry is made once), and a fake master transcript
+/private/tmp/bridge-native-smoke-cwd (a fixed folder, so the entry is made once), the entry claude adds for the untrusted
+folder /private/tmp/bridge-native-smoke-untrusted (`hasTrustDialogAccepted: false`, harmless; the folder is removed), and a fake master transcript
 `<config>/projects/-bridge-native-smoke-master/` (the master's permission mode is read from a transcript).
 
 The master here is a fake `bypassPermissions` session; SendMessage is not callable from Python, so the one peer message a
@@ -26,6 +27,7 @@ from helpers import A, SKILL, lines
 TMUX = next((p for p in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", shutil.which("tmux")) if p and os.access(p, os.X_OK)), None)
 CLAUDE = shutil.which("claude")
 CWD = "/private/tmp/bridge-native-smoke-cwd"
+UNTRUSTED = "/private/tmp/bridge-native-smoke-untrusted"  # never trusted: `start` there must stop at the trust dialog
 MASTER = "cli-native-smoke-master"
 PROMPTING = ("plan", "acceptEdits", "default", "dontAsk", "auto", "manual")  # manual is written as `default` in transcripts
 
@@ -40,8 +42,10 @@ class RealNativeTest(unittest.TestCase):
         cls.config = os.path.realpath(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"))
         cls.master_dir = os.path.join(cls.config, "projects", "-bridge-native-smoke-master")
         # the whole environment (the login needs USER, TMPDIR ... for the keychain), minus the real master's session variables
-        cls.env = {k: v for k, v in os.environ.items() if not k.startswith(("BRIDGE_", "CLAUDE_CODE_", "CLAUDECODE"))
-                   or k in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY")}
+        # TMUX and TMUX_PANE too: run from inside a master's tmux, the tool would put the workers in THAT tmux, not the throwaway one
+        cls.env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")
+                   and (not k.startswith(("BRIDGE_", "CLAUDE_CODE_", "CLAUDECODE"))
+                        or k in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"))}
         cls.env.update({"BRIDGE_REGISTRY": os.path.join(cls.tmp, "bridges.json"),
                         "BRIDGE_SETTINGS": os.path.join(cls.tmp, "settings.json"), "BRIDGE_TMUX": TMUX, "BRIDGE_TMUX_SOCKET": cls.socket,
                         "CLAUDE_CODE_HOST_SESSION_ID": A, "CLAUDE_CODE_SESSION_ID": MASTER,
@@ -73,6 +77,7 @@ class RealNativeTest(unittest.TestCase):
             if os.path.exists(path):
                 os.unlink(path)  # kill-server leaves the socket file behind
         shutil.rmtree(cls.master_dir, ignore_errors=True)
+        shutil.rmtree(UNTRUSTED, ignore_errors=True)
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     # -- helpers ---------------------------------------------------------------
@@ -235,6 +240,31 @@ class RealNativeTest(unittest.TestCase):
         self.assertRegex(self.pane(name), r"❯ 1\. Yes")  # a permission prompt is numbered, the held dialog is not
         self.assertEqual([l for l in lines(self.worker("target", "--name", name, ok=None), "NEEDS_USER") if l[2] == "held"], [])
         self.keys(name, "Escape")
+
+    def test_start_in_an_untrusted_folder_stops_at_the_trust_dialog_and_types_nothing(self):
+        # Regression: the real dialog is unnumbered (`❯ No, exit`); start took it for the prompt, pasted the brief and Enter,
+        # which picks `No, exit`: the pane died with status 1.
+        shutil.rmtree(UNTRUSTED, ignore_errors=True)
+        os.makedirs(os.path.join(UNTRUSTED, ".claude"))
+        with open(os.path.join(UNTRUSTED, "CLAUDE.md"), "w") as f:
+            f.write("# Untrusted smoke folder\n")
+        with open(os.path.join(UNTRUSTED, ".claude", "settings.json"), "w") as f:
+            f.write("{}\n")
+        subprocess.run(["git", "-C", UNTRUSTED, "init", "-q", "-b", "main"], capture_output=True)
+        out = self.worker("start", "--name", "smk-trust", "--cwd", UNTRUSTED, "--brief", "-", "--backend", "native", "--model", "haiku",
+                          "--viewer", "none", stdin="Reply with exactly the word READY and nothing else.")
+        self.started.append("smk-trust")
+        line, = lines(out, "NEEDS_USER")
+        self.assertEqual(line[1:3], ["smk-trust", "trust"], out)
+        self.assertIn("send --name smk-trust --buffered", line[3])
+        time.sleep(3)
+        screen = self.pane("smk-trust")  # still the dialog, on `No, exit`, the brief nowhere in it, the pane alive
+        self.assertRegex(screen, r"❯ No, exit")
+        self.assertNotIn("READY", screen)
+        status = self.worker("status", "--name", "smk-trust")
+        self.assertIn("CLI_WORKER\tsmk-trust\tdialog", status)
+        self.assertIn("NEEDS_USER\tsmk-trust\ttrust", status)
+        self.assertIn("shows a dialog", self.worker("send", "--name", "smk-trust", "--pane", "--text", "x", ok=False))
 
     def test_resume_refuses_a_typed_draft_and_background_work(self):
         name = self.bypass()

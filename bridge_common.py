@@ -316,7 +316,7 @@ DO = {
     "RESULT": "a CLI worker finished a turn: read it (\\n is a newline), then answer it with worker.py send, or relay "
               "a question to the user",
     "NEEDS_USER": "tell the user once what the line says, with the fix on it; never answer for them. A worker's pane "
-                  "waits on a dialog (folder trust: worker.py viewer, then worker.py send --name <n> --buffered if a "
+                  "waits on a dialog (`trust` = folder trust: worker.py viewer, then worker.py send --name <n> --buffered if a "
                   "brief is held), `held` (another session's message behind a dialog), or its own `permission` prompt. "
                   "Native `mode-mismatch` or `mode-unknown`: SendMessage would be held, so none is sent; run the fix "
                   "on the line only on the user's word, `send --pane` likewise. Also: a GitLab login, token or "

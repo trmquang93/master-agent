@@ -76,8 +76,12 @@ BUSY_MARK = "esc to interrupt"
 DIALOG_TITLES = re.compile(r"(?:Quick safety check:\s*)?(?:Is this a project you created or one you trust|Do you trust the files"
                            r"|WARNING: Claude Code running in Bypass Permissions mode|Bypass Permissions mode"
                            r"|Another Claude session sent a message)", re.I)
-CURSOR_OPTION = re.compile(r"[❯>]\s*\d+\.\s+\S")  # the selected row of a numbered list
-LIST_OR_FOOTER = re.compile(r"(?:[❯>]\s*)?\d+\.\s+.*|(?:Enter|Esc|Press|Use|Tab|↑|↓).*", re.I)
+# The folder-trust dialog of the real CLI (2.1.347) is NOT numbered: `❯ No, exit` / `  Yes, I trust this folder` (older
+# versions numbered them); the cursor starts on "No, exit", so an Enter typed into it ends the pane.
+TRUST_OPTION = r"(?:No, exit|Yes, I trust this folder)"
+TRUST_TITLES = re.compile(r"(?:Quick safety check:\s*)?(?:Is this a project you created or one you trust|Do you trust the files)", re.I)
+CURSOR_OPTION = re.compile(r"[❯>]\s*(?:\d+\.\s+\S|" + TRUST_OPTION + ")")  # the selected row of a list
+LIST_OR_FOOTER = re.compile(r"(?:[❯>]\s*)?(?:\d+\.\s+.*|" + TRUST_OPTION + r")|(?:Enter|Esc|Press|Use|Tab|↑|↓).*", re.I)
 STATUS_LINES = 6  # the live part of the screen: the status line sits above the 3-line input box and a hint line
 PROMPT = "❯"  # the input box
 NOFILE_S = float(os.environ.get("BRIDGE_TMUX_NOFILE_S", "30"))  # no transcript this long: `wait` reads the screen
@@ -202,10 +206,10 @@ def file_age(path):
         return 1e9
 
 
-def dialog_shown(text):
-    """A dialog the tool never answers is on screen: its title starts a line in the live bottom region, the
-    cursor is on a numbered option under it, and nothing but options and a footer line follows. The same words
-    in a worker's output (source, a PR, a quoted list) are followed by more output or the input box."""
+def dialog_title(text):
+    """The title line of a dialog the tool never answers that is on screen, else "": it starts a line in the live
+    bottom region, the cursor is on an option under it, and nothing but options and a footer line follows. The same
+    words in a worker's output (source, a PR, a quoted list) are followed by more output or the input box."""
     tail = [l.strip().strip("│| ").strip() for l in tail_of(text, 16)]
     for i, line in enumerate(tail):
         if not DIALOG_TITLES.match(line):
@@ -213,8 +217,27 @@ def dialog_shown(text):
         rest = tail[i + 1:]
         cursor = next((j for j, l in enumerate(rest) if CURSOR_OPTION.match(l)), None)
         if cursor is not None and all(LIST_OR_FOOTER.fullmatch(l) or not l for l in rest[cursor + 1:]):
-            return True
-    return False
+            return line
+    return ""
+
+
+def dialog_shown(text):
+    return bool(dialog_title(text))
+
+
+def trust_shown(text):
+    """The dialog is the folder-trust question (first claude in a folder): its first option is `No, exit`."""
+    return bool(TRUST_TITLES.match(dialog_title(text)))
+
+
+def needs_dialog(name, pane, buffered):
+    """The NEEDS_USER line of a pane that showed a dialog: `trust` (with the one step) or the generic `dialog`."""
+    if trust_shown(capture(pane)):
+        out("NEEDS_USER", name, "trust", f"open the pane and answer the folder-trust question once (the cursor starts on "
+            f"`No, exit`: pick Yes); then " + (f"`worker.py send --name {name} --buffered` types the brief"
+            if buffered else "send the brief again") + f" (if the pane ended: `worker.py resume --name {name}`)")
+    else:
+        out("NEEDS_USER", name, "dialog")
 
 
 def busy_shown(text):
@@ -828,7 +851,10 @@ def start(a, notes, d, old, brief, register, session, extra=None):
     if ready != "ready":
         tmux("load-buffer", "-b", "brief-" + a.name, "-", stdin=brief)  # server memory only, never a file
         update_meta(d, buffered=True)
-        out("NEEDS_USER", a.name, "dialog" if ready == "dialog" else "prompt-not-ready")
+        if ready == "dialog":
+            needs_dialog(a.name, meta["pane"], True)  # never typed into: the brief only waits in the server's memory
+        else:
+            out("NEEDS_USER", a.name, "prompt-not-ready")
         return
     tmux("load-buffer", "-b", "brief-" + a.name, "-", stdin=brief)
     submit(meta, d, "brief-" + a.name)
@@ -983,7 +1009,7 @@ def status(a, d, meta):
     if state in ("dead", "gone"):
         out("PANE_GONE", a.name, state)
     elif state == "dialog":
-        out("NEEDS_USER", a.name, "dialog")
+        needs_dialog(a.name, meta["pane"], meta.get("buffered"))
 
 
 def stop(a, d, meta):
@@ -1017,7 +1043,10 @@ def resume(a, notes, d, meta, session, brief, register):
         record_sent(d, brief)
         ready = wait_ready(pane)
         if ready != "ready":
-            out("NEEDS_USER", a.name, "dialog" if ready == "dialog" else "prompt-not-ready")
+            if ready == "dialog":
+                needs_dialog(a.name, pane, False)
+            else:
+                out("NEEDS_USER", a.name, "prompt-not-ready")
             return
         type_text(meta, d, brief)
 

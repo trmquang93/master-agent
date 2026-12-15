@@ -14,7 +14,7 @@ import unittest
 from helpers import A, B, SKILL, lines
 
 import bridge_common  # noqa: E402 (helpers puts the skill folder on sys.path)
-from test_worker_tmux import BUSY, FAKE_TMUX, IDLE, PY, TRUST, TmuxCase
+from test_worker_tmux import BUSY, FAKE_TMUX, IDLE, PY, TRUST, TRUST_REAL, TmuxCase
 
 FAKE_CLAUDE = f"{PY} {shlex.quote(os.path.join(SKILL, 'tests', 'fake_claude.py'))}"
 # The held-message dialog as claude 2.1.347 draws it (captured from a real worker; its options are not numbered), with
@@ -144,12 +144,17 @@ class StartTest(NativeCase):
         self.assert_target(self.target())
 
     def test_a_trust_dialog_keeps_the_brief_and_start_does_not_wait_for_a_row(self):
-        self.edit(initial_screen=TRUST)
-        self.rows(self.pane_row())
-        out = self.native("api")
-        self.assertIn("NEEDS_USER\tapi\tdialog", out)
-        self.assertEqual(lines(out, "TARGET"), [])
-        self.assertIn("brief waits", out)
+        for screen in (TRUST_REAL, TRUST):
+            with self.subTest(screen=screen[:20]):
+                self.edit(initial_screen=screen, log=[], buffers={})
+                self.rows(self.pane_row())
+                out = self.native("api")
+                self.assertEqual(lines(out, "NEEDS_USER")[0][1:3], ["api", "trust"])
+                self.assertEqual(lines(out, "TARGET"), [])
+                self.assertIn("brief waits", out)
+                self.assertEqual(self.calls("send-keys"), [])
+                self.assertEqual(self.calls("paste-buffer"), [])
+                self.worker("stop", "--name", "api")
 
     def test_native_needs_tmux(self):
         out = self.native("api", ok=False, env={"BRIDGE_TMUX": "/nonexistent/tmux"})
@@ -302,7 +307,7 @@ class ModeTest(NativeCase):
     def test_resume_with_a_new_mode_refuses_a_dialog_a_draft_or_background_work_unless_forced(self):
         self.rows(self.pane_row())
         self.native("api", "--permission-mode", "plan")
-        for screen, word in ((TRUST, "dialog"), (HELD, "dialog"), ("done\n❯ half typed", "typed draft"),
+        for screen, word in ((TRUST, "dialog"), (TRUST_REAL, "dialog"), (HELD, "dialog"), ("done\n❯ half typed", "typed draft"),
                              ("done\n❯ \n  ⏵⏵ plan mode on (shift+tab to cycle) · 1 shell", "background work")):
             with self.subTest(word=word, screen=screen[:12]):
                 self.set_screen(screen)

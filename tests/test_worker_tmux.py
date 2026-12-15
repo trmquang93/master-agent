@@ -21,7 +21,10 @@ FAKE_OSA = f"{PY} {shlex.quote(os.path.join(SKILL, 'tests', 'fake_osascript.py')
 FAKE_PS = f"{PY} {shlex.quote(os.path.join(SKILL, 'tests', 'fake_ps.py'))}"
 BUSY = "✻ Working… (3s · esc to interrupt)\n"
 IDLE = "done\n❯ "
-TRUST = "Is this a project you created or one you trust?\n❯ 1. Yes, I trust this folder\n  2. No, exit"
+TRUST = "Is this a project you created or one you trust?\n❯ 1. Yes, I trust this folder\n  2. No, exit"  # the numbered form (older CLI)
+# The folder-trust dialog as claude 2.1.347 draws it (captured from a real pane, 200 columns): unnumbered, the cursor
+# starts on `No, exit`, so an Enter typed into it ends the pane with status 1.
+TRUST_REAL = "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n Accessing workspace:\n\n /private/tmp/bridge-trust-probe2\n\n Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this\n folder first.\n\n Claude Code'll be able to read, edit, and execute files here.\n\n Trusting this folder loads .claude/settings.json.\n Files here can run code and change settings without asking. Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel"
 
 
 class TmuxCase(ProjectCase):
@@ -172,20 +175,32 @@ class StartTest(TmuxCase):
         self.assertNotEqual(self.start("api", "fresh")[2], "")
         self.assertEqual(len(self.state()["panes"]), 1)
 
-    def test_a_trust_dialog_is_never_answered_and_the_brief_waits_in_tmux(self):
-        self.edit(initial_screen=TRUST)
+    def check_trust_start(self, screen):
+        self.edit(initial_screen=screen)
         out = self.worker("start", "--name", "api", "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="B")
-        self.assertEqual(lines(out, "NEEDS_USER")[0][1:], ["api", "dialog"])
+        line = lines(out, "NEEDS_USER")[0]
+        self.assertEqual(line[1:3], ["api", "trust"])
+        self.assertIn("send --name api --buffered", line[3])  # the one-step hint
         self.assertIn("do NEEDS_USER:", out)
         state = self.state()
         self.assertEqual(state["panes"][0]["submitted"], [])
         self.assertEqual(self.calls("send-keys"), [])  # not even a key
+        self.assertEqual(self.calls("paste-buffer"), [])  # never pasted
         self.assertEqual(state["buffers"], {"brief-api": "B"})
-        self.assertIn("ERROR", self.worker("send", "--name", "api", "--text", "x", ok=False))
+        self.assertEqual(lines(self.worker("status"), "NEEDS_USER")[0][1:3], ["api", "trust"])
+        self.assertIn("--force", self.worker("send", "--name", "api", "--text", "x", ok=False))
         self.set_screen("❯ ")  # the user answered in the pane
         self.edit(submit_screen=BUSY)
         self.assertIn("SENT", self.worker("send", "--name", "api", "--buffered"))
         self.assertEqual(self.pane()["submitted"], ["B"])
+
+    def test_the_real_unnumbered_trust_dialog_is_never_answered_and_the_brief_waits_in_tmux(self):
+        # Regression: the real dialog is `❯ No, exit` / `Yes, I trust this folder`; start took it for a ready pane and
+        # pasted the brief + Enter, which picks `No, exit` and ends the pane with status 1.
+        self.check_trust_start(TRUST_REAL)
+
+    def test_the_numbered_trust_dialog_is_never_answered_and_the_brief_waits_in_tmux(self):
+        self.check_trust_start(TRUST)
 
     def test_tmux_missing_falls_back_to_headless_with_a_notice_and_an_explicit_tmux_is_an_error(self):
         env = {"BRIDGE_TMUX": "/nonexistent/tmux", "BRIDGE_CLAUDE": f"{PY} {os.path.join(SKILL, 'tests', 'fake_claude.py')}"}
@@ -831,8 +846,15 @@ class ScreenReadingTest(TmuxCase):
             self.set_screen(screen)
         self.assertEqual(self.pane()["submitted"][-1], "go on")
 
+    def test_the_unnumbered_trust_words_in_a_workers_output_are_not_a_dialog(self):
+        quoted = TRUST_REAL + "\n\nThat is the dialog text, quoted in a review.\n" + BOX
+        self.set_screen(quoted)
+        row = self.status()
+        self.assertEqual((row[2], row[7]), ("alive", "busy=no"))
+        self.assertIn("SENT", self.worker("send", "--name", "api", "--text", "go on"))
+
     def test_the_real_dialogs_and_the_real_status_line_are_still_found(self):
-        for screen in (TRUST, REAL_TRUST):
+        for screen in (TRUST, REAL_TRUST, TRUST_REAL):
             self.set_screen(screen)
             self.assertEqual(self.status()[2], "dialog", screen)
         self.set_screen(WORKING)
@@ -1149,12 +1171,12 @@ class MasterTest(TmuxCase):
         self.assertEqual(len(self.inbox(self.fid)), 1)
 
     def test_an_unusable_tmux_environment_falls_back_to_the_bridge_server_and_says_why(self):
-        for why, env in (("TMUX_PANE %7", {"TMUX_PANE": "%7"}),  # a pane the server does not have
+        for n, (why, env) in enumerate((("TMUX_PANE %7", {"TMUX_PANE": "%7"}),  # a pane the server does not have
                          ("own terminal", {"FAKE_PS_TTY": "ttys999"}),  # the pane is somebody else's
                          ("older than 3.3", {"FAKE_TMUX_VERSION": "3.2"}),
-                         ("not usable", {"TMUX": "relative/socket,1,0"})):
+                         ("not usable", {"TMUX": "relative/socket,1,0"}))):
             with self.subTest(why):
-                name = "w" + str(abs(hash(why)) % 1000)
+                name = f"fallback{n}"  # unique and stable (a hash of `why` can collide, and varies per run)
                 out = self.mstart(name, env=env)
                 self.assertIn("not using your tmux", out)
                 self.assertIn(why, out)
