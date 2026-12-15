@@ -256,6 +256,11 @@ DO = {
     "NOTES_LONG": "notes.md is long: memory.py lock, archive the stale parts, rewrite it short, unlock",
     "DUE": "the open item's time has come: do it, or move its date (items.py)",
     "STALE_ITEM": "the open item's session is archived: close it (items.py done) or reword it",
+    "RESULT": "a CLI worker finished a turn: read it (\\n is a newline), then answer it with worker.py send, or relay "
+              "a question to the user",
+    "ATTACH_CMD": "the worker is stopped and marked attached; give the user this command line to run in their own "
+                  "terminal. After they exit: worker.py read, then worker.py start --name <n> --resume --brief -",
+    "TIMEOUT": "no result yet: run worker.py wait again, or worker.py read to see what it does",
     "ERROR": "a script failed: read the line; if it repeats, tell the user",
     "PLAN_PENDING": "a planning session waits on the owner: the owner's answers go to that session (it rewrites the "
                     "plan); on the owner's ok run `plan.py approve <sid>`; never archive it before",

@@ -3,12 +3,13 @@ import ast
 import os
 import re
 import shlex
+import sys
 import unittest
 
 from helpers import A, B, SKILL, W1, ProjectCase
 
 SCRIPTS = ("bridge.py", "focus.py", "memory.py", "items.py", "bridge-inbox.py", "sweep.py", "reports.py",
-           "pending-start.py", "plan.py")
+           "pending-start.py", "plan.py", "worker.py")
 SPAN = re.compile(r"`(?:python3 -I \S*/)?((?:%s) [^`]*)`" % "|".join(map(re.escape, SCRIPTS)))
 
 with open(os.path.join(SKILL, "SKILL.md"), encoding="utf-8") as handle:
@@ -24,7 +25,7 @@ class SkillTextTest(ProjectCase):
     def argv(self, command, other):
         values = {"N": self.notes, "id": other, "sid": W1, "name": "job", "title": "t", "path": "apps/web",
                   "branch": "feat/x", "worktree": self.repo, "n": "7", "text": "words", "kind": "fact",
-                  "brief": "/tmp/brief.md", "link": "https://claude.ai/artifact/Ci3yFZd55tUkaCPq4svVUj", "file": "-", "a few words of the task": "web", "topic": "words"}
+                  "brief": "/tmp/brief.md", "link": "https://claude.ai/artifact/Ci3yFZd55tUkaCPq4svVUj", "file": "-", "a few words of the task": "web", "topic": "words", "repo": self.repo}
 
         def value(match):
             self.assertIn(match.group(1), values, f"unknown placeholder in: {command}")
@@ -34,9 +35,18 @@ class SkillTextTest(ProjectCase):
         command = command.replace("(or `fact`, `rule`)", "")
         return shlex.split(re.sub(r"<([A-Za-z ]+)>", value, command))
 
+    def kill_workers(self):
+        root = self.path("workers")
+        for name in os.listdir(root) if os.path.isdir(root) else []:
+            try:
+                os.killpg(self.data("workers", name, "meta.json")["pid"], 9)
+            except (OSError, KeyError):
+                pass
+
     def test_every_command_is_accepted_by_its_script(self):
         self.git_init()
         self.create("web", me=A)
+        self.addCleanup(self.kill_workers)
         other = self.create("ios", me=B)
         self.assertGreater(len(commands()), 12)
         for command in commands():
@@ -46,7 +56,8 @@ class SkillTextTest(ProjectCase):
                     args.append("--once")
                 if args[:2] == ["hooks", "install"]:
                     continue  # covered by test_hooks, needs a settings file
-                r = self.run_script(script, args, me=A, stdin="[]", cwd=self.repo)  # notes from the cwd
+                fake = {"BRIDGE_CLAUDE": f"{shlex.quote(sys.executable)} {shlex.quote(os.path.join(SKILL, 'tests', 'fake_claude.py'))}"}
+                r = self.run_script(script, args, me=A, stdin="[]", cwd=self.repo, extra_env=fake)  # notes from the cwd
                 self.assertNotRegex(r.stderr, r"(?i)usage:|Traceback")
 
     def test_the_whole_flow_is_covered(self):
@@ -56,6 +67,7 @@ class SkillTextTest(ProjectCase):
                        "memory.py add", "memory.py lock", "memory.py unlock", "items.py add", "items.py done",
                        "bridge-inbox.py watch", "pending-start.py owner", "pending-start.py add",
                        "pending-start.py agent-start", "pending-start.py agent-done", "pending-start.py done",
+                       "worker.py start", "worker.py wait", "worker.py send", "worker.py attach", "worker.py read",
                        "plan.py approve", "plan.py attach", "plan.py drop", "plan.py list"):
             self.assertIn(needed, found)
 

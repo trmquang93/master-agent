@@ -27,7 +27,7 @@ flowchart LR
 
 | Needs | Why |
 | --- | --- |
-| Claude desktop app (Code tab), or the plain CLI | The app gives session tools (`mcp__ccd_session__*`, `mcp__ccd_session_mgmt__*`, `mcp__ccd_pr__*`). In the CLI the master is `cli_<session id>` (new on every restart: `start` asks which focus to continue; attach with the user's word, `--force` inside the heartbeat window) and workers are background `Agent`s, owned by hand with `focus.py own`; `Agent` has no cwd option, so a worker's brief gives the absolute path of its repo and it runs `git -C <repo> worktree add` there |
+| Claude desktop app (Code tab), or the plain CLI | The app gives session tools (`mcp__ccd_session__*`, `mcp__ccd_session_mgmt__*`, `mcp__ccd_pr__*`). In the CLI the master is `cli_<session id>` (new on every restart: `start` asks which focus to continue; attach with the user's word, `--force` inside the heartbeat window) and a worker is a real `claude` process from `worker.py`, started in its project's folder (so that project's `CLAUDE.md` loads) and kept talking to through a pipe: `start`, `send`, `wait` (run in the background: its exit wakes the master with the worker's `RESULT`), `read [--follow]`, `status`, `stop`, and `attach` (hands an idle worker's session to you: it prints the `claude --resume` command to run in your terminal; `start --resume` takes it back). Permissions: `bypassPermissions` by default (`--permission-mode` overrides); `BRIDGE_CLAUDE` picks another claude binary. State: `<notes>/workers/<name>/`. Background `Agent`s stay for short read-only jobs (no cwd, so no project `CLAUDE.md`) |
 | `python3` (3.9+) | The helper scripts (stdlib only) |
 | `gh` CLI, signed in | PR, review and CI status in the sweep |
 | A git repository | The notes folder lives in `<repo>/.claude/session-bridge-notes/` |
@@ -93,6 +93,7 @@ Example project rule, a done-check for projects whose workers run in their own w
 | `focus/<id>/items.json`, `open-items.md` | open items; the `.md` is generated (`open-items.legacy.md` keeps a hand-written one) | `items.py`, hooks |
 | `focus/<id>/briefs/`, `agents/` | plans the master writes by hand (briefs go in the start prompt, never here); worker question files | master, workers |
 | `focus/<id>/plans.json` | per plan file or Claude Docs link (key `pending:<sid>` until `plan.py attach` gives the reported file or link; a link is kept as `https://claude.ai/artifact/<id>`): planning worker, state (`open`, `revising`, `approved`, `dropped`), sha256 at approval (a link: the approved `rev` of its first tab, and `rev_seen` at attach); approved and dropped entries kept 60 days. SessionStart and each prompt list the pending ones as `PLAN_PENDING` | `plan.py`, hooks |
+| `workers/<name>/` | CLI worker: `in` (fifo), `out.jsonl`, `err`, `pid`, `meta.json` (cwd, session id, model, read offsets, `attached`); all mode 0600 | `worker.py` |
 | `state/sessions.json` | session list cache (fresh 10 min) | PostToolUse hook |
 
 `bridge.py start` adds the folder to `.git/info/exclude` when git does not ignore it yet (no `.git` in the project: it says `EXCLUDE_SKIPPED` and writes nothing). A project without git still works: pass `--notes <project>/.claude/session-bridge-notes`, the only path form `start` creates.
