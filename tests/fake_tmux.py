@@ -2,7 +2,9 @@
 
 Use it as BRIDGE_TMUX="python3 fake_tmux.py". The state holds panes (id, session, window, screen, input typed so
 far, submitted messages, @options, dead flags), named buffers, attached clients, set hooks and a log of every call
-(argv and stdin) so a test can assert what was passed where. A test plays claude by editing a pane's `screen`:
+(argv and stdin) so a test can assert what was passed where. It also keeps each window's height and active pane,
+the session's current window (a new window or split without `-d` takes them over, as in tmux) and pane heights
+(a split halves the target; `select-layout even-vertical` stacks evenly), so a test can see what moved under the user. A test plays claude by editing a pane's `screen`:
 `initial_screen` is what a new pane shows, `submit_screen` (a busy status line by default; null: nothing
 happens) replaces the screen when Enter is pressed. FAKE_TMUX_WATCH (a file) is copied into the log entry of each paste-buffer. `;` as a separate argument chains commands, as tmux does.
 """
@@ -68,11 +70,13 @@ def pane_by(state, target):
     fail(f"can't find pane: {target}")
 
 
-def expand(fmt, pane=None, client=None):
+def expand(fmt, pane=None, client=None, state=None):
     def one(match):
         key = match.group(1)
         if pane is not None:
-            table = {"pane_id": pane["id"], "session_name": pane["session"], "window_id": pane["window"],
+            win = (state or {}).get("windows", {}).get(pane["window"], {})
+            table = {"pane_height": str(pane.get("height", 0)), "window_height": str(win.get("height", 0)),
+                     "pane_active": "1" if win.get("active") == pane["id"] else "0", "pane_id": pane["id"], "session_name": pane["session"], "window_id": pane["window"],
                      "pane_dead": "1" if pane["dead"] else "0", "pane_dead_status": str(pane["dead_status"]) if pane["dead"] else "",
                      "pane_title": pane["title"]}
             if key in table:
@@ -81,17 +85,29 @@ def expand(fmt, pane=None, client=None):
                 return pane["opts"].get(key, "")
         if client is not None and key == "client_control_mode":
             return "1" if client["control"] else "0"
+        if client is not None and key == "client_tty":
+            return client.get("tty", "")
         return ""
     return re.sub(r"#\{([^}]*)\}", one, fmt)
 
 
-def make_pane(state, session, window, cwd, command, name):
-    pane = {"id": f"%{state['n_pane']}", "session": session, "window": window, "cwd": cwd, "command": command,
+def make_pane(state, session, window, cwd, command, name, height=0):
+    pane = {"height": height, "id": f"%{state['n_pane']}", "session": session, "window": window, "cwd": cwd, "command": command,
             "name": name, "screen": state["initial_screen"], "input": "", "submitted": [], "opts": {}, "dead": False,
             "dead_status": 0, "title": ""}
     state["n_pane"] += 1
     state["panes"].append(pane)
+    win = state["windows"].setdefault(window, {"height": height, "active": pane["id"]})
+    win["active"] = win["active"] if len([p for p in state["panes"] if p["window"] == window]) > 1 else pane["id"]
     return pane
+
+
+def stack(state, window):
+    """select-layout even-vertical: the panes of the window one above the other, heights differing by at most 1."""
+    panes = [p for p in state["panes"] if p["window"] == window]
+    room = state["windows"][window]["height"] - (len(panes) - 1)
+    for i, pane in enumerate(panes):
+        pane["height"] = room // len(panes) + (1 if i < room % len(panes) else 0)
 
 
 def new_window_id(state):
@@ -127,21 +143,37 @@ def run(state, argv, stdin):
         command = rest[0] if rest else ""
         if cmd == "new-session":
             state["server"] = True
-            pane = make_pane(state, flags["-s"], new_window_id(state), flags.get("-c", ""), command, flags.get("-n"))
+            window = new_window_id(state)
+            pane = make_pane(state, flags["-s"], window, flags.get("-c", ""), command, flags.get("-n"), int(flags.get("-y", 24)))
+            state.setdefault("current", {})[flags["-s"]] = window
         elif cmd == "new-window":
-            pane = make_pane(state, session_of(flags["-t"]), new_window_id(state), flags.get("-c", ""), command, flags.get("-n"))
+            session = session_of(flags["-t"])
+            window = new_window_id(state)
+            height = next((state["windows"][p["window"]]["height"] for p in state["panes"] if p["session"] == session), 24)
+            pane = make_pane(state, session, window, flags.get("-c", ""), command, flags.get("-n"), height)
+            state["windows"][window]["height"] = height
+            if "-d" not in flags:
+                state.setdefault("current", {})[session] = window
         else:
-            target = next((p for p in state["panes"] if p["window"] == flags["-t"]), None)
+            target = next((p for p in state["panes"] if flags["-t"] in (p["window"], p["id"])), None)
             if not target:
                 fail(f"can't find window: {flags['-t']}")
-            pane = make_pane(state, target["session"], target["window"], flags.get("-c", ""), command, None)
+            win = state["windows"][target["window"]]
+            if flags["-t"] == target["window"]:
+                target = pane_by(state, win["active"])
+            new = (target["height"] - 1) // 2
+            target["height"] -= new + 1
+            pane = make_pane(state, target["session"], target["window"], flags.get("-c", ""), command, None, new)
+            if "-d" not in flags:
+                win["active"] = pane["id"]
         if "-P" in flags:
-            print(expand(flags.get("-F", "#{pane_id}"), pane))
+            print(expand(flags.get("-F", "#{pane_id}"), pane, state=state))
     elif cmd == "list-panes":
         flags, _ = opts(args, ("-F", "-t"))
         for pane in state["panes"]:
-            if "-a" in flags or pane["session"] == flags.get("-t"):
-                print(expand(flags.get("-F", "#{pane_id}"), pane))
+            target = flags.get("-t", "")
+            if "-a" in flags or target in (pane["session"], pane["window"]):
+                print(expand(flags.get("-F", "#{pane_id}"), pane, state=state))
     elif cmd == "list-clients":
         flags, _ = opts(args, ("-F", "-t"))
         for client in state["clients"]:
@@ -152,7 +184,18 @@ def run(state, argv, stdin):
         if "-T" in flags:
             pane_by(state, flags["-t"])["title"] = flags["-T"]
     elif cmd == "select-layout":
-        pass
+        flags, rest = opts(args, ("-t",))
+        if rest and rest[0] == "even-vertical":
+            stack(state, flags["-t"])
+    elif cmd == "has-session":
+        flags, _ = opts(args, ("-t",))
+        if not any(p["session"] == session_of(flags["-t"]) for p in state["panes"]):
+            fail(f"can't find session: {flags['-t']}")
+    elif cmd == "display-message":
+        flags, rest = opts(args, ("-t", "-F"))
+        session = session_of(flags["-t"])
+        window = state.get("current", {}).get(session)
+        print(expand(rest[0], pane_by(state, state["windows"][window]["active"]), state=state))
     elif cmd == "load-buffer":
         flags, rest = opts(args, ("-b",))
         state["buffers"][flags["-b"]] = stdin
@@ -184,8 +227,11 @@ def run(state, argv, stdin):
         pane = pane_by(state, flags["-t"])
         pane.update(dead=False, dead_status=0, command=rest[0] if rest else "", screen=state["initial_screen"])
     elif cmd == "detach-client":
-        flags, _ = opts(args, ("-s",))
-        state["clients"] = [c for c in state["clients"] if c["session"] != session_of(flags.get("-s", ""))]
+        flags, _ = opts(args, ("-s", "-t"))
+        if "-t" in flags:  # one client, by its tty
+            state["clients"] = [c for c in state["clients"] if c.get("tty") != flags["-t"]]
+        else:
+            state["clients"] = [c for c in state["clients"] if c["session"] != session_of(flags.get("-s", ""))]
     elif cmd == "kill-server":
         state.update(server=False, panes=[], clients=[])
     else:
