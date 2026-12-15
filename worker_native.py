@@ -18,11 +18,17 @@ a message would be held or blocked, `start`, `target`, `status`, the sweep and t
 NEEDS_USER <name> <reason> ... with the one-step fix, and `target` withholds `to=`:
   mode-mismatch master=<mode>/<class> worker=<mode>/<class> session=<agent_name>   resume --permission-mode <m>
   mode-unknown which=master|worker|master+worker reason=<no transcript|no record|unknown value> session=<agent_name>
-  held session=<agent_name> since=<s>s     the worker's pane shows "Another Claude session sent a message": the user
-                                           answers it in the pane (worker.py viewer)
+  held session=<agent_name> since=<s>s     the worker's pane shows "Another Claude session sent a message" (its title,
+                                           up to HELD_LINES above the options at the bottom): the user answers it in the
+                                           pane (worker.py viewer)
   permission session=<agent_name>          the worker waits on its own permission prompt (to= is still printed)
 `send --pane` (typed into the pane, any mode) stays the fallback. The class table CLASSES is the one place to
 correct a mode's class. Rows without `waitingFor` are tolerated.
+
+`resume --permission-mode M` compares M with the worker's CURRENT mode (its transcript, as `target` does), so the fix
+printed above runs after a shift+tab too; it restarts an idle pane, refuses a busy one or one with a dialog, and refuses
+one with a typed draft or background work unless --force. The new pane's row must be of a new process (the old pid
+is never accepted as the address).
 
 BRIDGE_NATIVE_ROW_S (default 30): how long `start` and `resume` wait for the session's row. Tests point BRIDGE_CLAUDE
 at a fake whose `agents --json` answers from a file.
@@ -50,10 +56,15 @@ BYPASS = "bypassPermissions"
 CLASSES = {"bypassPermissions": "bypass", "auto": "prompting", "acceptEdits": "prompting", "plan": "prompting",
            "default": "prompting", "manual": "prompting", "dontAsk": "prompting"}
 SOCK_DIR = "/tmp/cc-socks"
-HELD_TITLE = re.compile(r"Another Claude session sent a message", re.I)
+HELD_TITLE = re.compile(r"Another Claude session sent a message", re.I)  # .match: the title starts its line
 HELD_REPO = re.compile(r"crossSessionInbound|repo(?:sitory)? settings|project settings", re.I)
 ROW_WAIT_S = float(os.environ.get("BRIDGE_NATIVE_ROW_S", "30"))
 AGENTS_S = 15
+GUARD_AGENTS_S = 3  # the SendMessage guard's call: shorter than its hook's 5 s timeout, so a slow claude fails open cleanly
+HELD_LINES = 60  # how far above the options of the dialog its title may be (a long message sits between them)
+RULE = re.compile(r"[─━═╌╍┄┅]{8,}|[╭┌╔]")  # the top edge of a box
+DRAFT = re.compile(r"[❯>]\s*(?!Try \")\S")
+BACKGROUND = re.compile(r"\b\d+\s+(?:shells?|bash(?:es)?|local agents?|background (?:tasks?|agents?|shells?)|monitors?)\b", re.I)
 Side = collections.namedtuple("Side", "mode cls reason")
 
 
@@ -132,10 +143,10 @@ def claude_cmd():
     return claude
 
 
-def agents():
+def agents(timeout=AGENTS_S):
     """The rows of `claude agents --json` (dicts), or None when it fails or answers something else."""
     try:
-        r = subprocess.run(claude_cmd() + ["agents", "--json"], capture_output=True, text=True, timeout=AGENTS_S,
+        r = subprocess.run(claude_cmd() + ["agents", "--json"], capture_output=True, text=True, timeout=timeout,
                            stdin=subprocess.DEVNULL)
         rows = json.loads(r.stdout) if r.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -173,10 +184,29 @@ def waiting_for(row):
 
 
 # -- what the pane shows ------------------------------------------------------
+def held_region(text):
+    """The held-message dialog at the bottom of the screen as one string (title through options), or "". The
+    options block (a cursor on a numbered option, only options and a footer below) is found from the bottom, then
+    the title is looked for above it, at most HELD_LINES lines up and not past the top edge of a box: a long
+    message sits between them, and the same words in the worker's output are not a dialog."""
+    lines = [l.strip().strip("│| ").strip() for l in text.splitlines() if l.strip()]
+    top = len(lines)
+    while top and tmuxb.LIST_OR_FOOTER.fullmatch(lines[top - 1]):
+        top -= 1
+    if not any(tmuxb.CURSOR_OPTION.match(l) for l in lines[top:]):
+        return ""
+    for i in range(top - 1, max(-1, top - 1 - HELD_LINES), -1):
+        if HELD_TITLE.match(lines[i]):
+            return "\n".join(lines[i:])
+        if RULE.match(lines[i]):
+            break
+    return ""
+
+
 def is_held(text, row):
-    """The pane shows the dialog a held peer message waits behind: its title in the live bottom region, while
-    the row says `waiting` or the dialog has the shape of one the tool never answers."""
-    if not HELD_TITLE.search("\n".join(tmuxb.tail_of(text, 16))):
+    """The pane shows the dialog a held peer message waits behind, while the row says `waiting` or the dialog
+    has the shape of one the tool never answers."""
+    if not held_region(text):
         return False
     return (row or {}).get("status") == "waiting" or tmuxb.dialog_shown(text)
 
@@ -200,7 +230,7 @@ def attention(d, meta, row, text):
     held = is_held(text, row)
     seconds = held_since(d, meta, held)
     if held:
-        why = " (repo settings hold messages)" if HELD_REPO.search(text) else ""
+        why = " (repo settings hold messages)" if HELD_REPO.search(held_region(text)) else ""
         return [("NEEDS_USER", name, "held", f"session={agent}", f"since={seconds}s",
                  f"answer it in the pane (worker.py viewer): Deliver or Deny; it is dropped after 5 min{why}")]
     if (row or {}).get("status") == "waiting" and "permission" in waiting_for(row):
@@ -250,17 +280,26 @@ def target(a, d, meta):
     report(d, meta, rows, True)
 
 
-def wait_row(sid):
-    """The rows of `claude agents --json` once the session has one (up to ROW_WAIT_S), else the last answer."""
+def stale(row, old):
+    """The row of a process that was running before the pane was restarted (same pid and, when both say, start time)."""
+    return any(row.get("pid") == pid and (not since or not row.get("startedAt") or row.get("startedAt") == since)
+               for pid, since in old)
+
+
+def wait_row(sid, old=()):
+    """The rows of `claude agents --json` once the session has a row of a NEW process (up to ROW_WAIT_S), else the
+    last answer; rows of the old process (`old`: its (pid, startedAt) pairs) are never in it."""
     give_up = time.time() + ROW_WAIT_S
     while True:
         rows = agents()
+        if rows is not None:
+            rows = [r for r in rows if not (r.get("sessionId") == sid and stale(r, old))]
         if rows and any(r.get("sessionId") == sid for r in rows) or time.time() >= give_up:
             return rows
         time.sleep(0.5)
 
 
-def after_launch(d):
+def after_launch(d, old=()):
     """After a pane was (re)started: the row, then TARGET or what blocks it. A brief waiting behind a dialog
     means claude may not be listed yet: only the mode lines print."""
     meta = load_meta(d)
@@ -269,7 +308,19 @@ def after_launch(d):
             out(*line)
         out("NOTICE", meta["name"], f"the brief waits for the dialog answer; then `worker.py target --name {meta['name']}`")
         return
-    report(d, meta, wait_row(meta["session_id"]), False)
+    report(d, meta, wait_row(meta["session_id"], old), False)
+
+
+def at_risk(text, row):
+    """What restarting the pane would lose, as words: a running turn, a background shell or agent, a typed draft."""
+    tail = [l.strip().strip("│| ").strip() for l in tmuxb.tail_of(text, tmuxb.STATUS_LINES)]
+    lost = ["a running turn"] if agent_state(row) == "busy" else []
+    found = next((m.group(0) for l in tail for m in [BACKGROUND.search(l)] if m), None)
+    if found:
+        lost.append(f"background work ({found})")
+    if any(DRAFT.match(l) for l in tail):
+        lost.append("a typed draft in the input box")
+    return lost
 
 
 def start(a, notes, d, old, brief, register, session):
@@ -283,13 +334,23 @@ def start(a, notes, d, old, brief, register, session):
 
 def resume(a, notes, d, meta, session, brief, register):
     """`resume`, and with --permission-mode M a native worker takes the mode: an idle running pane is restarted
-    on the same session (the fix for a mode mismatch); a busy one is refused (wait first)."""
+    on the same session (the fix for a mode mismatch; M is compared with the mode the worker has NOW, from its
+    transcript, as `target` shows it); a busy one, or one with a dialog, a draft or background work (unless
+    --force), is refused."""
     state, busy = tmuxb.state_and_busy(meta)
-    changes = bool(a.permission_mode) and a.permission_mode != meta.get("permission_mode")
+    changes = bool(a.permission_mode) and a.permission_mode != worker_side(meta).mode
+    old = [(meta["pid"], None)] if isinstance(meta.get("pid"), int) else []
     if state in ("alive", "dialog") and changes:
         if state == "dialog" or busy:
             raise common.BridgeError(f"worker {a.name} is {'showing a dialog' if state == 'dialog' else 'busy'}: wait for its "
                                      f"result (worker.py wait --name {a.name}) before changing its mode")
+        rows = agents() or []
+        mine = [r for r in rows if r.get("sessionId") == meta["session_id"]]
+        lost = at_risk(tmuxb.capture(meta["pane"]), mine[0] if mine else None)
+        if lost and not getattr(a, "force", False):
+            raise common.BridgeError(f"worker {a.name} has {', '.join(lost)}: restarting its pane to change the mode would lose "
+                                     f"it. Wait or clear it, or add --force")
+        old += [(r.get("pid"), r.get("startedAt")) for r in mine]
         tmuxb.tmux("kill-pane", "-t", meta["pane"], check=False)  # the session continues from its transcript
     elif state in ("alive", "dialog"):
         raise common.BridgeError(f"worker {a.name} is running (pane {meta.get('pane')}): send to it")
@@ -297,7 +358,7 @@ def resume(a, notes, d, meta, session, brief, register):
     meta = update_meta(d, mode_offset=os.path.getsize(path) if path else 0,
                        **({"permission_mode": a.permission_mode} if a.permission_mode else {}))
     tmuxb.resume(a, notes, d, meta, session, brief, register)
-    after_launch(d)
+    after_launch(d, old)
 
 
 def check_send(a, d, meta, text):

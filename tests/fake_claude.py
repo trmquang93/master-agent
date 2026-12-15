@@ -1,6 +1,6 @@
 """A stand-in for `claude -p --input-format stream-json --output-format stream-json`: one result per user line.
 `claude agents --json` prints the JSON list in the file FAKE_AGENTS (exit 1 when it is unset or missing: claude
-failing). A row may carry `"pane": "%0"` instead of sessionId and name: they are filled from that pane's claude
+failing; FAKE_AGENTS_SLEEP seconds late). A row may carry `"pane": "%0"` instead of sessionId and name: they are filled from that pane's claude
 command in FAKE_TMUX_STATE (--session-id or --resume, and --name), as a real session registers what it was started with.
 
 Test hooks (in the user text): `die` exits at once, `ask` ends the turn with a question, `tool` also runs a tool, `slow` takes 4 s.
@@ -18,6 +18,7 @@ ALLOWED = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERT
 
 
 def agents():
+    time.sleep(float(os.environ.get("FAKE_AGENTS_SLEEP", "0")))  # a slow `claude agents`
     try:
         with open(os.environ["FAKE_AGENTS"]) as f:
             rows = json.load(f)

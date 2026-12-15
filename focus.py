@@ -193,7 +193,7 @@ def cli_worker_ended(meta):
     if meta.get("stopped"):
         return True
     try:
-        if meta.get("backend") == "tmux":
+        if meta.get("backend") in ("tmux", "native"):  # a pane, not a pid
             import worker_tmux
             return worker_tmux.available() and worker_tmux.state_and_busy(meta)[0] in ("dead", "gone", "stopped")
         import worker_headless

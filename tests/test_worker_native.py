@@ -19,6 +19,10 @@ from test_worker_tmux import BUSY, FAKE_TMUX, IDLE, PY, TRUST, TmuxCase
 FAKE_CLAUDE = f"{PY} {shlex.quote(os.path.join(SKILL, 'tests', 'fake_claude.py'))}"
 HELD = ("Another Claude session sent a message: from uds:/tmp/cc-socks/9.sock\n"
         "❯ 1. Deliver it\n  2. Deny it")
+LONG_HELD = ("Another Claude session sent a message: from uds:/tmp/cc-socks/9.sock\n"
+             + "\n".join(f"line {i} of the long message" for i in range(30)) + "\n❯ 1. Deliver it\n  2. Deny it")
+QUOTED = "Another Claude session sent a message: from x (a worker quoting the dialog)\ndone\n❯ "
+RULE = "─" * 40
 PERMISSION = "Bash command\n  ls -la\n❯ 1. Yes\n  2. No, and tell Claude what to do differently"
 MODES = ("bypassPermissions", "auto", "acceptEdits", "plan", "default", "dontAsk")
 MASTER_SESSION = "cli-aaaa"  # what helpers.run_script gives the master A as CLAUDE_CODE_SESSION_ID
@@ -255,6 +259,45 @@ class ModeTest(NativeCase):
         self.assertIn("is running", self.worker("resume", "--name", "api", ok=False))
         self.assertIn("is running", self.worker("resume", "--name", "api", "--permission-mode", "bypassPermissions", ok=False))
 
+    def test_the_printed_fix_runs_after_the_worker_was_shifted_to_another_mode(self):
+        self.rows(self.pane_row())
+        self.native("api")  # started bypass, master bypass
+        self.set_screen(IDLE)
+        self.transcript(self.sid(), mode_record("plan"))  # shift+tab in the worker: the flag in meta.json is stale now
+        line = self.assert_withheld(self.target(), "mode-mismatch")
+        fix = re.search(r"worker\.py (resume .*?) \(", line[-1]).group(1)  # the command as printed
+        self.rows(self.pane_row("%1", pid=777))
+        out = self.worker(*shlex.split(fix))
+        self.assertEqual([p["id"] for p in self.state()["panes"]], ["%1"])
+        self.assert_target(out, pid=777)
+
+    def test_resume_never_takes_the_old_process_row_as_the_address(self):
+        self.rows(self.pane_row())
+        self.native("api", "--permission-mode", "plan")
+        self.set_screen(IDLE)
+        old = {"pid": 4242, "sessionId": self.sid(), "name": self.meta()["agent_name"], "status": "idle"}
+        self.rows(old)  # the old process is still listed, the new one is not yet
+        out = self.worker("resume", "--name", "api", "--permission-mode", "bypassPermissions")
+        self.assertEqual(lines(out, "TARGET"), [], out)
+        self.assertIn("NOTICE\tapi", out)
+
+    def test_resume_with_a_new_mode_refuses_a_dialog_a_draft_or_background_work_unless_forced(self):
+        self.rows(self.pane_row())
+        self.native("api", "--permission-mode", "plan")
+        for screen, word in ((TRUST, "dialog"), (HELD, "dialog"), ("done\n❯ half typed", "typed draft"),
+                             ("done\n❯ \n  ⏵⏵ plan mode on (shift+tab to cycle) · 1 shell", "background work")):
+            with self.subTest(word=word, screen=screen[:12]):
+                self.set_screen(screen)
+                out = self.worker("resume", "--name", "api", "--permission-mode", "bypassPermissions", ok=False)
+                self.assertIn(word, out)
+                self.assertEqual([p["id"] for p in self.state()["panes"]], ["%0"])  # nothing was killed
+                self.assertEqual(self.meta()["permission_mode"], "plan")
+        self.set_screen("done\n❯ half typed")
+        self.assertIn("--force", out)
+        self.rows(self.pane_row("%1", pid=777))
+        self.worker("resume", "--name", "api", "--permission-mode", "bypassPermissions", "--force")
+        self.assertEqual([p["id"] for p in self.state()["panes"]], ["%1"])
+
 
 class WaitingTest(NativeCase):
     def setUp(self):
@@ -280,6 +323,26 @@ class WaitingTest(NativeCase):
         self.rows(self.pane_row(status="waiting"))
         self.set_screen(HELD)
         self.assert_withheld(self.target(), "held")
+
+    def test_the_held_title_counts_only_in_the_dialog_at_the_bottom(self):
+        self.rows(self.pane_row(status="waiting"))
+        self.set_screen(QUOTED)  # the same words in the worker's output, no options under them
+        self.assertEqual(lines(self.target(), "NEEDS_USER"), [])
+        import worker_native
+        self.assertEqual(worker_native.held_region(QUOTED.split("\n")[0] + "\n" + RULE + "\n" + PERMISSION), "")  # another box
+        self.assertIn("Deliver it", worker_native.held_region(HELD))
+
+    def test_a_long_held_message_is_still_found(self):
+        self.rows(self.pane_row(status="waiting", waitingFor="permission prompt"))
+        self.set_screen(LONG_HELD)
+        self.assert_withheld(self.target(), "held")
+
+    def test_the_repo_settings_note_comes_only_from_the_dialog_itself(self):
+        self.rows(self.pane_row(status="waiting"))
+        self.set_screen("crossSessionInbound was mentioned earlier\n" + RULE + "\n" + HELD)
+        self.assertNotIn("repo settings", self.assert_withheld(self.target(), "held")[-1])
+        self.set_screen(HELD.replace("\n❯", "\nrepo settings hold this\n❯"))
+        self.assertIn("repo settings", self.assert_withheld(self.target(), "held")[-1])
 
     def test_a_held_pane_refuses_typing_into_it(self):
         self.set_screen(HELD)
@@ -444,6 +507,35 @@ class SendAndLedgerTest(NativeCase):
         self.assertIn("WORKER_STOPPED\tapi", out)
         self.assertTrue(self.meta()["stopped"])
         self.assertEqual(self.record(self.fid)["workers"], [])
+
+
+class EndedTest(NativeCase):
+    def prune(self):
+        sessions = os.path.join(self._tmp.name, "sessions.json")
+        with open(sessions, "w") as f:
+            f.write("[]")
+        return self.focus("prune", "--sessions", sessions, me=A, extra_env=self.env)
+
+    def age(self, name):
+        for root, _, names in os.walk(self.path("workers", name)):
+            for n in names:
+                os.utime(os.path.join(root, n), (1, 1))
+
+    def test_a_native_worker_is_ended_by_its_pane_not_by_a_pid(self):
+        self.rows(self.pane_row())
+        self.native("live")
+        self.set_screen(IDLE)
+        meta_path = self.path("workers", "live", "meta.json")
+        meta = self.meta("live")
+        meta.pop("pid", None)  # no pid recorded: that is not "ended"
+        with open(meta_path, "w") as f:
+            json.dump(meta, f)
+        self.age("live")
+        self.assertNotIn("PRUNED", self.prune())
+        self.assertEqual(len(self.record(self.fid)["workers"]), 1)
+        self.edit(panes=[])  # the pane is gone: now it is ended
+        self.age("live")
+        self.assertIn("PRUNED\tcli_" + self.sid("live"), self.prune())
 
 
 class RoutingTest(NativeCase):

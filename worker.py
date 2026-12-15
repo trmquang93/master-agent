@@ -67,12 +67,14 @@ Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, send, stop, 
                                    when a message would be held or blocked (mode-mismatch, mode-unknown, held); ERROR
                                    (exit 2) for an unknown or stopped worker, one of another focus, a dead, gone or
                                    dialog pane, no row for the session, or two rows
-  resume --name NAME [--brief -] [--permission-mode MODE]
+  resume --name NAME [--brief -] [--permission-mode MODE] [--force]
                                    continue the worker's session (same id, same owner): a dead pane is respawned,
                                    a gone one gets a new pane; the optional message follows the prompt. headless:
                                    the same as `start --resume` (--brief - required). native: MODE becomes the
                                    worker's mode; an idle running pane is restarted on the same session (the fix
-                                   for mode-mismatch), a busy one is refused
+                                   for mode-mismatch; MODE is compared with the mode the worker has now), a busy one
+                                   is refused, and so is one with a dialog, a typed draft or background work unless
+                                   --force (the message says what would be lost)
   stop --name NAME [--keep]        tmux: kill the pane. headless: terminate the process group (only a pid verified as the
                                    worker's own: start time and program recorded at start; a reused pid is never
                                    signalled), remove the fifo and pid file. The worker leaves its focus (REMOVED;
@@ -396,6 +398,7 @@ def main(argv):
     resume = command("resume", cmd_resume)
     resume.add_argument("--brief")
     resume.add_argument("--permission-mode")
+    resume.add_argument("--force", action="store_true")
     resume.add_argument("--any-focus", action="store_true")
     viewer = command("viewer", cmd_viewer, needs_name=False)
     viewer.add_argument("--viewer", choices=("split", "cc", "plain", "none"), default="split")
