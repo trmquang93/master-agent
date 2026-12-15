@@ -139,17 +139,36 @@ class ExactTargetTest(RealCase):
             self.addCleanup(os.close, master)
             self.until(lambda: self.tmux("list-clients", "-t", "=bridge-abc", "-F", "#{client_control_mode}").stdout.strip() == "1",
                        "the client to attach")
-            self.assertEqual(worker_tmux.clients("bridge-abc"), ["1"])
+            ours, = worker_tmux.clients("bridge-abc")
+            self.assertTrue(ours["control"] and ours["tty"].startswith("/dev/"), ours)  # a -CC client has a tty too
             self.assertEqual(worker_tmux.clients("bridge-ab"), [])  # `bridge-ab` is no session: nothing to see
+            self.tmux("set-option", "-t", "=bridge-abc:", "@viewer_iterm", "window " + ours["tty"])  # as `viewer` records it
             worker_tmux.viewer("bridge-ab", detach=True)  # and nothing to detach
             time.sleep(0.5)
-            self.assertEqual(worker_tmux.clients("bridge-abc"), ["1"])
+            self.assertEqual(worker_tmux.clients("bridge-abc"), [ours])
             worker_tmux.viewer("bridge-abc", detach=True)
             self.until(lambda: worker_tmux.clients("bridge-abc") == [], "the detach of the exact session")
             # a new pane of `bridge-ab` makes its own session, next to `bridge-abc`
             worker_tmux.new_pane("bridge-ab", "w2", self.notes, self.repo, "sleep 300")
             self.assertEqual(sorted({r["session"] for r in worker_tmux.panes()}), ["bridge-ab", "bridge-abc"])
             self.assertEqual(sorted(r["worker"] for r in worker_tmux.panes() if r["session"] == "bridge-ab"), ["w2"])
+
+
+class PlacementTest(RealCase):
+    """Regression: a new pane without `-d` became the active pane of the window the user reads, and a new window
+    the current one (checked without a client: the active pane and window are the session's own state)."""
+
+    def test_five_workers_leave_the_first_pane_and_window_active_and_stack_one_even_column(self):
+        for i in range(5):
+            self.worker("start", "--name", f"w{i}", "--cwd", self.repo, "--brief", "-", "--viewer", "split", stdin="hi")
+        tmux = lambda *a: subprocess.run([TMUX, "-L", self.socket, *a], capture_output=True, text=True).stdout.split("\n")
+        self.assertEqual([l for l in tmux("list-windows", "-t", "=bridge-" + self.fid, "-F", "#{window_id} #{window_active}")
+                          if l.endswith(" 1")], ["@0 1"])
+        panes = [l.split() for l in tmux("list-panes", "-t", "@0", "-F", "#{pane_id} #{pane_active} #{pane_height}") if l]
+        self.assertEqual([p[0] for p in panes if p[1] == "1"], ["%0"])
+        self.assertEqual(len(panes), 4)
+        heights = [int(p[2]) for p in panes]
+        self.assertEqual((sum(heights) + 3, max(heights) - min(heights) <= 1), (50, True), heights)
 
 
 class ServerConfigTest(RealCase):
