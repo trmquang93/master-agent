@@ -17,7 +17,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.dont_write_bytecode = True  # keep the skill folder clean
 import bridge_common as common  # noqa: E402
-from worker_util import LINES, load_meta, meta_path, one_line, out, render, result_out, result_text, update_meta  # noqa: E402
+from worker_util import LINES, acct_label, account, load_meta, meta_path, one_line, out, render, result_out, result_text, update_meta  # noqa: E402
 
 START_WAIT_S = 30
 POLL_S = 0.3
@@ -215,7 +215,7 @@ def start(a, notes, d, old, brief, register):
     common.write_json(meta_path(d), {"name": a.name, "backend": "headless", "cwd": a.cwd, "session_id": a.resume or "",
                                      "model": a.model or "", "started": common.now_iso(), "pid": proc.pid,
                                      "pid_start": process_start(proc.pid), "focus": a.focus, "read_off": 0,
-                                     "wait_off": 0, "sent": 1})
+                                     "wait_off": 0, "sent": 1, "account": account()})
     os.chmod(meta_path(d), 0o600)
     try:
         fifo_write(d, user_line(brief))
@@ -310,7 +310,7 @@ def last_event_age(d):
 
 def status(a, d, meta):
     out("CLI_WORKER", a.name, state_of(meta), "headless", "-", meta.get("cwd", "-"), meta.get("session_id") or "-",
-        "busy=-", f"last={last_event_age(d)}s")
+        "busy=-", f"last={last_event_age(d)}s", "acct=" + acct_label(meta))
 
 
 def halt(d, name, meta):

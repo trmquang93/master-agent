@@ -1063,6 +1063,47 @@ class WorkerSafetyTest(TmuxCase):
         self.assertTrue(self.state()["log"])
         self.assertEqual([c["leak"] for c in self.state()["log"] if c["leak"]], [])  # tmux and so the server env: clean
 
+    # A pane inherits the SERVER's environment, not the master's: a worker always runs under its master's account.
+    OTHER = "/Users/x/.claude-other"
+    MINE = "/Users/x/.claude-mine"
+
+    def words(self):
+        return shlex.split(self.pane()["command"])
+
+    def test_a_master_without_an_account_unsets_the_config_dir_the_server_holds(self):
+        self.edit(server_env=["CLAUDE_CONFIG_DIR=" + self.OTHER])
+        out = self.worker("start", "--name", "api", "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="x")
+        words = self.words()
+        self.assertEqual([w for w in words if w.startswith("CLAUDE_CONFIG_DIR=")], [])
+        self.assertIn("CLAUDE_CONFIG_DIR", [words[i + 1] for i, w in enumerate(words) if w == "-u"])
+        self.assertTrue(any("NOTICE" in l and self.OTHER in l and "(unset)" in l for l in out.splitlines()), out)
+        self.assertEqual(lines(self.worker("status"), "CLI_WORKER")[0][-1], "acct=default")
+
+    def test_a_master_with_an_account_sets_it_in_the_pane_whatever_the_server_holds(self):
+        self.edit(server_env=["CLAUDE_CONFIG_DIR=" + self.OTHER])
+        out = self.worker("start", "--name", "api", "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="x",
+                          env={"CLAUDE_CONFIG_DIR": self.MINE})
+        words = self.words()
+        self.assertIn("CLAUDE_CONFIG_DIR=" + self.MINE, words)
+        self.assertNotIn("CLAUDE_CONFIG_DIR", [words[i + 1] for i, w in enumerate(words) if w == "-u"])
+        self.assertTrue(any("NOTICE" in l and self.OTHER in l and self.MINE in l for l in out.splitlines()), out)
+        self.assertEqual(lines(self.worker("status", env={"CLAUDE_CONFIG_DIR": self.MINE}), "CLI_WORKER")[0][-1], "acct=.claude-mine")
+
+    def test_no_notice_when_the_server_already_holds_the_masters_account(self):
+        self.edit(server_env=["CLAUDE_CONFIG_DIR=" + self.MINE])
+        out = self.worker("start", "--name", "api", "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="x",
+                          env={"CLAUDE_CONFIG_DIR": self.MINE})
+        self.assertIn("CLAUDE_CONFIG_DIR=" + self.MINE, self.words())
+        self.assertEqual([l for l in out.splitlines() if "CLAUDE_CONFIG_DIR" in l], [])
+
+    def test_resume_runs_under_the_account_of_the_master_that_resumes(self):
+        self.start()
+        self.worker("stop", "--name", "api")
+        self.edit(initial_screen="❯ ", submit_screen=BUSY, server_env=["CLAUDE_CONFIG_DIR=" + self.OTHER])
+        self.worker("resume", "--name", "api", "--brief", "-", stdin="back", env={"CLAUDE_CONFIG_DIR": self.MINE})
+        self.assertIn("CLAUDE_CONFIG_DIR=" + self.MINE, self.words())
+        self.assertEqual(self.meta()["account"], self.MINE)
+
     def test_the_dedicated_server_ignores_the_users_tmux_conf(self):
         self.start()
         self.assertTrue(all("-f" in c["head"] and c["head"][c["head"].index("-f") + 1] == "/dev/null"
@@ -1246,13 +1287,13 @@ class MasterTest(TmuxCase):
         self.assertEqual(len(self.calls("select-layout")), before)  # a layout step would undo the drag
 
     def test_scrubbed_names_the_users_server_holds_are_unset_in_the_pane_command(self):
-        self.edit(server_env=["CLAUDE_CODE_HOST_SESSION_ID=host-1", "-BRIDGE_LEFTOVER", "CLAUDE_CONFIG_DIR=/keep", "PATH=/x"])
+        self.edit(server_env=["CLAUDE_CODE_HOST_SESSION_ID=host-1", "-BRIDGE_LEFTOVER", "CLAUDE_CODE_USE_BEDROCK=1", "PATH=/x"])
         self.mstart("w1")
         command = shlex.split(self.state()["panes"][1]["command"])
         unset = [command[i + 1] for i, x in enumerate(command) if x == "-u"]
         self.assertIn("CLAUDE_CODE_HOST_SESSION_ID", unset)
         self.assertIn("BRIDGE_LEFTOVER", unset)
-        self.assertNotIn("CLAUDE_CONFIG_DIR", unset)
+        self.assertNotIn("CLAUDE_CODE_USE_BEDROCK", unset)  # an allowlist name stays
         self.assertNotIn("PATH", unset)
 
     def test_a_bridge_worker_and_a_master_worker_each_use_their_own_server(self):
