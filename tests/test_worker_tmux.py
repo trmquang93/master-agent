@@ -337,6 +337,34 @@ class ReadWaitStatusTest(TmuxCase):
         self.set_screen(IDLE)
         self.assertIn("RESULT", self.worker("wait", "--name", "api", "--timeout", "5"))
 
+    def config_transcript(self, dirname, text):
+        config = os.path.join(self._tmp.name, dirname)
+        path = os.path.join(config, "projects", "-some-cwd", self.sid + ".jsonl")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            f.write(json.dumps(self.says(text)) + "\n")
+        return config
+
+    def test_wait_finds_a_transcript_under_a_custom_claude_config_dir(self):
+        config = self.config_transcript(".claude-second", "second account answer")
+        out = self.worker("wait", "--name", "api", "--timeout", "5", env={"CLAUDE_CONFIG_DIR": config})
+        self.assertEqual(lines(out, "RESULT")[0], ["RESULT", "api", "false", "second account answer"])
+
+    def test_wait_finds_a_transcript_in_a_sibling_claude_directory_without_the_variable(self):
+        self.config_transcript(".claude-third", "third answer")
+        self.assertEqual(lines(self.worker("wait", "--name", "api", "--timeout", "5"), "RESULT")[0][3], "third answer")
+
+    def test_wait_falls_back_to_the_idle_screen_when_no_transcript_exists_anywhere(self):
+        env = {"BRIDGE_TMUX_NOFILE_S": "1"}
+        self.set_screen(BUSY)
+        self.assertIn("TIMEOUT", self.worker("wait", "--name", "api", "--timeout", "3", env=env))  # working: never a result
+        self.set_screen("the final words\n" + IDLE)
+        out = self.worker("wait", "--name", "api", "--timeout", "8", env=env)
+        result = lines(out, "RESULT")[0]
+        self.assertIn("[from the screen, no transcript found]", result[3])
+        self.assertIn("the final words", result[3])
+        self.assertIn("TIMEOUT", self.worker("wait", "--name", "api", "--timeout", "3", env=env))  # reported once per send
+
     def test_wait_reports_a_dead_pane_and_a_dialog(self):
         state = self.state()
         state["panes"][0]["dead"] = True

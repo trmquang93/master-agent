@@ -34,7 +34,6 @@ BRIDGE_NATIVE_ROW_S (default 30): how long `start` and `resume` wait for the ses
 at a fake whose `agents --json` answers from a file.
 """
 import collections
-import glob
 import json
 import os
 import re
@@ -76,8 +75,7 @@ def mode_class(mode):
 def transcript_path(session_id):
     if not session_id or not re.fullmatch(r"[\w.-]+", session_id):
         return None
-    found = glob.glob(os.path.expanduser(tmuxb.TRANSCRIPTS % session_id))
-    return found[0] if found else None
+    return common.find_transcript(session_id)
 
 
 def side(mode, reason):

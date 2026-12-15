@@ -225,7 +225,7 @@ def cli_idle_seconds(notes, meta):
     """Seconds since a CLI worker last did anything: its newest file in workers/<name>/ or its transcript."""
     d = os.path.join(notes, "workers", meta.get("name", ""))
     paths = [os.path.join(d, n) for n in ("meta.json", "sent.jsonl", "out.jsonl")]
-    paths += glob.glob(os.path.expanduser(os.path.join("~", ".claude", "projects", "*", f"{meta.get('session_id', 'none')}.jsonl")))
+    paths += [common.find_transcript(meta.get("session_id")) or ""]
     stamps = []
     for path in paths:
         try:
