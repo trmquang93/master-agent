@@ -6,6 +6,7 @@ The scripts run with `python3 -I`, which leaves their folder off sys.path, so ea
 import contextlib
 import datetime
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -29,6 +30,26 @@ SCRUB_ENV = ("CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDECOD
 KEEP_ENV = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
             "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH", "CLAUDE_CODE_OAUTH_TOKEN",
             "BRIDGE_REGISTRY", "BRIDGE_SETTINGS")
+
+
+def find_transcript(session_id):
+    """A session's transcript path or None: <projects>/<cwd-slug>/<id>.jsonl under CLAUDE_CONFIG_DIR (a second
+    account lives there), then ~/.claude, then any other ~/.claude*/ that holds the id."""
+    if not session_id:
+        return None
+    configs = [os.environ.get("CLAUDE_CONFIG_DIR", ""), "~/.claude"]
+    seen = set()
+    for config in configs + sorted(glob.glob(os.path.expanduser("~/.claude*"))):
+        if not config:
+            continue
+        config = os.path.realpath(os.path.expanduser(config))
+        if config in seen:
+            continue
+        seen.add(config)
+        found = sorted(glob.glob(os.path.join(glob.escape(config), "projects", "*", glob.escape(session_id) + ".jsonl")))
+        if found:
+            return found[0]
+    return None
 
 
 def scrubbed(name):

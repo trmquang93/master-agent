@@ -38,7 +38,6 @@ that returns the meta fields native adds (backend, agent_name, mode_offset).
 """
 import collections
 import contextlib
-import glob
 import json
 import os
 import re
@@ -73,7 +72,7 @@ CURSOR_OPTION = re.compile(r"[❯>]\s*\d+\.\s+\S")  # the selected row of a numb
 LIST_OR_FOOTER = re.compile(r"(?:[❯>]\s*)?\d+\.\s+.*|(?:Enter|Esc|Press|Use|Tab|↑|↓).*", re.I)
 STATUS_LINES = 6  # the live part of the screen: the status line sits above the 3-line input box and a hint line
 PROMPT = "❯"  # the input box
-TRANSCRIPTS = os.path.join("~", ".claude", "projects", "*", "%s.jsonl")
+NOFILE_S = float(os.environ.get("BRIDGE_TMUX_NOFILE_S", "30"))  # no transcript this long: `wait` reads the screen
 
 
 def socket():
@@ -171,8 +170,7 @@ def tail_of(text, n=5):
 
 
 def transcript(meta):
-    found = glob.glob(os.path.expanduser(TRANSCRIPTS % meta.get("session_id", "none")))
-    return found[0] if found else None
+    return common.find_transcript(meta.get("session_id"))
 
 
 def file_age(path):
@@ -665,8 +663,18 @@ def turn_end(meta):
     return (end, text) if ended else None
 
 
+def screen_result(text):
+    """The last screen lines of an idle pane (a screen-derived result), or None while it is not clearly idle."""
+    live = tail_of(text, STATUS_LINES)
+    if not live or PROMPT not in "\n".join(live) or busy_shown(text) or dialog_shown(text):
+        return None
+    shown = [l.strip() for l in tail_of(text, 12) if l.strip().strip("─━═│| ")]
+    return "[from the screen, no transcript found] " + " | ".join(shown[-8:])
+
+
 def wait(a, notes, d):
     give_up = time.time() + a.timeout
+    no_file_since, last_screen = None, None
     while True:
         meta = load_meta(d)
         state, busy = state_and_busy(meta)
@@ -681,6 +689,19 @@ def wait(a, notes, d):
         if state != "alive":
             raise common.BridgeError(f"worker {a.name} is {state} and gave no result: `worker.py resume --name {a.name}` "
                                      f"continues it")
+        # No transcript for NOFILE_S (another config dir, a moved file): the idle screen, steady for two polls, is the result.
+        if transcript(meta):
+            no_file_since = None
+        elif no_file_since is None:
+            no_file_since = time.time()
+        elif time.time() - no_file_since >= NOFILE_S and not busy and meta.get("screen_for") != meta.get("last_send", 0):
+            row = find_pane(meta)
+            result = screen_result(capture(row["id"]) if row else "")
+            if result and result == last_screen:
+                update_meta(d, screen_for=meta.get("last_send", 0))
+                out("RESULT", a.name, "false", one_line(redact(result)))
+                return
+            last_screen = result
         if time.time() >= give_up:
             out("TIMEOUT", a.name, int(a.timeout))
             return
