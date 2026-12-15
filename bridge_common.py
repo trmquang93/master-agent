@@ -235,8 +235,8 @@ DO = {
     "EVIDENCE": "one line to the user",
     "ARCHIVE_READY": "archive the session unless it was given a next task (the hook releases it)",
     "CD_ALERT": "investigate and tell the user",
-    "NEEDS_USER": "tell the user once what the line says (a GitLab login or token to set up); never try to sign in "
-                  "for them",
+    "NEEDS_USER": "tell the user once what the line says (a GitLab login, token or gitlab_hosts entry to set up, or "
+                  "the repo of a worker whose worktree is gone); never try to sign in for them",
     "QUESTION": "read that file; answer from the brief, plan or code, or relay it to the user; keep it open "
                 "(items.py) until answered",
     "AGENT": "Away mode only: start the brief as a background agent, then pending-start.py agent-start",

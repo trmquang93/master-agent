@@ -86,18 +86,20 @@ Example project rule, a done-check for projects whose workers run in their own w
 
 ### GitLab and other repos
 
-The sweep watches the PRs of the notes repo and of every repo the focus's workers work in (found from each worker's worktree; `focus.py own --worker <sid> --repo <abs path>` for a worker without one). A folder with no git, no remote, or a remote that is not on a known host is skipped without a word. Lines of another repo end their first detail line with `repo=<folder>`; the CD (`cd_host`) and its alerts stay with the notes repo.
+The sweep watches the PRs of the notes repo and of every repo the focus's workers work in (found from each worker's worktree and remembered in the worker's record, so a removed worktree still places it; `focus.py own --worker <sid> --repo <abs path>` for a worker without one). A folder with no git, no remote, or a remote that is not on a known host is skipped without a word (a GitHub Enterprise or other host the sweep does not recognize stays skipped: only GitHub hosts known to `gh` and GitLab hosts, below, are read). A worker whose worktree is gone and sits in no git repo is never guessed to be the notes repo's: one `NEEDS_USER` line asks for `focus.py own --worker <sid> --repo <abs path>`. Lines of another repo end their first detail line with `repo=<folder>`; the CD (`cd_host`) and its alerts stay with the notes repo.
 
-A repo whose `origin` host contains `gitlab`, or is listed in `gitlab_hosts` (self-hosted), is read as GitLab merge requests (same tags: `ROUTE`, `CONFLICT`, `MERGED`, ...; detail lines carry `provider=gitlab`; no review bot is read there). Set up one of:
+A repo whose `origin` host contains `gitlab`, or is listed in `gitlab_hosts` (self-hosted), is read as GitLab merge requests (same tags: `ROUTE`, `CONFLICT`, `MERGED`, ...; detail lines carry `provider=gitlab`; no review bot is read there; `ci=` shows the head pipeline only when glab or the API returns one). Set up one of:
 
-1. `glab auth login --hostname <host>` (glab is used when installed), or
-2. export a token with `read_api` scope in the env var named by `gitlab_token_env` (default `GITLAB_TOKEN`) where the sweep runs. The token is sent only to the remote's host and is never printed or stored.
+1. `glab auth login --hostname <host>` (glab is used when installed; it holds its own login), or
+2. export a token with `read_api` scope in the env var named by `gitlab_token_env` (default `GITLAB_TOKEN`) where the sweep runs. The token is sent only to `gitlab.com` and to hosts listed in `gitlab_hosts`, never to a host that merely contains "gitlab", and is never printed or stored.
 
 ```json
 { "gitlab_hosts": ["git.example.com"], "gitlab_token_env": "GITLAB_TOKEN" }
 ```
 
-Without either, the sweep prints one `NEEDS_USER` line per repo per day; a failing API with credentials is a `CD_ALERT` naming the repo.
+Limits of the REST fallback: it reads `<https|http>://<host>[:<port>]/api/v4` (an ssh or `git@host:` remote uses https on the default port), up to 5 pages of 100 open merge requests, and a GitLab served under a sub-path (`https://host/gitlab/...`) is not supported: use glab there.
+
+Without a login or token (or with a "gitlab" host not in `gitlab_hosts`), the sweep prints one `NEEDS_USER` line per repo per day and keeps a `WAIT` line (shown with `--verbose`) so the sweep does not end `QUIET` while that repo's PRs are unwatched. A failing call is a `CD_ALERT` naming the repo, once per error text and again after 24 hours; a repo that keeps failing for 3 days gets one last notice and drops out of the alert until it recovers. Git never prompts in a sweep, each call is cut off after 90 s (30 s for repos other than the notes repo), and the sweep stops starting new repos after 150 s (`BRIDGE_SWEEP_BUDGET`); skipped repos are reported once and go first next time.
 
 ### Notes folder
 

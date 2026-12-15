@@ -24,7 +24,9 @@ Commands (all take --notes N; --sessions is the JSON array from
                                             --repo: absolute path of the repo the worker works in, for a worker
                                             with no worktree (or a worktree the sweep cannot place); the sweep
                                             monitors the PRs of every repo its workers work in (the repo of
-                                            a worktree is found by itself), not only the notes repo
+                                            a worktree is found by itself and remembered in the record as
+                                            repo + repo_auto, so it survives the worktree's removal), not only
+                                            the notes repo
                                             a removed worker's PRs stay with the focus (past_work); a
                                             planning worker whose plan is not approved or dropped (plan.py)
                                             is refused
@@ -487,6 +489,8 @@ def cmd_own(a, notes, me):
         for key in ("name", "worktree", "branch", "repo"):
             if getattr(a, key) is not None:
                 worker[key] = getattr(a, key)
+        if a.repo is not None:
+            worker.pop("repo_auto", None)  # said by hand: no longer a guess the sweep may update
         worker["prs"] = sorted(set(worker["prs"]) | set(a.pr or []))
         if a.docs_pr:
             worker["docs_prs"] = sorted(set(worker.get("docs_prs", [])) | set(a.docs_pr))

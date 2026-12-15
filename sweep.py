@@ -20,12 +20,21 @@ Actions (one per line, tab separated: ACTION, subject, detail):
   DIRTY          pr      merged but its worktree has uncommitted files: ask the session
   EVIDENCE       pr      evidence folders copied to the main checkout
   CD_ALERT       cd      paused, failed run, or the poller is silent (duty only); also `sweep <root>: <error>`
-                         when gh/glab/the GitLab API fails for a repo that has a remote (auth, network)
-  NEEDS_USER     <root>  a GitLab repo with no glab login and no token: what to set up. Once a day per repo
+                         when gh/glab/the GitLab API fails for a repo that has a remote (auth, network), or a
+                         root was skipped because the sweep ran out of time. Once per (root, error text), again
+                         after 24 h; a root failing for 3 days gets one last notice and drops out of the alert
+                         (it is still tried, and speaks again once it recovers and fails anew). While it is
+                         alerted but silent the sweep prints a WAIT line (verbose) and does not end QUIET
+  NEEDS_USER     <root>  a GitLab repo with no glab login and no token, or a host that looks like GitLab but is not in
+                         gitlab_hosts (the token is never sent there): what to set up. Once a day per repo. Also
+                         once per worker whose repo cannot be told (its worktree is gone and sits in no git repo):
+                         `focus.py own --worker W --repo P`. While a root still needs the user the sweep prints a
+                         WAIT line (verbose) and never ends QUIET, so the inbox watch keeps running
   NOTES_LONG     notes   notes.md above its Log is over 120 lines (duty only, once a day)
   DUE            item    an items.py entry's due time has passed (once)
   STALE_ITEM     item    an items.py entry's session is archived (once)
-  WAIT           name    a refused start still waits for the user (info)
+  WAIT           name    a refused start still waits for the user, a root still needs the user, or a root keeps
+                         failing and was alerted already (info)
   AGENT          name    Away mode: the user has not written for 2 sweeps; start the pending brief
                          as a background agent now, then `pending-start.py agent-start`
   REDISPATCH     name    Away mode: the process hosting a background agent is gone (restart);
@@ -50,20 +59,30 @@ Usage: sweep.py --notes N [--all] [--init] [--verbose]   (--init: treat merged P
 <notes>/config.json: repo (required); optional docs (docs repo), bot (review bot login),
 cd_host + cd_command (run over ssh, prints the CD status; both or none), deploy_prefixes
 (paths whose merge deploys), evidence_dir (default qa/evidence), gitlab_hosts (self-hosted GitLab host
-names; a host containing "gitlab" needs no entry), gitlab_token_env (name of the env var holding a GitLab
+names; a host containing "gitlab" is read as GitLab, but only gitlab.com and the listed hosts get the token), gitlab_token_env (name of the env var holding a GitLab
 token, default GITLAB_TOKEN).
 Repos watched: the notes repo plus every repo this focus's workers work in (a worker's `worktree`
-tells its repo; `focus.py own --repo P` for a worker without one), de-duplicated by realpath. Each root
+tells its repo; `focus.py own --repo P` for a worker without one), de-duplicated by realpath. The repo
+found from a worktree is written to the worker record (`repo`, `repo_auto`), so the worker keeps its
+place after the worktree is removed; a worker with a worktree or --repo never falls back to the notes
+repo (a worker with neither is the notes repo's). Each root
 is handled alone with its own cwd. A root with no git, no remote, or a remote gh cannot place is
 skipped without a word; a real failure on a root with a remote is a CD_ALERT naming the root, after
-the other roots were reported. Other repos report only the PRs of this focus's workers (the notes repo
+the other roots were reported. Git never prompts (no terminal, GIT_TERMINAL_PROMPT=0); every call is cut
+off after 90 s (notes repo) or 30 s (other roots), and the whole sweep has a time budget
+(BRIDGE_SWEEP_BUDGET, default 150 s, kept under the watch's 300 s kill): roots that did not fit are
+skipped, reported once, and go first on the next sweep. Other repos report only the PRs of this focus's workers (the notes repo
 also reports unowned ones to the duty), and have no CD: deploy tracking and CD_ALERT stay with the notes
 repo. Output of another repo ends its first detail line with `repo=<folder name>`.
 Provider by the origin host: a GitLab host (name contains "gitlab", or in gitlab_hosts) lists merge
 requests, normalized to PR records (iid = number, source branch, merge commit, draft, conflicts, head
-pipeline status as ci=); anything else goes through gh. GitLab data comes from `glab mr list -F json`
-when glab is installed, else from the REST API v4 with the token in the env var named by
-gitlab_token_env (sent only to the remote's own host, never printed or stored). No review bot is read on GitLab.
+pipeline status as ci=, only when the API or glab returns one); anything else goes through gh (a host
+that is neither GitHub nor GitLab-looking is skipped without a word). GitLab data comes from
+`glab mr list -F json` (up to 5 pages of 100 open MRs) when glab is installed, else from the REST API v4
+at <https|http>://<host>[:<http port>]/api/v4 (ssh remotes use https; a GitLab under a sub-path is not
+supported here, use glab) with the token in the env var named by gitlab_token_env. The token is sent only
+to gitlab.com and to hosts listed in gitlab_hosts, never to a host that merely contains "gitlab", and is
+never printed or stored. No review bot is read on GitLab.
 Detail lines of a GitLab repo carry `provider=gitlab`. PR numbers are kept per repo in the state
 files: bare for the notes repo (older state stays valid), `<root>#<number>` for the others.
 A repo that is not a git repository has no PR steps; every other check (docs PRs included) still runs.
@@ -77,7 +96,9 @@ import os
 import re
 import shutil
 import subprocess
+import signal
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -92,14 +113,33 @@ POLL_MAX_AGE_S = 300
 NOTES_BODY_MAX = 120
 SESSIONS_EVERY = 3  # part 2 (list_sessions) runs on every Nth sweep; the inbox watch covers the rest
 HERE = os.path.dirname(os.path.realpath(__file__))
+NOTES_CALL_S = 90      # one gh/glab/git call on the notes repo
+OTHER_CALL_S = 30      # ... on any other root: one slow repo must not eat the sweep
+SWEEP_BUDGET_S = float(os.environ.get("BRIDGE_SWEEP_BUDGET", 150))  # the watch kills a sweep at 300 s
+ALERT_REPEAT_S = 24 * 3600   # the same error text of a root is alerted again after this
+ALERT_DROP_S = 3 * 24 * 3600  # a root failing this long gets one last notice, then drops out
+OPEN_PER_PAGE, OPEN_MAX_PAGES = 100, 5
+# Nothing in a sweep may wait for a person: git and its credential helpers get no prompt.
+NO_PROMPT = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never", "GIT_ASKPASS": "true"}
 
 
 def run(cmd, cwd=None, timeout=90):
+    """(code, stdout, stderr). Own session (no terminal to prompt on); a call past its time is killed with
+    everything it started, so a hung git or ssh cannot hold the sweep."""
+    env = {**NO_PROMPT, **os.environ}  # the user's own settings win
     try:
-        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
-        return r.returncode, r.stdout.strip(), r.stderr.strip()
-    except (subprocess.TimeoutExpired, OSError) as e:
+        p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
+    except OSError as e:
         return 1, "", str(e)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        return 1, "", f"timed out after {timeout:.0f} s"
+    return p.returncode, out.strip(), err.strip()
 
 
 class NoRemote(RuntimeError):
@@ -111,7 +151,13 @@ class NeedsUser(RuntimeError):
 
 
 NO_REMOTE_HINTS = ("no git remotes found", "none of the git remotes", "known github host")
-AUTH_HINTS = ("auth login", "not logged in", "not authenticated", "no token", "401", "unauthorized")
+AUTH_HINTS = ("auth login", "not logged in", "not authenticated", "no token", "unauthorized")
+# 401 counts only as a status ("HTTP 401", "status: 401", a line starting with it), not inside a number or id.
+AUTH_STATUS = re.compile(r"(?im)(?:\b(?:https?|status(?: code)?|error|code)\b[\s:=/\d.]*\b|^\s*)401\b")
+
+
+def auth_problem(text):
+    return any(h in text.lower() for h in AUTH_HINTS) or bool(AUTH_STATUS.search(text))
 
 
 def one_line(text):
@@ -134,6 +180,8 @@ def url_secrets(url):
     """The user and password a remote URL carries (they must never be printed)."""
     try:
         u = urllib.parse.urlsplit(url.strip())
+        if u.scheme.lower() not in ("http", "https"):
+            return []  # "git@host" is the ssh login name every user of the host shares, not a secret
         return [x for x in (u.username, u.password) if x]
     except ValueError:
         return []
@@ -164,14 +212,30 @@ def parse_remote(url):
     return scheme, host, port if scheme in ("http", "https") else None, path
 
 
-def gh_json(args, cwd):
-    code, out, err = run(["gh"] + args, cwd=cwd)
+def api_url(remote, api_path):
+    """The REST URL of a project. An ssh or git remote says nothing about the web side: https, default port."""
+    scheme, host, port, project = remote
+    if scheme not in ("http", "https"):
+        scheme, port = "https", None
+    netloc = f"{host}:{port}" if port else host
+    return f"{scheme}://{netloc}/api/v4/projects/{urllib.parse.quote(project, safe='')}/{api_path}"
+
+
+def parse_json(text, what):
+    try:
+        return json.loads(text or "[]")
+    except ValueError:
+        raise RuntimeError(f"{what}: output is not JSON") from None
+
+
+def gh_json(args, cwd, timeout=NOTES_CALL_S):
+    code, out, err = run(["gh"] + args, cwd=cwd, timeout=timeout)
     if code != 0:
         text = err or out
         if any(h in text.lower() for h in NO_REMOTE_HINTS):
             raise NoRemote(text)
         raise RuntimeError(f"gh {' '.join(args[:3])}: {text}")
-    return json.loads(out or "[]")
+    return parse_json(out, f"gh {' '.join(args[:3])}")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -197,7 +261,9 @@ class Root:
 
 def mr_record(m):
     """A GitLab merge request in the shape `gh pr list --json` gives."""
-    pipeline = m.get("head_pipeline") or m.get("pipeline") or {}
+    # The list API may not carry the pipeline: ci= is filled only when the data has one, never guessed.
+    pipeline = m.get("head_pipeline") or m.get("pipeline")
+    pipeline = pipeline if isinstance(pipeline, dict) else {}
     conflict = m.get("has_conflicts") or m.get("detailed_merge_status") == "conflict"
     sha = m.get("merge_commit_sha") or m.get("squash_commit_sha") or ""
     return {"number": m["iid"], "title": m.get("title") or "", "url": m.get("web_url", ""),
@@ -222,6 +288,8 @@ def load_state(path):
     state.setdefault("questions", {})   # agents/<name>.md -> mtime already reported
     state.setdefault("notes_long", "")  # day NOTES_LONG was last printed (duty)
     state.setdefault("needs_user", {})  # root -> day its NEEDS_USER was last printed
+    state.setdefault("failing", {})     # root -> {since, texts: {error text: when alerted}, dropped}
+    state.setdefault("starved", [])     # roots the last sweep had no time for: first in line now
     return state, fresh
 
 
@@ -358,7 +426,10 @@ class Sweep:
         self.gitlab_hosts = {str(h).lower() for h in config.get("gitlab_hosts") or ()}
         self.token_env = config.get("gitlab_token_env") or "GITLAB_TOKEN"
         self.actions, self.infos, self.errors = [], [], []
-        self.root_cache = {}
+        self.root_cache, self.learned = {}, {}  # worker id -> its repo folder (None: unknown); repos found this sweep
+        self.failed, self.skipped = set(), []   # roots that failed this sweep; roots with no time left
+        self.deadline = time.monotonic() + SWEEP_BUDGET_S
+        self.floor = min(10.0, SWEEP_BUDGET_S / 4)  # less than this left: no new root
         self.mine_path = os.path.join(notes, "focus", fid, "state", "sweep-state.json")
         self.duty_path = os.path.join(notes, "state", "duty-sweep-state.json")
 
@@ -385,28 +456,73 @@ class Sweep:
         return os.path.realpath(out.splitlines()[0][9:])
 
     def worker_root(self, worker):
-        """The repo folder a worker works in: its own --repo, else the repo of its worktree, else the notes repo."""
+        """The repo folder a worker works in, or None when it has a worktree and cannot be placed.
+        Its own --repo wins; else the repo of its worktree (remembered in the record, see remember_repos);
+        else, with the worktree gone, the remembered repo, then the git repo around the vanished path.
+        Only a worker with neither worktree nor repo is the notes repo's: a lost one is never guessed."""
         wid = worker["id"]
         if wid not in self.root_cache:
+            repo, tree = worker.get("repo"), worker.get("worktree")
+            place = lambda p: self.main_root(p) or os.path.realpath(p)
             root = None
-            if worker.get("repo"):
-                root = self.main_root(worker["repo"]) or os.path.realpath(worker["repo"])
-            elif worker.get("worktree"):
-                root = self.main_root(worker["worktree"])
-            self.root_cache[wid] = root or os.path.realpath(self.repo)
+            if repo and not worker.get("repo_auto"):
+                root = place(repo)
+            else:
+                if tree and os.path.isdir(tree):
+                    root = self.main_root(tree)
+                    if root:
+                        self.learned[wid] = root
+                if root is None and repo:
+                    root = place(repo)
+                if root is None and tree:
+                    root = self.main_root(tree)
+                if root is None and not tree:
+                    root = os.path.realpath(self.repo)
+            self.root_cache[wid] = root
         return self.root_cache[wid]
 
+    def remember_repos(self):
+        """Write the repo found from a worktree to the worker record: once the worktree is removed it still tells."""
+        if not self.learned:
+            return
+        with common.locked(os.path.join(self.notes, "state", "focus.lock")):
+            record = focus.load_all(self.notes).get(self.fid)
+            changed = False
+            for worker in (record or {}).get("workers", []) + (record or {}).get("past_work", []):
+                root = self.learned.get(worker["id"])
+                if root and (not worker.get("repo") or worker.get("repo_auto")) and worker.get("repo") != root:
+                    worker["repo"], worker["repo_auto"] = root, True
+                    changed = True
+            if changed:
+                focus.save(self.notes, record)
+
     def roots(self):
-        """The notes repo first, then every other repo this focus's workers (current or removed) work in."""
+        """The notes repo first, then the roots the last sweep had no time for, then every other repo this
+        focus's workers (current or removed) work in."""
         notes_root = os.path.realpath(self.repo)
         found, seen = [Root(notes_root, True)], {notes_root}
         mine = self.records.get(self.fid) or {}
         for worker in mine.get("workers", []) + mine.get("past_work", []):
             path = self.worker_root(worker)
-            if path not in seen:
+            if path is None:
+                self.unplaced(worker)
+            elif path not in seen:
                 seen.add(path)
                 found.append(Root(path, False))
+        starved = self.mine["starved"]
+        found[1:] = sorted(found[1:], key=lambda r: r.path not in starved)
         return found
+
+    def unplaced(self, worker):
+        """A worker whose worktree is gone and sits in no git repo: its PRs cannot be watched. Said once."""
+        seen = self.mine["needs_user"]
+        key = f"worker:{worker['id']}"
+        if self.show_all or key not in seen:
+            seen[key] = "once"
+            self.actions.append(("NEEDS_USER", worker["id"], (
+                f"cannot tell which repo this worker works in (worktree {worker.get('worktree')} is gone, "
+                f"and no git repo around it): its PRs are not watched. "
+                f"Run `focus.py own --worker {worker['id']} --repo <absolute path of its repo>`")))
 
     def setup(self, root):
         """Decide whether the root has PRs to watch. Silent when it has no git, no remote, or no known host.
@@ -432,6 +548,12 @@ class Sweep:
                 root.provider = "gitlab"
         root.active = True
 
+    def token_host(self, root):
+        """True when the token may be sent to this root's host: gitlab.com, or a host listed in gitlab_hosts.
+        A host that only contains "gitlab" is read as GitLab but is never trusted with the token."""
+        _, host, port, _ = root.remote
+        return host == "gitlab.com" or host in self.gitlab_hosts or bool(port and f"{host}:{port}" in self.gitlab_hosts)
+
     def tag(self, root, detail):
         """Name the repo (and the provider) on the first line of a detail when it is not plain notes-repo GitHub."""
         marks = ([] if root.notes else [f"repo={root.name}"]) + (["provider=gitlab"] if root.provider == "gitlab" else [])
@@ -441,52 +563,100 @@ class Sweep:
         return f"{first} {' '.join(marks)}".strip() + sep + rest
 
     # -- PR sources: GitHub through gh, GitLab through glab or the REST API ----
+    def call_s(self, root=None):
+        """Time one call may take: its cap, or what the sweep's budget has left (never under the floor)."""
+        cap = OTHER_CALL_S if root is not None and not root.notes else NOTES_CALL_S
+        return max(min(cap, self.deadline - time.monotonic()), self.floor)
+
+    def out_of_time(self):
+        return self.deadline - time.monotonic() < self.floor
+
     def list_prs(self, root, state, fields):
         if root.provider == "github":
             args = ["pr", "list", "--state", state]
-            return gh_json(args + (["--limit", "20"] if state == "merged" else []) + ["--json", fields], root.path)
+            return gh_json(args + (["--limit", "20"] if state == "merged" else []) + ["--json", fields],
+                           root.path, self.call_s(root))
         if state == "merged":
-            raw = self.gitlab(root, ["mr", "list", "-F", "json", "--merged", "--per-page", "20"],
-                              "merge_requests?state=merged&order_by=updated_at&per_page=20")
+            raw, _ = self.gitlab_get(root, ["mr", "list", "-F", "json", "--merged", "--per-page", "20"],
+                                     "merge_requests?state=merged&order_by=updated_at&per_page=20")
         else:  # glab lists the opened ones by default
-            raw = self.gitlab(root, ["mr", "list", "-F", "json", "--per-page", "100"],
-                              "merge_requests?state=opened&per_page=100")
-        return [mr_record(m) for m in raw]
+            raw = []
+            for page in range(1, OPEN_MAX_PAGES + 1):
+                data, more = self.gitlab_get(
+                    root, ["mr", "list", "-F", "json", "--per-page", str(OPEN_PER_PAGE), "--page", str(page)],
+                    f"merge_requests?state=opened&per_page={OPEN_PER_PAGE}&page={page}", OPEN_PER_PAGE)
+                raw += data if isinstance(data, list) else [data]
+                if not more:
+                    break
+        try:
+            return [mr_record(m) for m in raw]
+        except (KeyError, TypeError, AttributeError):
+            raise RuntimeError(f"GitLab {root.remote[1]}: unexpected merge request data") from None
 
     def pr_files(self, root, number):
         if root.provider == "github":
-            return [f["path"] for f in gh_json(["pr", "view", str(number), "--json", "files"], root.path).get("files", [])]
-        data = self.gitlab(root, None, f"merge_requests/{number}/changes")
-        return [c.get("new_path", "") for c in data.get("changes", [])]
+            return [f["path"] for f in gh_json(["pr", "view", str(number), "--json", "files"], root.path,
+                                               self.call_s(root)).get("files", [])]
+        data, _ = self.gitlab_get(root, None, f"merge_requests/{number}/changes")
+        try:
+            return [c.get("new_path", "") for c in data.get("changes", [])]
+        except (TypeError, AttributeError):
+            raise RuntimeError(f"GitLab {root.remote[1]}: unexpected merge request data") from None
 
-    def gitlab(self, root, glab_args, api_path):
-        """JSON from GitLab for a root: glab when installed, else the REST API with the token in $gitlab_token_env.
-        The token is only held in memory for the request; nothing printed or stored carries it."""
+    def gitlab_get(self, root, glab_args, api_path, full_page=0):
+        """(JSON, more pages?) from GitLab for a root: glab when installed, else the REST API with the token in
+        $gitlab_token_env. The token is only held in memory for the request; nothing printed or stored carries it."""
         scheme, host, port, project = root.remote
         shown = f"{host}:{port}" if port else host
         glab = shutil.which("glab")
         if glab:
             args = [glab] + glab_args if glab_args else [glab, "api", f"projects/{urllib.parse.quote(project, safe='')}/{api_path}"]
-            code, out, err = run(args, cwd=root.path)
+            code, out, err = run(args, cwd=root.path, timeout=self.call_s(root))
             if code != 0:
                 text = scrub(err or out, os.environ.get(self.token_env, ""), *root.secrets)
-                if any(h in text.lower() for h in AUTH_HINTS):
+                if auth_problem(text):
                     raise NeedsUser(f"glab cannot sign in to {shown}: run `glab auth login --hostname {host}`")
                 raise RuntimeError(f"glab {' '.join(args[1:3])}: {one_line(text)}")
-            return json.loads(out or "[]")
+            data = parse_json(out, f"glab {' '.join(args[1:3])}")
+            return data, bool(full_page and isinstance(data, list) and len(data) >= full_page)  # glab gives no header
+        if not self.token_host(root):
+            raise NeedsUser(f"{shown} looks like GitLab but is not in gitlab_hosts, so no token is sent there: add it to "
+                            f"gitlab_hosts in config.json, or install glab and run `glab auth login --hostname {host}`")
         token = os.environ.get(self.token_env, "")
         if not token:
             raise NeedsUser(f"no GitLab access for {shown}: install glab and run `glab auth login --hostname {host}`, "
                             f"or export {self.token_env} (a token with read_api scope) where the sweep runs")
-        url = f"{scheme}://{shown}/api/v4/projects/{urllib.parse.quote(project, safe='')}/{api_path}"
-        request = urllib.request.Request(url, headers={"PRIVATE-TOKEN": token, "User-Agent": "master-agent-sweep"})
+        request = urllib.request.Request(api_url(root.remote, api_path),
+                                         headers={"PRIVATE-TOKEN": token, "User-Agent": "master-agent-sweep"})
         try:
-            with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as r:
-                return json.loads(r.read() or "[]")
+            with urllib.request.build_opener(NoRedirect).open(request, timeout=self.call_s(root)) as r:
+                more = bool((r.headers.get("X-Next-Page") or "").strip())
+                return parse_json(r.read().decode("utf-8", "replace"), f"GitLab API {shown}"), more
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"GitLab API {shown}: HTTP {e.code} for {project}") from None
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise RuntimeError(scrub(f"GitLab API {shown}: {one_line(e)}", token, *root.secrets)) from None
+
+    def problem(self, key, text):
+        """A failure of a root (or of the docs repo). Alerted once per error text, again after 24 h; after 3 days
+        of failing one last notice and then silence until it recovers. While alerted but silent: a WAIT line."""
+        text = one_line(scrub(text))[:300]
+        now = int(time.time())
+        entry = self.mine["failing"].setdefault(key, {"since": now, "texts": {}, "dropped": False})
+        self.failed.add(key)
+        if entry["dropped"] and not self.show_all:
+            return
+        if not entry["dropped"] and now - entry["since"] >= ALERT_DROP_S:
+            entry["dropped"] = True
+            self.errors.append(f"{key}: still failing after 3 days, no longer reported: {text}")
+            return
+        last = entry["texts"].get(text)
+        if self.show_all or last is None or now - last >= ALERT_REPEAT_S:
+            entry["texts"][text] = now
+            entry["texts"] = dict(sorted(entry["texts"].items(), key=lambda kv: kv[1])[-5:])
+            self.errors.append(f"{key}: {text}")
+        else:
+            self.infos.append(("WAIT", key, f"still failing, alerted already: {text}"))
 
     def guard(self, root, step, *args):
         """Run one PR step of a root; whatever fails stays that root's business."""
@@ -496,6 +666,9 @@ class Sweep:
             root.active = False  # a remote that is not a known host: nothing to watch
         except NeedsUser as e:
             root.active = False
+            # Only the user can fix it: said once a day, and the WAIT line keeps the sweep out of QUIET so the
+            # inbox watch (and with it this root's PRs) is not given up on while they are unwatched.
+            self.infos.append(("WAIT", root.path, f"needs the user: {e}"))
             seen = self.mine["needs_user"]
             today = datetime.date.today().isoformat()
             if self.show_all or seen.get(root.path) != today:
@@ -503,16 +676,23 @@ class Sweep:
                 seen[root.path] = today
         except RuntimeError as e:
             root.active = False
-            self.errors.append(f"{root.path}: {e}")
+            self.problem(root.path, str(e))
+        except (ValueError, KeyError, TypeError, AttributeError) as e:  # a tool printed something unexpected
+            root.active = False
+            self.problem(root.path, f"unexpected output ({type(e).__name__})")
 
     def run(self):
         self.mine, _ = load_state(self.mine_path)
         self.unowned, self.unowned_fresh = load_state(self.duty_path) if self.duty else (None, False)
         roots = self.roots()
+        self.remember_repos()
         for root in roots:
+            if not root.notes and self.out_of_time():
+                self.skip(root)
+                continue
             self.setup(root)
             if root.active:
-                run(["git", "fetch", "-q", "origin"], cwd=root.path)
+                run(["git", "fetch", "-q", "origin"], cwd=root.path, timeout=self.call_s(root))
                 root.trees = worktrees(root.path)
                 self.guard(root, self.open_prs)
         if self.docs:
@@ -521,13 +701,21 @@ class Sweep:
             except NoRemote:
                 pass
             except RuntimeError as e:
-                self.errors.append(f"{self.docs}: {e}")
+                self.problem(self.docs, str(e))
+            except (ValueError, KeyError, TypeError, AttributeError) as e:
+                self.problem(self.docs, f"unexpected output ({type(e).__name__})")
         cd, cd_raw = cd_status(self.cd_host, self.cd_command) if self.cd_configured else (None, "")
         staging = live_sha(cd.get("staging", "")) if cd else ""
         production = live_sha(cd.get("production", "")) if cd else ""
         for root in roots:
             if root.active:
+                if not root.notes and self.out_of_time():
+                    self.skip(root)
+                    continue
                 self.guard(root, self.merged_prs, staging, production)
+        self.mine["starved"] = [r.path for r in self.skipped]
+        for key in [k for k in self.mine["failing"] if k not in self.failed]:
+            del self.mine["failing"][key]  # recovered (or no longer a root with a remote)
         if self.duty and self.cd_configured:
             alert = cd_problem(cd, cd_raw, self.cd_host)
             if alert and (self.show_all or alert != self.unowned["cd_alert"]):
@@ -547,6 +735,11 @@ class Sweep:
         self.report(cd, staging, production)
         if self.errors:  # a real failure (auth, network) of a repo with a remote: after the rest was reported
             raise RuntimeError(one_line("; ".join(self.errors)))
+
+    def skip(self, root):
+        if root not in self.skipped:
+            self.skipped.append(root)
+            self.problem(root.path, "skipped: the sweep ran out of time (an earlier repo was slow); it goes first next time")
 
     def open_prs(self, root):
         fields = "number,title,isDraft,mergeable,headRefName,headRefOid,reviews"
@@ -583,7 +776,9 @@ class Sweep:
                 self.infos.append(("WAIT_BOT", label, self.tag(root, "bot review is clean, waiting for the auto-merge")))
 
     def docs_prs(self):
-        for pr in gh_json(["pr", "list", "--state", "open", "--json", "number,title,isDraft,mergeable"], self.docs):
+        prs = gh_json(["pr", "list", "--state", "open", "--json", "number,title,isDraft,mergeable"], self.docs,
+                      self.call_s())
+        for pr in prs:
             n, label = str(pr["number"]), f"docs#{pr['number']} {pr['title'][:70]}"
             owner, _ = find_owner(self.records, self.repo, pr["number"], key="docs_prs")
             state = self.state_for(owner)

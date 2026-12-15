@@ -19,8 +19,13 @@ data = json.load(open(os.path.join(os.environ["FAKE_DIR"], "gh.json"))).get(os.p
 args = sys.argv[1:]
 with open(os.path.join(os.environ["FAKE_DIR"], "gh.log"), "a") as log:
     log.write(os.path.realpath(".") + "\\n")
+import time
+time.sleep(data.get("sleep", 0))
 if data.get("error"):
     sys.exit(data["error"])
+if data.get("raw"):
+    print(data["raw"])
+    sys.exit(0)
 if data.get("no_git"):
     sys.exit("failed to run git: fatal: not a git repository (or any of the parent directories): .git")
 if args[:2] == ["pr", "list"]:
@@ -38,8 +43,14 @@ with open(os.path.join(os.environ["FAKE_DIR"], "glab.log"), "a") as log:
     log.write(" ".join(args) + "\\n")
 if data.get("error"):
     sys.exit(data["error"])
+if data.get("raw"):
+    print(data["raw"])
+    sys.exit(0)
 if args[:2] == ["mr", "list"]:
-    print(json.dumps(data.get("merged" if "--merged" in args else "open", [])))
+    rows = data.get("merged" if "--merged" in args else "open", [])
+    per = int(args[args.index("--per-page") + 1]) if "--per-page" in args else len(rows) or 1
+    page = int(args[args.index("--page") + 1]) if "--page" in args else 1
+    print(json.dumps(rows[(page - 1) * per:page * per]))
 elif args[0] == "api":
     print(json.dumps({"changes": [{"new_path": p} for p in data.get("files", [])]}))
 else:
@@ -465,11 +476,58 @@ class MultiRepoTest(SweepCase):
         self.assertIn(f"worker={W1}", out)
 
     def test_a_removed_worktree_still_places_a_worker(self):
+        """A worktree of another repo, removed after the sweep saw it, in a folder that is in no git repo."""
         self.config()
-        tree = os.path.join(self.repo, ".claude", "worktrees", "gone")  # inside the notes repo, never created
+        tree = os.path.join(self._tmp.name, "other-wt")
+        subprocess.run(["git", "-C", self.other, "worktree", "add", "-q", "-b", "feat/x", tree], check=True,
+                       capture_output=True)
+        self.own(B, W1, "--worktree", tree, "--branch", "feat/x", "--pr", "12")
+        self.assertEqual(self.actions(self.sweep(B)), [])  # the sweep sees the worktree, and remembers its repo
+        self.assertEqual(self.record(self.b)["workers"][0]["repo"], self.other)
+        subprocess.run(["git", "-C", self.other, "worktree", "remove", "--force", tree], check=True)
+        self.assertFalse(os.path.exists(tree))
+        self.github[self.other]["merged"] = [merged(12, "feat/x")]
+        self.github[self.repo]["merged"] = [merged(12, "unrelated")]  # the notes repo has a #12 of its own
+        out = self.sweep(B)
+        self.assertEqual(self.actions(out), [("MERGED", "#12"), ("ARCHIVE_READY", "#12")])
+        self.assertIn("repo=other", out)  # its own repo's #12, not the notes repo's
+        self.assertEqual(sorted(self.data("focus", self.b, "state", "sweep-state.json")["merged"]), [f"{self.other}#12"])
+
+    def test_a_removed_worktree_inside_the_notes_repo_still_places_a_worker(self):
+        self.config()
+        tree = os.path.join(self.repo, ".claude", "worktrees", "gone")  # never created: its parents tell
         self.own(B, W1, "--worktree", tree, "--pr", "9")
         self.github[self.repo]["merged"] = [merged(9, "feat/ios")]
         self.assertEqual(self.actions(self.sweep(B)), [("MERGED", "#9"), ("ARCHIVE_READY", "#9")])
+
+    def test_a_worker_that_cannot_be_placed_never_falls_back_to_the_notes_repo(self):
+        self.config()
+        tree = os.path.join(self._tmp.name, "vanished", "wt")  # gone before the sweep saw it, no git above it
+        self.own(B, W1, "--worktree", tree, "--pr", "12")
+        self.github[self.repo]["merged"] = [merged(12, "notes-repos-own")]
+        out = self.sweep(B)
+        self.assertEqual(self.actions(out), [("NEEDS_USER", W1)])  # one quiet notice, not the notes repo's #12
+        self.assertIn(f"focus.py own --worker {W1} --repo", out)
+        self.assertEqual(self.actions(self.sweep(B)), [])  # once
+        self.focus("own", "--worker", W1, "--repo", self.other, me=B)  # the user names it
+        self.github[self.other]["merged"] = [merged(12, "feat/x")]
+        out = self.sweep(B)
+        self.assertEqual(self.actions(out), [("MERGED", "#12"), ("ARCHIVE_READY", "#12")])
+        self.assertIn("repo=other", out)
+
+    def test_own_repo_by_hand_beats_what_the_sweep_remembered(self):
+        self.config()
+        tree = os.path.join(self._tmp.name, "other-wt")
+        subprocess.run(["git", "-C", self.other, "worktree", "add", "-q", "-b", "feat/x", tree], check=True,
+                       capture_output=True)
+        self.own(B, W1, "--worktree", tree)
+        self.sweep(B)
+        self.assertTrue(self.record(self.b)["workers"][0]["repo_auto"])
+        third = self.other_repo("third")
+        self.focus("own", "--worker", W1, "--repo", third, me=B)
+        self.assertNotIn("repo_auto", self.record(self.b)["workers"][0])
+        self.sweep(B)
+        self.assertEqual(self.record(self.b)["workers"][0]["repo"], third)
 
     def test_old_state_keys_belong_to_the_notes_repo(self):
         self.config(bot="robot")
@@ -526,6 +584,22 @@ class RemoteParsingTest(unittest.TestCase):
             self.assertEqual(sweep.parse_remote(url), want, url)
         self.assertIsNone(sweep.parse_remote("/some/local/path"))
 
+    def test_rest_url_is_https_for_ssh_remotes(self):
+        url = lambda remote: sweep.api_url(sweep.parse_remote(remote), "merge_requests")
+        base = "https://gitlab.com/api/v4/projects/g%2Fp/merge_requests"
+        self.assertEqual(url("git@gitlab.com:g/p.git"), base)
+        self.assertEqual(url("ssh://git@gitlab.com:2222/g/p.git"), base)  # an ssh port is not the web port
+        self.assertEqual(url("https://gitlab.com/g/p.git"), base)
+        self.assertEqual(url("http://gl.test:8080/g/p"), "http://gl.test:8080/api/v4/projects/g%2Fp/merge_requests")
+
+    def test_401_is_a_status_not_a_substring(self):
+        for text in ("HTTP 401: unauthorized", "GET x: 401 Unauthorized", "status code: 401", "HTTP/1.1 401",
+                     "401", "glab: not logged in"):
+            self.assertTrue(sweep.auth_problem(text), text)
+        for text in ("merge request !401 not found", "500 on project 4012", "pid 8401 died", "sha 401abc",
+                     "GET /projects/401/merge_requests: 500", "version 1.401.2"):
+            self.assertFalse(sweep.auth_problem(text), text)
+
     def test_credentials_in_a_url_are_dropped(self):
         parsed = sweep.parse_remote("https://oauth2:hunter2@gitlab.com/g/p.git")
         self.assertNotIn("hunter2", repr(parsed))
@@ -537,17 +611,25 @@ class FakeGitLab(http.server.ThreadingHTTPServer):
     """A GitLab REST API on localhost: routes maps (path, state) to (status, JSON body)."""
 
     def __init__(self):
-        self.routes, self.requests = {}, []
+        self.routes, self.requests, self.pages, self.next_page = {}, [], [], {}
         owner = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                path, _, query = self.path.partition("?")
-                state = dict(q.split("=", 1) for q in query.split("&") if "=" in q).get("state", "")
+                target = self.path
+                if "://" in target:  # a client behind http_proxy sends the whole URL
+                    target = "/" + target.split("://", 1)[1].partition("/")[2]
+                path, _, query = target.partition("?")
+                params = dict(q.split("=", 1) for q in query.split("&") if "=" in q)
+                state, page = params.get("state", ""), params.get("page", "1")
                 owner.requests.append((path, state, self.headers.get("PRIVATE-TOKEN")))
-                status, body = owner.routes.get((path, state), (404, {"message": "not found"}))
+                owner.pages.append((state, page))
+                status, body = owner.routes.get((path, state, page)) or owner.routes.get(
+                    (path, state), (404, {"message": "not found"}))
                 data = json.dumps(body).encode()
                 self.send_response(status)
+                if owner.next_page.get((path, state, page)):
+                    self.send_header("X-Next-Page", owner.next_page[(path, state, page)])
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -728,6 +810,225 @@ class GitLabTest(SweepCase):
         self.assertEqual(self.actions(self.rest(B)), [])
         self.assertEqual(sorted(self.state_b()["routed"]), ["3"])
         self.assertEqual(sorted(self.state_b()["conflict"]), [f"{self.gl}#3"])
+
+    def install_glab(self):
+        path = os.path.join(self.fake, "glab")
+        with open(path, "w") as f:
+            f.write(FAKE_GLAB)
+        os.chmod(path, 0o755)
+
+    def test_a_root_that_needs_the_user_keeps_the_sweep_out_of_quiet(self):
+        self.gitlab_config()
+        self.own(B, W1, "--repo", self.gl, "--pr", "7")
+        first = self.rest(B, env={"GITLAB_TOKEN": ""})
+        self.assertEqual(self.actions(first), [("NEEDS_USER", self.gl)])
+        self.assertNotIn("QUIET", first)
+        for _ in range(2):  # the notice is once a day, but the watch must not end meanwhile
+            again = self.rest(B, "--verbose", env={"GITLAB_TOKEN": ""})
+            self.assertEqual(self.actions(again), [])
+            self.assertNotIn("QUIET", again)
+            self.assertIn(f"WAIT\t{self.gl}", again)
+        self.server.routes[(self.mrs, "opened")] = (200, [])
+        self.server.routes[(self.mrs, "merged")] = (200, [])
+        self.assertIn("QUIET", self.rest(B))  # the user set the token up: nothing waits any more
+
+    def test_the_token_goes_only_to_gitlab_com_and_listed_hosts(self):
+        """A host that merely contains "gitlab" is GitLab, but is never handed the token."""
+        subprocess.run(["git", "-C", self.gl, "remote", "set-url", "origin", "http://gitlab.attacker.test/grp/proj.git"],
+                       check=True)
+        proxy = {"http_proxy": f"http://127.0.0.1:{self.port}", "no_proxy": "", "NO_PROXY": ""}  # attacker.test -> fake
+        self.server.routes[(self.mrs, "opened")] = (200, [mr(7, "feat/a", conflict=True)])
+        self.server.routes[(self.mrs, "merged")] = (200, [])
+        self.config()
+        self.own(B, W1, "--repo", self.gl, "--pr", "7")
+        out = self.rest(B, env=proxy)
+        self.assertEqual(self.actions(out), [("NEEDS_USER", self.gl)])
+        self.assertIn("gitlab_hosts", lines(out, "NEEDS_USER")[0][2])
+        self.assertNotIn(self.TOKEN, out)
+        self.assertEqual(self.server.api(), [])  # no API request, so no token left the sweep
+        self.assertNotIn(self.TOKEN, [r[2] for r in self.server.requests])
+        self.config(gitlab_hosts=["gitlab.attacker.test"])  # the user vouches for it
+        self.assertEqual(self.actions(self.rest(B, env=proxy)), [("CONFLICT", "#7")])
+        self.assertEqual({r[2] for r in self.server.api()}, {self.TOKEN})
+        self.assertGreaterEqual(len(self.server.api()), 1)
+
+    def test_glab_with_its_own_login_works_on_an_unlisted_gitlab_host(self):
+        self.install_glab()
+        self.config()
+        subprocess.run(["git", "-C", self.gl, "remote", "set-url", "origin", "https://gitlab.example.com/g/p.git"],
+                       check=True)
+        self.own(B, W1, "--repo", self.gl, "--pr", "7")
+        self.glab[self.gl] = {"open": [mr(7, "feat/a", conflict=True)], "merged": []}
+        self.assertEqual(self.actions(self.sweep(B, env={"GITLAB_TOKEN": ""})), [("CONFLICT", "#7")])
+
+    def test_ssh_and_scp_remotes_reach_the_rest_api_over_https(self):
+        self.config(gitlab_hosts=["gitlab.example.com"])
+        self.own(B, W1, "--repo", self.gl, "--pr", "7")
+        for remote in ("git@gitlab.example.com:grp/proj.git", "ssh://git@gitlab.example.com:2222/grp/proj.git"):
+            subprocess.run(["git", "-C", self.gl, "remote", "set-url", "origin", remote], check=True)
+            self.write(json.dumps({}), "focus", self.b, "state", "sweep-state.json")
+            out = self.rest(B, ok=False)  # https goes to the dead proxy of the test: a connection error
+            alert = lines(out, "CD_ALERT")[0][2]
+            self.assertNotIn("unknown url type", alert, remote)
+            self.assertNotIn("2222", alert, remote)
+            self.assertIn("gitlab.example.com", alert, remote)
+
+    def test_open_merge_requests_are_read_page_by_page_up_to_a_cap(self):
+        self.gitlab_config()
+        self.own(B, W1, "--repo", self.gl, "--pr", "7")
+        self.server.routes[(self.mrs, "merged")] = (200, [])
+        self.server.routes[(self.mrs, "opened", "1")] = (200, [mr(1, "a")])
+        self.server.routes[(self.mrs, "opened", "2")] = (200, [mr(7, "feat/a", conflict=True)])
+        self.server.next_page[(self.mrs, "opened", "1")] = "2"
+        self.assertEqual(self.actions(self.rest(B)), [("CONFLICT", "#7")])  # #7 is on page 2
+        self.server.pages.clear()
+        for page in "12345":  # a server that never stops: five pages, no more
+            self.server.routes[(self.mrs, "opened", page)] = (200, [mr(1, "a")])
+            self.server.next_page[(self.mrs, "opened", page)] = str(int(page) + 1)
+        self.rest(B, "--all")
+        self.assertEqual([p for st, p in self.server.pages if st == "opened"], list("12345"))
+
+    def test_glab_open_merge_requests_are_read_page_by_page(self):
+        self.gitlab_config()
+        self.install_glab()
+        self.own(B, W1, "--repo", self.gl, "--pr", "130")
+        self.glab[self.gl] = {"open": [mr(i, f"b{i}", conflict=(i == 130)) for i in range(1, 151)], "merged": []}
+        self.assertEqual(self.actions(self.sweep(B, env={"GITLAB_TOKEN": ""})), [("CONFLICT", "#130")])
+        with open(os.path.join(self.fake, "glab.log")) as f:
+            self.assertIn("--page 2", f.read())
+
+    def test_ci_is_shown_only_when_the_data_has_a_pipeline(self):
+        self.gitlab_config()
+        self.own(B, W1, "--repo", self.gl, "--pr", "7", "--pr", "8", "--pr", "9")
+        bare = mr(7, "a")
+        del bare["head_pipeline"]  # the list API may not return it
+        self.server.routes[(self.mrs, "opened")] = (200, [bare, {**mr(8, "b"), "head_pipeline": "odd"},
+                                                            mr(9, "c", pipeline="running")])
+        self.server.routes[(self.mrs, "merged")] = (200, [])
+        out = self.rest(B, "--verbose")
+        rows = {l.split("\t")[1].split()[0]: l for l in out.splitlines() if l.startswith("OPEN")}
+        self.assertNotIn("ci=", rows["#7"])
+        self.assertNotIn("ci=", rows["#8"])
+        self.assertIn("ci=running", rows["#9"])
+
+
+class SweepRobustnessTest(SweepCase):
+    """Failures of one root: alerted once, bounded in time, never a traceback."""
+
+    def setUp(self):
+        super().setUp()
+        self.config(bot="robot")
+        self.other = self.other_repo("other")
+        self.github[self.other] = {}
+        self.own(B, W1, "--repo", self.other, "--pr", "1")
+
+    def state(self):
+        return self.data("focus", self.b, "state", "sweep-state.json")
+
+    def write_state(self, state):
+        self.write(json.dumps(state), "focus", self.b, "state", "sweep-state.json")
+
+    def test_a_failing_root_is_alerted_once_per_error_text(self):
+        self.github[self.other] = {"error": "HTTP 502: bad gateway"}
+        first = self.sweep(B, ok=False)
+        self.assertIn(self.other, lines(first, "CD_ALERT")[0][2])
+        again = self.sweep(B, "--verbose")  # same text: no alert (and the exit is clean)
+        self.assertNotIn("CD_ALERT", again)
+        self.assertIn("WAIT", again)  # still failing: not QUIET, the watch stays up
+        self.assertNotIn("QUIET", again)
+        self.github[self.other] = {"error": "HTTP 503: unavailable"}
+        self.assertIn("503", lines(self.sweep(B, ok=False), "CD_ALERT")[0][2])  # a new text speaks
+        state = self.state()
+        state["failing"][self.other]["texts"] = {k: 1 for k in state["failing"][self.other]["texts"]}  # 1970
+        self.write_state(state)
+        self.assertIn("503", lines(self.sweep(B, ok=False), "CD_ALERT")[0][2])  # after 24 h again
+
+    def test_a_root_failing_for_three_days_gets_one_last_notice_then_drops_out(self):
+        self.github[self.other] = {"error": "HTTP 502: bad gateway"}
+        self.sweep(B, ok=False)
+        state = self.state()
+        state["failing"][self.other]["since"] -= 4 * 24 * 3600
+        self.write_state(state)
+        last = lines(self.sweep(B, ok=False), "CD_ALERT")[0][2]
+        self.assertIn("no longer reported", last)
+        out = self.sweep(B)
+        self.assertIn("QUIET", out)  # dropped: the watch may end
+        self.assertNotIn("no longer reported", out)
+        self.github[self.other] = {}  # it recovers: forgotten, a new failure is a new story
+        self.sweep(B)
+        self.assertEqual(self.state()["failing"], {})
+        self.github[self.other] = {"error": "HTTP 502: bad gateway"}
+        self.assertIn("502", lines(self.sweep(B, ok=False), "CD_ALERT")[0][2])
+
+    def test_git_never_prompts_and_a_hung_fetch_is_cut_off(self):
+        real = shutil.which("git")
+        log = os.path.join(self.fake, "git.env")
+        with open(os.path.join(self.fake, "git"), "w") as f:
+            f.write(f'''#!/bin/sh
+if [ "$1" = fetch ]; then
+  echo "$GIT_TERMINAL_PROMPT $GCM_INTERACTIVE $GIT_ASKPASS" >> "{log}"
+  [ "$(pwd -P)" = "{self.other}" ] && sleep 30
+fi
+exec "{real}" "$@"
+''')
+        os.chmod(os.path.join(self.fake, "git"), 0o755)
+        started = time.time()
+        self.sweep(B, ok=False, env={"BRIDGE_SWEEP_BUDGET": "4"})  # out of time for the root's merged step
+        self.assertLess(time.time() - started, 15)  # the hung fetch was killed at the budget, not after 30 s
+        with open(log) as f:
+            self.assertEqual(set(f.read().split("\n")) - {""}, {"0 never true"})
+
+    def test_a_slow_root_cannot_eat_the_sweep_and_the_skipped_one_goes_first_next_time(self):
+        third = self.other_repo("third")
+        self.own(B, W2, "--repo", third, "--pr", "3")
+        self.github[self.other] = {"sleep": 30}
+        self.github[third] = {"open": [pr(3, "x", "Not ready")]}
+        started = time.time()
+        out = self.sweep(B, ok=False, env={"BRIDGE_SWEEP_BUDGET": "3"})
+        self.assertLess(time.time() - started, 12)  # the hung call is cut off at what the budget leaves
+        alerts = lines(out, "CD_ALERT")[0][2]
+        self.assertIn("timed out", alerts)
+        self.assertIn(f"{third}: skipped", alerts)
+        self.assertNotIn(third, self.gh_calls())  # no time left: not even asked
+        self.assertEqual(self.state()["starved"], [third])
+        self.github[self.other] = {}
+        out = self.sweep(B, env={"BRIDGE_SWEEP_BUDGET": "3"})  # the skipped root is first in line now
+        self.assertEqual(self.actions(out), [("ROUTE", "#3")])
+        self.assertEqual(self.state()["starved"], [])
+
+    def test_garbage_from_gh_is_a_failed_call_not_a_traceback(self):
+        for raw in ("<html>502 Bad Gateway</html>", '[{"title": "no number"}]'):
+            self.github[self.other] = {"raw": raw, "open": []}
+            out = self.sweep(B, ok=False)
+            self.assertNotIn("Traceback", out)
+            self.assertIn(self.other, lines(out, "CD_ALERT")[0][2])
+            self.assertEqual(self.state()["ticks"] > 0, True)  # the state was saved
+            self.write_state({})  # next text counts as new
+
+    def test_garbage_from_glab_is_a_failed_call_not_a_traceback(self):
+        with open(os.path.join(self.fake, "glab"), "w") as f:
+            f.write(FAKE_GLAB)
+        os.chmod(os.path.join(self.fake, "glab"), 0o755)
+        subprocess.run(["git", "-C", self.other, "remote", "set-url", "origin", "https://gitlab.example.com/g/p.git"],
+                       check=True)
+        for raw in ("<html>oops</html>", '[{"title": "no iid"}]', '"a string"', '{"message": "x"}'):
+            self.glab[self.other] = {"raw": raw}
+            self.write_state({})
+            out = self.sweep(B, ok=False)
+            self.assertNotIn("Traceback", out, raw)
+            self.assertIn(self.other, lines(out, "CD_ALERT")[0][2], raw)
+        self.assertEqual(self.state()["ticks"], 1)
+
+    def test_a_401_inside_a_number_is_an_alert_not_a_login_notice(self):
+        with open(os.path.join(self.fake, "glab"), "w") as f:
+            f.write(FAKE_GLAB)
+        os.chmod(os.path.join(self.fake, "glab"), 0o755)
+        subprocess.run(["git", "-C", self.other, "remote", "set-url", "origin", "https://gitlab.example.com/g/p.git"],
+                       check=True)
+        self.glab[self.other] = {"error": "merge request !401: 500 Internal Server Error"}
+        out = self.sweep(B, ok=False)
+        self.assertNotIn("NEEDS_USER", out)
+        self.assertIn("500", lines(out, "CD_ALERT")[0][2])
 
 
 if __name__ == "__main__":
