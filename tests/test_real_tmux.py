@@ -182,6 +182,32 @@ class ServerConfigTest(RealCase):
         self.assertNotIn("base-index 7", shown)
 
 
+class AccountTest(RealCase):
+    """A pane gets the SERVER's environment: a server that already holds another master's CLAUDE_CONFIG_DIR must not
+    decide the worker's account. The stub writes its own `env` to a file before it behaves like the TUI."""
+
+    def test_the_pane_runs_under_the_masters_account_not_the_one_the_server_holds(self):
+        subprocess.run([TMUX, "-L", self.socket, "-f", "/dev/null", "new-session", "-d", "-s", "keep", "sleep", "600"],
+                       check=True, env={**os.environ, "CLAUDE_CONFIG_DIR": "/tmp/other"})  # an old server
+        shown = subprocess.run([TMUX, "-L", self.socket, "show-environment", "-g", "CLAUDE_CONFIG_DIR"],
+                               capture_output=True, text=True).stdout
+        self.assertEqual(shown.strip(), "CLAUDE_CONFIG_DIR=/tmp/other")
+        stub = self.env["BRIDGE_CLAUDE"]
+        for name, mine in (("unset", None), ("set", "/tmp/mine")):
+            dump = os.path.join(self._tmp.name, name + ".env")
+            self.env["BRIDGE_CLAUDE"] = "sh -c 'env > " + shlex.quote(dump) + "; exec " + stub + " \"$@\"' sh"
+            self.env.pop("CLAUDE_CONFIG_DIR", None)
+            if mine:
+                self.env["CLAUDE_CONFIG_DIR"] = mine
+            out = self.worker("start", "--name", name, "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="x")
+            self.until(lambda: os.path.exists(dump) and os.path.getsize(dump), "the pane's env dump")
+            with open(dump) as f:
+                got = [l for l in f.read().splitlines() if l.startswith("CLAUDE_CONFIG_DIR")]
+            self.assertEqual(got, ["CLAUDE_CONFIG_DIR=" + mine] if mine else [], out)
+            self.assertIn("NOTICE\ttmux server has CLAUDE_CONFIG_DIR=/tmp/other", out)
+            self.assertIn("acct=" + (os.path.basename(mine) if mine else "default"), self.worker("status", "--name", name))
+
+
 class PasteTest(RealCase):
     """Regression: tmux pastes an ESC (and any control character) as the literal `^[`, so a brief with colour codes
     never matched its ledger hash and came back to the master as the user's message."""

@@ -22,6 +22,34 @@ def out(*fields):
     LINES.append("\t".join(str(f) for f in fields))
 
 
+def account():
+    """The master's Claude account: its CLAUDE_CONFIG_DIR ('' = the default, ~/.claude). A worker always runs under it."""
+    return os.environ.get("CLAUDE_CONFIG_DIR") or ""
+
+
+def resume_account(meta):
+    """The CLAUDE_CONFIG_DIR a resumed session must run under ('' = unset = ~/.claude): `claude --resume <id>` finds the
+    session only in the dir that holds it. The account recorded at start, else the dir whose projects/ holds the
+    transcript, else the master's."""
+    if "account" in meta:
+        return meta["account"] or ""
+    path = common.find_transcript(meta.get("session_id"))
+    if not path:
+        return account()
+    root = os.path.realpath(os.path.dirname(os.path.dirname(os.path.dirname(path))))
+    default = os.path.realpath(os.path.expanduser("~/.claude"))
+    if root == os.path.realpath(account() or default):  # the master's own dir
+        return account()
+    return "" if root == default else root
+
+
+def acct_label(meta):
+    """`default` or the config dir's basename, for `status` (`?`: a worker started before the account was saved)."""
+    if "account" not in meta:
+        return "?"
+    return os.path.basename(meta["account"].rstrip("/")) or "default" if meta["account"] else "default"
+
+
 def one_line(text):
     return str(text).replace("\r", "").replace("\n", "\\n").replace("\t", " ")
 
