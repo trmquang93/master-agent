@@ -398,8 +398,9 @@ def cmd_doctor(a):
     if mine and watched:
         checks.append(("waiter", waiter_alive(waiter_pid(notes, mine["id"])),
                        "ends the next turn (Stop hook); none yet is normal right after start"))
-    checks.append(("sessions-cache", common.cached_sessions(notes) is not None,
-                   "call List sessions (include_archived) once: the hook caches it"))
+    if not common.identity()["host"].startswith("cli_"):  # the CLI has no list_sessions to cache
+        checks.append(("sessions-cache", common.cached_sessions(notes) is not None,
+                       "call List sessions (include_archived) once: the hook caches it"))
     checks.append(("gitignore", notes_ignored(notes), f"python3 -I {HERE}/bridge.py start (adds it to .git/info/exclude)"))
     patterns = common.load_json(os.path.join(notes, "config.json"), {}).get("guard_bash")
     checks.append(("guard_bash", guard_bash_ok(patterns), "config.json guard_bash: a list of valid regexes "

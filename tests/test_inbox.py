@@ -87,6 +87,12 @@ class HookTest(InboxCase):
         event, = self.inbox(b)
         self.assertEqual((event["type"], event["host"], event["text"]), ("stop", W1, "PR opened"))
 
+    def test_cli_event_host_is_cli_id_when_only_the_session_id_is_set(self):
+        a, _ = self.two()
+        self.stop(None, cli="zzzz9999-cli")
+        event, = self.inbox(a)
+        self.assertEqual((event["type"], event["host"], event["session"]), ("unowned", "cli_zzzz9999-cli", "zzzz9999-cli"))
+
     def test_hook_ignores_master_stops(self):
         a, b = self.two()
         self.stop(A)

@@ -322,7 +322,7 @@ def cmd_hook():
     ids = {sid, os.path.splitext(os.path.basename(transcript))[0]} - {""}
     text = one_line(data.get("last_assistant_message")) or (last_text(transcript) if transcript else "")
     event = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "session": sid,
-             "host": os.environ.get("CLAUDE_CODE_HOST_SESSION_ID", ""), "cwd": cwd, "text": text}
+             "host": common.host_id(), "cwd": cwd, "text": text}
     root = repo_root(cwd)
     projects = {}
     for entry in bridges:

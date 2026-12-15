@@ -117,6 +117,45 @@ class IsolationTest(HookCase):
                     self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""), (me, event, payload))
 
 
+class CliHostTest(HookCase):
+    """The plain CLI has only CLAUDE_CODE_SESSION_ID: the hook's gate 1 reads the id `cli_<id>` from it."""
+    MASTER, OTHER = "cli-master11", "cli-other222"
+
+    def test_registered_cli_master_gets_output_and_other_cli_sessions_none(self):
+        self.create("web", me=None, cli=self.MASTER)  # registers `cli_<id>` in masters.json
+        with open(os.path.join(os.path.dirname(self.registry), "masters.json")) as f:
+            self.assertEqual(list(json.load(f)), ["cli_" + self.MASTER])
+        payload = json.dumps({"prompt": "ok"})
+        r = self.run_script("bridge-hook.py", ["prompt"], me=None, cli=self.MASTER, stdin=payload)
+        self.assertIn("memory.py add", self.context(r))
+        r = self.run_script("bridge-hook.py", ["prompt"], me=None, cli=self.OTHER, stdin=payload)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+
+class HostIdTest(unittest.TestCase):
+    """bridge-hook.py repeats host_id() before any bridge import (gate 1, and it exits at import for a
+    non-master, so its HOST line is evaluated alone): the two must never drift."""
+    CODE = ("import ast, json, os, sys; sys.path.insert(0, %r); import bridge_common; "
+            "tree = ast.parse(open(%r).read()); "
+            "node = next(n for n in tree.body if isinstance(n, ast.Assign) and n.targets[0].id == 'HOST'); "
+            "hook = eval(compile(ast.Expression(node.value), 'bridge-hook.py', 'eval'), {'os': os}); "
+            "print(json.dumps([hook, bridge_common.host_id()]))" % (SKILL, os.path.join(SKILL, "bridge-hook.py")))
+
+    def ids(self, env):
+        r = subprocess.run([sys.executable, "-I", "-c", self.CODE], capture_output=True, text=True,
+                           env={"PATH": os.environ["PATH"], **env})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_hook_and_common_agree_for_every_env_combination(self):
+        both = {"CLAUDE_CODE_HOST_SESSION_ID": "local_h", "CLAUDE_CODE_SESSION_ID": "c1"}
+        for env, want in ((both, "local_h"), ({"CLAUDE_CODE_HOST_SESSION_ID": "local_h"}, "local_h"),
+                          ({"CLAUDE_CODE_SESSION_ID": "c1"}, "cli_c1"), ({}, ""),
+                          ({"CLAUDE_CODE_HOST_SESSION_ID": "", "CLAUDE_CODE_SESSION_ID": ""}, "")):
+            with self.subTest(env=env):
+                self.assertEqual(self.ids(env), [want, want])
+
+
 class PostToolTest(HookCase):
     def setUp(self):
         super().setUp()

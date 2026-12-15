@@ -27,7 +27,7 @@ flowchart LR
 
 | Needs | Why |
 | --- | --- |
-| Claude desktop app (Code tab) | Uses its session tools: `mcp__ccd_session__*`, `mcp__ccd_session_mgmt__*`, `mcp__ccd_pr__*`. It does not work in the plain CLI |
+| Claude desktop app (Code tab), or the plain CLI | The app gives session tools (`mcp__ccd_session__*`, `mcp__ccd_session_mgmt__*`, `mcp__ccd_pr__*`). In the CLI the master is `cli_<session id>` (new on every restart: `start` asks which focus to continue; attach with the user's word, `--force` inside the heartbeat window) and workers are background `Agent`s, owned by hand with `focus.py own`; `Agent` has no cwd option, so a worker's brief gives the absolute path of its repo and it runs `git -C <repo> worktree add` there |
 | `python3` (3.9+) | The helper scripts (stdlib only) |
 | `gh` CLI, signed in | PR, review and CI status in the sweep |
 | A git repository | The notes folder lives in `<repo>/.claude/session-bridge-notes/` |
