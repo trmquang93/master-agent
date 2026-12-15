@@ -200,7 +200,16 @@
 
   function canType() { return state.mode === "write" && state.typing && state.sel && state.panes[state.sel]; }
 
-  function typeText(text) { if (canType() && text) send({ t: "in", p: state.sel, d: text.slice(0, state.maxInput) }); }
+  // The server's limit counts UTF-8 bytes (a frame is capped in bytes), so cut by bytes, never inside a character.
+  function clipBytes(text, max) {
+    const enc = new TextEncoder();
+    if (enc.encode(text).length <= max) return text;
+    let out = "", n = 0;
+    for (const ch of text) { n += enc.encode(ch).length; if (n > max) break; out += ch; }
+    return out;
+  }
+
+  function typeText(text) { if (canType() && text) send({ t: "in", p: state.sel, d: clipBytes(text, state.maxInput) }); }
   function pressKey(name) { if (canType()) send({ t: "key", p: state.sel, k: name }); }
 
   function drawTarget() {

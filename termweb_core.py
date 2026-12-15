@@ -28,10 +28,11 @@ COOKIE_MAX_AGE_S = 12 * 3600
 MAX_CLIENTS = 2
 FAIL_LOCK_AFTER = 10
 FAIL_LOCK_S = 60
-FAIL_EXIT_AFTER = 50
+FAIL_EXIT_AFTER = 50  # ... within FAIL_EXIT_WINDOW_S: old failures decay, so stale-cookie reloads cannot add up for hours
+FAIL_EXIT_WINDOW_S = 60
 INPUT_PER_S = 50
 FRAME_MAX = 64 * 1024  # one websocket message, either way
-PASTE_MAX = 60000  # characters of one input frame (fits a 64 KB frame)
+PASTE_MAX = 60000  # UTF-8 bytes of one input frame's text (fits a 64 KB frame, whose limit counts bytes too)
 HIST_CHUNK = 500
 HIST_TOTAL = 5000
 FPS_INTERVAL = 0.1
@@ -160,7 +161,7 @@ class Auth:
         self.clock = clock
         self.codes = []  # [(digest, expires)]
         self.cookies = []  # [(digest, expires)]
-        self.fails = 0
+        self.fail_log = []  # times of the failures that still count toward the exit threshold
         self.fail_times = []
         self.locked_until = 0.0
         self.lock = threading.Lock()
@@ -177,7 +178,7 @@ class Auth:
 
     def _fail(self):
         now = self.clock()
-        self.fails += 1
+        self._note(now)
         self.fail_times = [t for t in self.fail_times if now - t < FAIL_LOCK_S] + [now]
         if len(self.fail_times) >= FAIL_LOCK_AFTER:
             self.locked_until = now + FAIL_LOCK_S
@@ -188,7 +189,7 @@ class Auth:
         with self.lock:
             now = self.clock()
             if self.locked():
-                self.fails += 1  # attempts during a lockout still count toward the exit threshold
+                self._note(now)  # attempts during a lockout still count toward the exit threshold
                 return None
             given = _digest(code or "")
             found = None
@@ -199,6 +200,7 @@ class Auth:
                 self._fail()
                 return None
             self.codes.remove(found)
+            self.fail_log = []  # a good login: the earlier failures were typos or stale tabs
             cookie = secrets.token_urlsafe(32)
             self.cookies = (self.cookies + [(_digest(cookie), now + COOKIE_MAX_AGE_S)])[-MAX_COOKIES:]
             return cookie
@@ -211,9 +213,19 @@ class Auth:
             for digest, expires in self.cookies:
                 if hmac.compare_digest(digest, given) and expires > now:
                     ok = True
-            if not ok:
+            if ok:
+                self.fail_log = []  # (the lockout window in fail_times is left alone)
+            else:
                 self._fail()
             return ok
+
+    def _note(self, now):
+        self.fail_log = [t for t in self.fail_log if now - t < FAIL_EXIT_WINDOW_S] + [now]
+
+    @property
+    def fails(self):
+        now = self.clock()
+        return sum(1 for t in self.fail_log if now - t < FAIL_EXIT_WINDOW_S)
 
     @property
     def must_exit(self):
@@ -430,7 +442,9 @@ KEYS = {"enter": "\r", "esc": "\x1b", "tab": "\t", "shift-tab": "\x1b[Z", "backs
 
 
 def key_bytes(name):
-    """The bytes a named key sends, or None. ctrl-a .. ctrl-z map to 0x01 .. 0x1a."""
+    """The bytes a named key sends, or None (also for anything that is not a string). ctrl-a .. ctrl-z map to 0x01 .. 0x1a."""
+    if not isinstance(name, str):
+        return None
     if name in KEYS:
         return KEYS[name]
     found = re.fullmatch(r"ctrl-([a-z])", name or "")
@@ -438,10 +452,13 @@ def key_bytes(name):
 
 
 def sanitize_paste(text):
-    """Typed or pasted text: control characters go, except newline and tab; ESC always; at most PASTE_MAX characters."""
-    out = []
-    for ch in text[:PASTE_MAX]:
+    """Typed or pasted text: control characters go, except newline and tab; ESC always; at most PASTE_MAX UTF-8 bytes."""
+    out, size = [], 0
+    for ch in text:
         if ch in "\n\t" or (unicodedata.category(ch) != "Cc" and ch not in "  "):
+            size += len(ch.encode("utf-8", "surrogatepass"))
+            if size > PASTE_MAX:
+                break
             out.append(ch)
     return "".join(out)
 

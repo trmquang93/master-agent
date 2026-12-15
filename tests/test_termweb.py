@@ -2,6 +2,8 @@
 Core logic (auth, gate, diffs, keys, hub) runs against tests/fake_iterm.py and tests/fake_tailscale.py; the CLI runs
 against tests/fake_termweb_server.py. The real thing is tests/test_real_termweb.py (opt-in)."""
 import asyncio
+import contextlib
+import io
 import json
 import os
 import re
@@ -115,6 +117,46 @@ class AuthTest(unittest.TestCase):
         for _ in range(core.FAIL_EXIT_AFTER):
             self.auth.redeem("wrong")
         self.assertTrue(self.auth.must_exit)
+
+    def test_failures_older_than_a_minute_do_not_count_toward_the_exit(self):
+        for _ in range(core.FAIL_EXIT_AFTER - 1):
+            self.auth.cookie_ok("stale")
+        self.clock.t += core.FAIL_EXIT_WINDOW_S + 1
+        for _ in range(core.FAIL_EXIT_AFTER - 1):  # another 49 a minute later: 98 over the life, never 50 in a window
+            self.auth.cookie_ok("stale")
+        self.assertFalse(self.auth.must_exit)
+        self.auth.cookie_ok("stale")  # the 50th inside one window
+        self.assertTrue(self.auth.must_exit)
+        self.clock.t += core.FAIL_EXIT_WINDOW_S + 1
+        self.assertFalse(self.auth.must_exit)
+
+    def test_a_good_login_or_cookie_clears_the_exit_count(self):
+        cookie = self.auth.redeem(self.auth.mint_code())
+        for _ in range(core.FAIL_EXIT_AFTER - 1):
+            self.auth.cookie_ok("stale")
+        self.assertEqual(self.auth.fails, core.FAIL_EXIT_AFTER - 1)
+        self.assertTrue(self.auth.cookie_ok(cookie))
+        self.assertEqual(self.auth.fails, 0)
+        self.auth.cookie_ok("stale")  # one more is the 1st, not the 50th
+        self.assertFalse(self.auth.must_exit)
+
+    def test_a_good_code_clears_the_exit_count_too(self):
+        for _ in range(core.FAIL_LOCK_AFTER - 1):
+            self.auth.redeem("wrong")
+        self.assertEqual(self.auth.fails, core.FAIL_LOCK_AFTER - 1)
+        self.assertTrue(self.auth.redeem(self.auth.mint_code()))
+        self.assertEqual(self.auth.fails, 0)
+
+    def test_the_lockout_is_unchanged_inside_the_window_and_a_good_cookie_does_not_lift_it(self):
+        cookie = self.auth.redeem(self.auth.mint_code())
+        for _ in range(core.FAIL_LOCK_AFTER - 1):
+            self.assertIsNone(self.auth.redeem("wrong"))
+        self.assertFalse(self.auth.locked())
+        self.assertTrue(self.auth.cookie_ok(cookie))  # a success does not reset the lockout count
+        self.assertIsNone(self.auth.redeem("wrong"))
+        self.assertTrue(self.auth.locked())
+        self.clock.t += core.FAIL_LOCK_S + 1
+        self.assertFalse(self.auth.locked())
 
     def test_three_cookies_at_most_and_they_expire(self):
         cookies = [self.auth.redeem(self.auth.mint_code()) for _ in range(4)]
@@ -369,6 +411,12 @@ class PageTest(unittest.TestCase):
         self.assertNotIn("maximum-scale", meta)
         self.assertNotRegex(html, r"touch-action:\s*(none|manipulation)")
 
+    def test_typed_text_is_clipped_by_utf8_bytes_like_the_server(self):
+        js = self.read("termweb_page.js")
+        self.assertRegex(js, r"d: clipBytes\(text, state\.maxInput\)")
+        self.assertIn("TextEncoder", js)
+        self.assertNotIn("text.slice(0, state.maxInput)", js)
+
     def test_the_bar_has_size_fit_and_raw_buttons(self):
         html = self.read("termweb_page.html")
         for ident in ("fsdown", "fsup", "fsfit", "raw"):
@@ -383,13 +431,139 @@ class KeysTest(unittest.TestCase):
         self.assertEqual(core.key_bytes("esc"), "\x1b")
         self.assertEqual(core.key_bytes("up"), "\x1b[A")
         self.assertEqual(core.key_bytes("shift-tab"), "\x1b[Z")
-        for bad in ("ctrl-1", "ctrl-C", "f13", "", None, "ctrl-ab"):
+        for bad in ("ctrl-1", "ctrl-C", "f13", "", None, "ctrl-ab", ["enter"], 5, {"a": 1}, True):
             self.assertIsNone(core.key_bytes(bad))
 
     def test_paste_sanitiser(self):
         self.assertEqual(core.sanitize_paste("a\x1b[31mb\x00c\x03d\r\ne\tf\x7f"), "a[31mbcd\nef".replace("ef", "e\tf"))
         self.assertEqual(len(core.sanitize_paste("x" * 100000)), core.PASTE_MAX)
         self.assertEqual(core.sanitize_paste("line1\nline2\nline3"), "line1\nline2\nline3")
+
+    def test_the_paste_limit_counts_bytes_like_the_frame_limit(self):
+        for text, width in (("ễ", 3), ("日", 3), ("😀", 4), ("é", 2)):
+            with self.subTest(char=text):
+                cut = core.sanitize_paste(text * 30000)
+                self.assertLessEqual(len(cut.encode()), core.PASTE_MAX)
+                self.assertGreater(len(cut.encode()), core.PASTE_MAX - width)  # as much as fits, whole characters only
+                self.assertEqual(len(cut), core.PASTE_MAX // width)
+        short = "ễ" * 1000
+        self.assertEqual(core.sanitize_paste(short), short)
+
+
+class ServerGlueTest(unittest.TestCase):
+    """termweb_server.py without iterm2 or websockets: the request hook and the bind check, driven by fakes."""
+    IP, PORT = "100.64.0.7", 4000
+
+    @classmethod
+    def setUpClass(cls):
+        import termweb_server
+        cls.server = termweb_server
+
+    def setUp(self):
+        self.logged = []
+        self.auth = core.Auth()
+        peers = type("P", (), {"allowed": lambda s, ip: ip != "100.64.0.99"})()
+        gate = core.Gate(self.IP, self.PORT, self.auth, peers, {"/": (b"<html>", "text/html")}, "fake-mac.tail1.ts.net")
+        self.hook = self.server.make_process_request({"g": gate}, lambda *a, **k: self.logged.append(a))
+        self.host = f"{self.IP}:{self.PORT}"
+
+    def call(self, path, peer="100.64.0.5", method="GET", **hdr):
+        class Resp:
+            def __init__(self, status, body):
+                self.status, self.body, self.headers = int(status), body, {}
+
+        class Conn:
+            remote_address = (peer, 5555)
+            respond = staticmethod(lambda status, body: Resp(status, body))
+
+        request = type("R", (), {"method": method, "path": path, "headers": {"host": self.host, **hdr}})()
+        return asyncio.run(self.hook(Conn(), request))
+
+    def test_a_websocket_is_let_through_only_with_a_good_cookie_origin_host_and_peer(self):
+        cookie = self.auth.redeem(self.auth.mint_code())
+        good = {"cookie": f"tw={cookie}", "origin": f"http://{self.host}"}
+        self.assertIsNone(self.call("/ws", **good))
+        self.assertEqual(self.call("/ws", origin=good["origin"]).status, 401)  # no cookie
+        self.assertEqual(self.call("/ws", cookie="tw=wrong", origin=good["origin"]).status, 401)
+        self.assertEqual(self.call("/ws", cookie=good["cookie"]).status, 403)  # no Origin
+        self.assertEqual(self.call("/ws", peer="100.64.0.99", **good).status, 403)  # a peer that is not ours
+        self.assertEqual(self.call("/ws", method="POST", **good).status, 405)
+        self.assertTrue(any(entry[0] == "denied" for entry in self.logged))
+
+    def test_pages_and_the_login_go_through_the_gate_with_its_headers(self):
+        page = self.call("/")
+        self.assertEqual(page.status, 200)
+        self.assertEqual(page.body, "<html>")
+        self.assertIn("Content-Security-Policy", page.headers)
+        self.assertEqual(self.call("/auth", **{"x-termweb-code": "wrong"}).status, 403)
+        ok = self.call("/auth", **{"x-termweb-code": self.auth.mint_code()})
+        self.assertEqual(ok.status, 204)
+        self.assertIn("HttpOnly", ok.headers["Set-Cookie"])
+        self.assertTrue(any(entry[0] == "auth_ok" for entry in self.logged))
+        self.assertEqual(self.call("/nope").status, 404)
+
+    def test_a_request_whose_headers_cannot_be_read_is_a_400(self):
+        class Bad:
+            method, path = "GET", "/ws"
+            headers = property(lambda s: 1 / 0)
+
+        class Conn:
+            remote_address = ("100.64.0.5", 1)
+            respond = staticmethod(lambda status, body: int(status))
+
+        self.assertEqual(asyncio.run(self.hook(Conn(), Bad())), 400)
+
+    # ---- the bind check
+
+    class FakeServer:
+        def __init__(self, hosts):
+            self.sockets = [type("S", (), {"getsockname": lambda s, h=h: (h, 4000)})() for h in hosts]
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    def listen(self, bind, reports=None):
+        """Run listen() with a fake websockets.serve; `reports` is the host the fake socket claims (default: the one asked)."""
+        calls, made = [], []
+
+        async def serve(handler, host, port, **kw):
+            calls.append((host, port, kw))
+            made.append(self.FakeServer([reports or host]))
+            return made[0]
+
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                result = asyncio.run(self.server.listen(serve, None, self.hook, bind))
+        except SystemExit as e:
+            return calls, made, e.code, err.getvalue()
+        return calls, made, result, err.getvalue()
+
+    def test_the_listener_asks_for_exactly_the_given_tailscale_address_and_our_hook(self):
+        calls, made, result, _ = self.listen(self.IP)
+        self.assertIs(result, made[0])
+        self.assertFalse(made[0].closed)
+        self.assertEqual([c[:2] for c in calls], [(self.IP, 0)])
+        self.assertIs(calls[0][2]["process_request"], self.hook)
+        self.assertEqual(calls[0][2]["max_size"], core.FRAME_MAX)
+
+    def test_a_listener_bound_anywhere_else_is_closed_and_refused(self):
+        for actual in ("0.0.0.0", "127.0.0.1", "::", "192.168.1.5"):
+            with self.subTest(bound=actual):
+                calls, made, code, err = self.listen(self.IP, reports=actual)
+                self.assertEqual(code, 2)
+                self.assertTrue(made[0].closed)
+                self.assertIn("refusing to run", err)
+
+    def test_a_listener_that_got_an_extra_socket_is_refused_too(self):
+        async def serve(handler, host, port, **kw):
+            self.extra = self.FakeServer([host, "0.0.0.0"])
+            return self.extra
+
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            asyncio.run(self.server.listen(serve, None, self.hook, self.IP))
+        self.assertTrue(self.extra.closed)
 
 
 class LifetimeTest(unittest.TestCase):
@@ -544,6 +718,31 @@ class HubTest(unittest.TestCase):
             client = hub.add_client()
             await hub.on_message(client, json.dumps({"t": "in", "p": "A", "d": "y" * 100000}))
             self.assertEqual(len(api.sent[0][1]), core.PASTE_MAX)
+        self.serve(body, write=True)
+
+    def test_a_wide_character_paste_is_cut_by_bytes_and_fits_one_frame(self):
+        async def body(api, hub):
+            await self.settle()
+            client = hub.add_client()
+            frame = json.dumps({"t": "in", "p": "A", "d": "ễ" * 30000}, ensure_ascii=False)  # 30k chars = 90 KB
+            await hub.on_message(client, frame)
+            sent = api.sent[0][1]
+            self.assertLessEqual(len(sent.encode()), core.PASTE_MAX)
+            self.assertLessEqual(len(json.dumps({"t": "in", "p": "A", "d": sent}, ensure_ascii=False).encode()), core.FRAME_MAX)
+        self.serve(body, write=True)
+
+    def test_a_key_frame_whose_name_is_not_a_string_gets_the_normal_error(self):
+        async def body(api, hub):
+            await self.settle()
+            client = hub.add_client()
+            drain(client)
+            for k in (["enter"], 5, {"a": 1}, None, True):
+                await hub.on_message(client, json.dumps({"t": "key", "p": "A", "k": k}))
+            errors = [m for m in drain(client) if m.get("t") == "err"]
+            self.assertEqual([m["m"] for m in errors], ["nothing to send"] * 5)
+            self.assertEqual(api.sent, [])
+            await hub.on_message(client, json.dumps({"t": "key", "p": "A", "k": "enter"}))  # still works afterwards
+            self.assertEqual(api.sent[-1][1], "\r")
         self.serve(body, write=True)
 
     def test_a_new_pane_a_closed_pane_and_a_closed_tab(self):

@@ -185,6 +185,42 @@ def refuse(message):
     sys.exit(2)
 
 
+def make_process_request(gate, log):
+    """The websockets hook that runs before every handshake: the Gate (in gate["g"]) decides; None lets a websocket
+    through, anything else is the HTTP answer."""
+    async def process_request(conn, request):
+        peer = (conn.remote_address or ("",))[0]
+        try:
+            hdr = {n: request.headers.get(n, "") for n in ("host", "origin", "cookie", "x-termweb-code")}
+        except Exception:
+            return conn.respond(http.HTTPStatus.BAD_REQUEST, "bad request\n")
+        result = await asyncio.to_thread(gate["g"].route, request.method, request.path, hdr, peer)
+        if result["kind"] == "ws":
+            return None
+        if result["status"] == 403 or result["status"] == 401:
+            log("denied", peer)
+        elif result["status"] == 204:
+            log("auth_ok", peer)
+        resp = conn.respond(http.HTTPStatus(result["status"]), result["body"].decode("utf-8", "replace"))
+        for name, value in result["headers"].items():
+            if name in resp.headers:
+                del resp.headers[name]
+            resp.headers[name] = value
+        return resp
+    return process_request
+
+
+async def listen(serve, handler, process_request, bind):
+    """Start the websocket server on exactly `bind` (port 0) and refuse to run if the sockets are bound anywhere else."""
+    server = await serve(handler, bind, 0, process_request=process_request, max_size=core.FRAME_MAX,
+                         compression="deflate", ping_interval=20, ping_timeout=20)
+    bound = {s.getsockname()[0] for s in server.sockets}
+    if bound != {bind}:
+        server.close()
+        refuse(f"termweb: bound {sorted(bound)} instead of {bind}: refusing to run")
+    return server
+
+
 async def serve_main(args):
     import iterm2
     import websockets
@@ -215,26 +251,7 @@ async def serve_main(args):
     pages = {"/": (open(os.path.join(HERE, "termweb_page.html"), "rb").read(), "text/html; charset=utf-8"),
              "/app.js": (open(os.path.join(HERE, "termweb_page.js"), "rb").read(), "text/javascript; charset=utf-8")}
     gate = {}
-
-    async def process_request(conn, request):
-        peer = (conn.remote_address or ("",))[0]
-        try:
-            hdr = {n: request.headers.get(n, "") for n in ("host", "origin", "cookie", "x-termweb-code")}
-        except Exception:
-            return conn.respond(http.HTTPStatus.BAD_REQUEST, "bad request\n")
-        result = await asyncio.to_thread(gate["g"].route, request.method, request.path, hdr, peer)
-        if result["kind"] == "ws":
-            return None
-        if result["status"] == 403 or result["status"] == 401:
-            log("denied", peer)
-        elif result["status"] == 204:
-            log("auth_ok", peer)
-        resp = conn.respond(http.HTTPStatus(result["status"]), result["body"].decode("utf-8", "replace"))
-        for name, value in result["headers"].items():
-            if name in resp.headers:
-                del resp.headers[name]
-            resp.headers[name] = value
-        return resp
+    process_request = make_process_request(gate, log)
 
     async def handler(ws):
         peer = (ws.remote_address or ("",))[0]
@@ -266,12 +283,7 @@ async def serve_main(args):
             life.left()
             log("disconnect", peer, len(hub.clients))
 
-    server = await serve(handler, args.bind, 0, process_request=process_request, max_size=core.FRAME_MAX,
-                         compression="deflate", ping_interval=20, ping_timeout=20)
-    bound = {s.getsockname()[0] for s in server.sockets}
-    if bound != {args.bind}:
-        server.close()
-        refuse(f"termweb: bound {sorted(bound)} instead of {args.bind}: refusing to run")
+    server = await listen(serve, handler, process_request, args.bind)
     port = server.sockets[0].getsockname()[1]
     gate["g"] = core.Gate(args.bind, port, auth, peers, pages, dns)
     stopping = asyncio.Event()
