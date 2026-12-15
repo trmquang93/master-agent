@@ -60,7 +60,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.dont_write_bytecode = True  # keep the skill folder clean
 import bridge_common as common  # noqa: E402
 import focus  # noqa: E402
-from worker_util import folder, load_meta, one_line, out, record_sent, redact, render, update_meta  # noqa: E402
+from worker_util import folder, load_meta, one_line, out, record_sent, redact, render, result_out, update_meta  # noqa: E402
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 DEFAULT_SOCKET = "bridge"
@@ -925,7 +925,7 @@ def wait(a, notes, d):
         found = turn_end(meta)
         if found and not busy:
             update_meta(d, wait_off=found[0])
-            out("RESULT", a.name, "false", one_line(redact(found[1] or "no text")))
+            result_out(a, found[1] or "no text")
             return
         if state != "alive":
             raise common.BridgeError(f"worker {a.name} is {state} and gave no result: `worker.py resume --name {a.name}` "
@@ -940,7 +940,7 @@ def wait(a, notes, d):
             result = screen_result(capture(row["id"]) if row else "")
             if result and result == last_screen:
                 update_meta(d, screen_for=meta.get("last_send", 0))
-                out("RESULT", a.name, "false", one_line(redact(result)))
+                result_out(a, result)
                 return
             last_screen = result
         if time.time() >= give_up:

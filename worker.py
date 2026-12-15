@@ -21,7 +21,7 @@ claude process (and the tmux server) gets the master's environment minus every C
 few in bridge_common.KEEP_ENV (a prefix scrub, not a list of names). BRIDGE_CLAUDE uses
 another claude binary (split like a shell command; tests use fakes).
 
-Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, send, stop, resume, attach also take --any-focus)
+Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, run, ask, send, stop, resume, attach also take --any-focus)
   start --name NAME --cwd ABS_REPO --brief - [--backend tmux|headless|native] [--model M] [--permission-mode MODE]
         [--viewer split|cc|plain|none] [--resume [SESSION_ID]]
         The brief (the whole text, never a file) comes from stdin and is the first user message. bypassPermissions
@@ -47,10 +47,24 @@ Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, send, stop, 
         never started the turn. --force: type it although the pane looks busy or shows a dialog (a misdetection: the
         state is read from the live bottom of the screen only, so output that merely mentions those words is neither).
         headless: messages queue in the pipe, each gets its own result. --buffered: the brief NEEDS_USER held.
-  wait --name NAME [--timeout S]   block until the next finished turn not shown yet, print RESULT name is_error
+  wait --name NAME [--timeout S] [--full]
+                                   block until the next finished turn not shown yet, print RESULT name is_error
                                    text (newlines shown as \\n). Run it with the Bash tool in the background: its
                                    exit wakes the master. TIMEOUT name S when S (default 3600) passes; NEEDS_USER
-                                   when a dialog waits; ERROR when the worker is dead, gone or attached
+                                   when a dialog waits; ERROR when the worker is dead, gone or attached.
+                                   --full: RESULT name done|error, then the worker's whole final message as
+                                   REPORT name <line> lines (about 4000 characters, then a [truncated] line)
+  run --name NAME --cwd ABS_REPO --brief - [--timeout S] [--keep] [start's other options, not --resume]
+                                   one call for a whole job, like an `Agent`: run it with the Bash tool in the
+                                   background. `start` + `wait --full` + `stop` (REPORT lines, then WORKER_STOPPED;
+                                   --keep leaves the pane running, for the user to watch or steer). A worker that
+                                   needs the user (a NEEDS_USER case of start or wait) returns that line at once and
+                                   is not stopped; TIMEOUT also keeps it. A name that is running is refused (ERROR:
+                                   `ask`, or `stop` first). Any backend (native follows tmux)
+  ask --name NAME --message TEXT|- [--timeout S] [--keep] [--any-focus]
+                                   `send` (its refusals: busy, dialog, dead...; native: typed into the pane) +
+                                   `wait --full`, for the answer to this message. Never stops the pane (--keep is
+                                   accepted, for symmetry with `run`)
   read --name NAME [--lines N] [--history] [--all] [--follow [--timeout S]]
                                    tmux: SCREEN name text for the pane's last N lines (default 60, secrets
                                    redacted); --history: the transcript since the last read as TEXT name text and
@@ -136,7 +150,7 @@ import focus  # noqa: E402
 import worker_headless as headless  # noqa: E402
 import worker_native as native  # noqa: E402
 import worker_tmux as tmuxb  # noqa: E402
-from worker_util import LINES, clean_text, folder, guard_text, load_meta, meta_path, out, record_sent  # noqa: E402
+from worker_util import LINES, clean_text, folder, guard_text, load_meta, meta_path, out, record_sent, update_meta  # noqa: E402
 
 WAIT_DEFAULT_S = 3600
 
@@ -290,6 +304,53 @@ def cmd_send(a, notes):
         backend.deliver(a, d, meta, text)
 
 
+def blocked(mark):
+    """True when what start printed since LINES[mark] needs the user. A native worker's mode-mismatch or mode-unknown
+    line only says a SendMessage would be held: `run` and `ask` type into the pane, so they go on."""
+    for line in LINES[mark:]:
+        fields = line.split("\t")
+        if fields[0] == "NEEDS_USER" and fields[2:3] not in (["mode-mismatch"], ["mode-unknown"]):
+            return True
+    return False
+
+
+def await_report(a, notes, mark):
+    """wait --full for `run` and `ask`; True when a RESULT came (not TIMEOUT or NEEDS_USER)."""
+    a.full = True
+    cmd_wait(a, notes)
+    return any(line.startswith("RESULT\t") for line in LINES[mark:])
+
+
+def cmd_run(a, notes):
+    mark = len(LINES)
+    with worker_lock(notes, a.name):
+        d = folder(notes, a.name)
+        old = common.load_json(meta_path(d), {}) if os.path.isdir(d) else {}
+        if old:
+            check_owner(a, notes, old)
+            live = headless.state_of(old) if backend_of(old) is headless else tmuxb.state_and_busy(old)[0]
+            if live in ("alive", "dialog"):
+                raise common.BridgeError(f"worker {a.name} is running: `worker.py ask --name {a.name} --message -` sends it a "
+                                         f"follow-up and waits for the answer; `worker.py stop --name {a.name}` first to start over")
+        start_locked(a, notes)
+    if not blocked(mark) and await_report(a, notes, mark) and not a.keep:
+        cmd_stop(a, notes)
+
+
+def cmd_ask(a, notes):
+    meta = load_meta(folder(notes, a.name))
+    mark = len(LINES)
+    a.text = None if a.message == "-" else a.message  # "-": stdin, as send does
+    a.queue = a.raw = a.buffered = a.force = False
+    a.pane = True
+    tmuxlike = backend_of(meta) is not headless
+    before = tmuxb.transcript_size(meta) if tmuxlike else None
+    cmd_send(a, notes)
+    if tmuxlike:  # a turn that ended before this message is not its answer
+        update_meta(folder(notes, a.name), wait_off=before)
+    await_report(a, notes, mark)
+
+
 def cmd_target(a, notes):
     d = folder(notes, a.name)
     meta = load_meta(d)
@@ -393,6 +454,23 @@ def main(argv):
     send.add_argument("--any-focus", action="store_true")
     wait = command("wait", cmd_wait)
     wait.add_argument("--timeout", type=float, default=WAIT_DEFAULT_S)
+    wait.add_argument("--full", action="store_true")
+    run = command("run", cmd_run)
+    run.add_argument("--cwd")
+    run.add_argument("--brief", required=True)
+    run.add_argument("--backend", choices=("tmux", "headless", "native"))
+    run.add_argument("--model")
+    run.add_argument("--permission-mode")
+    run.add_argument("--viewer", choices=("split", "cc", "plain", "none"), default="split")
+    run.add_argument("--any-focus", action="store_true")
+    run.add_argument("--keep", action="store_true")
+    run.add_argument("--timeout", type=float, default=WAIT_DEFAULT_S)
+    run.set_defaults(resume=None)
+    ask = command("ask", cmd_ask)
+    ask.add_argument("--message", required=True)
+    ask.add_argument("--keep", action="store_true")
+    ask.add_argument("--any-focus", action="store_true")
+    ask.add_argument("--timeout", type=float, default=WAIT_DEFAULT_S)
     read = command("read", cmd_read)
     read.add_argument("--all", action="store_true")
     read.add_argument("--history", action="store_true")

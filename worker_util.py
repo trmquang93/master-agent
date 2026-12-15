@@ -164,6 +164,28 @@ def result_text(event):
     return text
 
 
+REPORT_CHARS = 4000  # the longest final message `--full` prints
+
+
+def report_out(name, is_error, text):
+    """`wait --full`, `run`, `ask`: `RESULT name done|error`, then the worker's whole final message as `REPORT name <line>`
+    lines: redacted whole, then cut at REPORT_CHARS (the cut never hides a secret) with a closing `[truncated]` line."""
+    text = redact(text).strip() or "no text"
+    out("RESULT", name, "error" if is_error else "done")
+    for line in text[:REPORT_CHARS].replace("\r", "").split("\n"):
+        out("REPORT", name, line.replace("\t", " "))
+    if len(text) > REPORT_CHARS:
+        out("REPORT", name, "[truncated]")
+
+
+def result_out(a, text, is_error=False):
+    """What `wait` prints for a finished turn: the one RESULT line, or with `--full` (a.full) the RESULT and REPORT lines."""
+    if getattr(a, "full", False):
+        report_out(a.name, is_error, text)
+    else:
+        out("RESULT", a.name, "true" if is_error else "false", one_line(redact(text)))
+
+
 def result_line(name, event):
     return ["RESULT", name, "true" if event.get("is_error") else "false", one_line(redact(result_text(event)))]
 

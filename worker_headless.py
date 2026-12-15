@@ -17,7 +17,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.dont_write_bytecode = True  # keep the skill folder clean
 import bridge_common as common  # noqa: E402
-from worker_util import LINES, load_meta, meta_path, one_line, out, render, result_line, update_meta  # noqa: E402
+from worker_util import LINES, load_meta, meta_path, one_line, out, render, result_out, result_text, update_meta  # noqa: E402
 
 START_WAIT_S = 30
 POLL_S = 0.3
@@ -254,7 +254,7 @@ def wait(a, notes, d):
         for end, event in events:
             if event.get("type") == "result":
                 update_meta(d, wait_off=end)
-                out(*result_line(a.name, event))
+                result_out(a, result_text(event), bool(event.get("is_error")))
                 return
         if state != "alive":
             raise common.BridgeError(f"worker {a.name} is {state} and gave no result ({err_tail(d)}): `worker.py start "

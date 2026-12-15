@@ -67,7 +67,7 @@ class SkillTextTest(ProjectCase):
                        "memory.py add", "memory.py lock", "memory.py unlock", "items.py add", "items.py done",
                        "bridge-inbox.py watch", "pending-start.py owner", "pending-start.py add",
                        "pending-start.py agent-start", "pending-start.py agent-done", "pending-start.py done",
-                       "worker.py start", "worker.py wait", "worker.py send", "worker.py attach", "worker.py read", "worker.py target",
+                       "worker.py start", "worker.py run", "worker.py ask", "worker.py wait", "worker.py send", "worker.py attach", "worker.py read", "worker.py target",
                        "plan.py approve", "plan.py attach", "plan.py drop", "plan.py list"):
             self.assertIn(needed, found)
 
