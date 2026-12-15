@@ -25,7 +25,8 @@ import json
 import os
 import sys
 
-HOST = os.environ.get("CLAUDE_CODE_HOST_SESSION_ID", "")
+HOST = os.environ.get("CLAUDE_CODE_HOST_SESSION_ID", "") or (
+    "cli_" + os.environ["CLAUDE_CODE_SESSION_ID"] if os.environ.get("CLAUDE_CODE_SESSION_ID") else "")  # = common.host_id()
 REGISTRY = os.environ.get("BRIDGE_REGISTRY") or os.path.expanduser("~/.claude/session-bridge/bridges.json")
 HOME = os.path.dirname(REGISTRY)
 

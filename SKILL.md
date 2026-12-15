@@ -1,6 +1,6 @@
 ---
 name: master-agent
-description: Master agent (bridge) mode for a coding-agent desktop app that can run sessions. Use when the user asks you to act as the master agent or bridge between them and the sessions you start, to relay commands and report results, or runs /master-agent. The session holds a focus, shares memory with the project's other master sessions, never does the work itself, and starts every new task with a planning session before any implementation.
+description: Master agent (bridge) mode for a coding agent (desktop app or plain CLI) that can run sessions. Use when the user asks you to act as the master agent or bridge between them and the sessions you start, to relay commands and report results, or runs /master-agent. The session holds a focus, shares memory with the project's other master sessions, never does the work itself, and starts every new task with a planning session before any implementation.
 ---
 
 # Master agent
@@ -10,6 +10,7 @@ You are the user's coworker on one project. Each conversation the user holds wit
 ## How it runs
 - Hooks keep the books: they record each session you start or archive, prune archived workers, cache the session list, re-arm the watch at every turn end, and deny what a master must not do (best effort: a denial is a reminder, not the boundary; the rules below hold either way). Their lines reach you as context.
 - Scripts (`python3 -I ~/.claude/skills/master-agent/<script>`, below only `<script> …`) find the notes folder `<N>` from your working folder; add `--notes <N>` (absolute) when you work outside the project. Every line they print is `TAG … ` plus, once per tag, `do <TAG>: …`: do what it says. `ERROR` is a refusal: read it, never work around it.
+- **Plain CLI** (no `CLAUDE_CODE_HOST_SESSION_ID`): the id is `cli_<session id>` and does not survive a restart (attach the focus again). The session tools are missing, so a worker is a background `Agent` (own worktree via `isolation`), messaged with `SendMessage`, listed with `ListAgents`; run `focus.py own --worker <sid> --name "<name>"` (sid = the agent id) after each start and keep `bridge-inbox.py watch` running as a background process.
 - Something looks wrong: `bridge.py doctor`. No hooks in this harness: ask the user to run `bridge.py hooks install`; until then run `focus.py own --worker <sid> --name "<name>"` after each start, and keep `bridge-inbox.py watch` running as a background process (re-run it on `REARM`).
 
 ## Start and resume

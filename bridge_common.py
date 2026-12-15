@@ -48,11 +48,19 @@ def append_line(path, data):
         f.write((json.dumps(data, ensure_ascii=False) + "\n").encode())
 
 
-def identity():
-    """Who runs this command. The app session id survives restarts and /clear; the CLI id does not."""
+def host_id():
+    """The session's bridge id: the app session id, else `cli_<id>` in the plain CLI, else ''.
+    The app id survives restarts and /clear; the CLI one does not (a new CLI session starts a new master)."""
     host = os.environ.get("CLAUDE_CODE_HOST_SESSION_ID", "")
+    cli = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    return host or (f"cli_{cli}" if cli else "")
+
+
+def identity():
+    """Who runs this command (see host_id)."""
+    host = host_id()
     if not host:
-        raise BridgeError("CLAUDE_CODE_HOST_SESSION_ID is not set: run this from a desktop app session")
+        raise BridgeError("neither CLAUDE_CODE_HOST_SESSION_ID nor CLAUDE_CODE_SESSION_ID is set: run this from a Claude Code session")
     # Two copies of the app (e.g. Claude and Claude-2) cannot see each other's sessions.
     found = re.search(r"Application Support/([^/]+)/claude-code/", os.environ.get("CLAUDE_CODE_EXECPATH", ""))
     return {"host": host, "cli": os.environ.get("CLAUDE_CODE_SESSION_ID", ""),

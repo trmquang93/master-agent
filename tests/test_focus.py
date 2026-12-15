@@ -72,9 +72,13 @@ class JoinTest(ProjectCase):
         out = self.focus("join", "--title", "docs", me=C)
         self.assertIn(f"ASK\t{a}", out)
 
-    def test_refuses_without_app_session_id(self):
-        out = self.focus("join", "--title", "x", me=None, ok=False)
-        self.assertIn("CLAUDE_CODE_HOST_SESSION_ID", out)
+    def test_cli_session_without_app_id_gets_a_cli_identity(self):
+        out = self.focus("join", "--title", "x", me=None, cli="abcd1234-0000")
+        self.assertIn("CREATED\tx-abcd", out)
+
+    def test_refuses_without_any_session_id(self):
+        out = self.focus("join", "--title", "x", me=None, cli="", extra_env={"CLAUDE_CODE_SESSION_ID": ""}, ok=False)
+        self.assertIn("CLAUDE_CODE_SESSION_ID", out)
 
 
 class ListTest(ProjectCase):

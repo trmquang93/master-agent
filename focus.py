@@ -291,7 +291,7 @@ def create(notes, records, me, title):
     ascii_title = unicodedata.normalize("NFKD", title.replace("đ", "d").replace("Đ", "D"))
     ascii_title = ascii_title.encode("ascii", "ignore").decode().lower()
     slug = re.sub(r"[^a-z0-9]+", "-", ascii_title)[:24].strip("-") or "focus"
-    tail = re.sub(r"[^a-z0-9]", "", me["host"].lower().removeprefix("local_")) or "0000"
+    tail = re.sub(r"[^a-z0-9]", "", re.sub(r"^(local|cli)_", "", me["host"].lower())) or "0000"
     size = 4
     fid = f"{slug}-{tail[:size]}"
     while fid in records:
