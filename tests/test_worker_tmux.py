@@ -977,7 +977,7 @@ class WorkerSafetyTest(TmuxCase):
     def test_a_backend_typo_is_an_error_not_a_silent_headless_worker(self):
         out = self.worker("start", "--name", "api", "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="x",
                           env={"BRIDGE_BACKEND": "tmxu"}, ok=False)
-        self.assertIn("BRIDGE_BACKEND must be tmux or headless", out)
+        self.assertIn("BRIDGE_BACKEND must be tmux, headless or native", out)
         self.assertFalse(os.path.exists(self.path("workers", "api")))
         self.assertIn("STARTED", self.worker("start", "--name", "api", "--cwd", self.repo, "--brief", "-", "--viewer", "none",
                                              stdin="x", env={"BRIDGE_BACKEND": "tmux"}))

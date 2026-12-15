@@ -1,6 +1,8 @@
-"""Shared by worker.py and its two backends (worker_headless.py, worker_tmux.py): output lines, the worker's
-folder and meta.json, condensed event rendering, the ledger of messages the tool typed, the text rules every
-message obeys (clean_text, guard_text) and the one redaction every printed worker text goes through. Not a CLI."""
+"""Shared by worker.py and its backends (worker_headless.py, worker_tmux.py, worker_native.py): output lines, the
+worker's folder and meta.json, condensed event rendering, the ledger of messages the tool typed, the text rules every
+message obeys (clean_text, guard_text), the one redaction every printed worker text goes through, and the two
+transcript facts native needs (last_permission_mode, last_peer_age). Not a CLI."""
+import datetime
 import importlib.util
 import json
 import os
@@ -98,6 +100,58 @@ def record_sent(d, text):
     path = os.path.join(d, "sent.jsonl")
     common.append_line(path, {"h": common.echo_hash(text), "t": round(time.time(), 3)})
     os.chmod(path, 0o600)
+
+
+# -- transcript facts ---------------------------------------------------------
+TAIL_CHUNK = 256 * 1024
+
+
+def last_record(path, needle, test, since=0):
+    """The last transcript record (a dict) at byte offset `since` or later for which `test(record)` holds, or None.
+    Read from the end in chunks, and only lines holding the bytes `needle` are parsed: a transcript can be
+    hundreds of MB and the answer is usually in the last chunk."""
+    try:
+        with open(path, "rb") as f:
+            end, carry = f.seek(0, 2), b""
+            while end > since:
+                start = max(since, end - TAIL_CHUNK)
+                f.seek(start)
+                rows = (f.read(end - start) + carry).split(b"\n")
+                carry = rows.pop(0) if start > since else b""  # the first line of a chunk may be cut: it goes with the next
+                for raw in reversed(rows):
+                    if needle in raw:
+                        try:
+                            record = json.loads(raw)
+                        except ValueError:
+                            continue
+                        if isinstance(record, dict) and test(record):
+                            return record
+                end = start
+    except OSError:
+        return None
+    return None
+
+
+def last_permission_mode(path, since=0):
+    """The session's current permission mode: the last `{"type":"permission-mode","permissionMode":M}` record
+    at byte offset `since` or later (a shift+tab writes a new one), or None."""
+    found = last_record(path, b'"permission-mode"', lambda r: r.get("type") == "permission-mode"
+                        and isinstance(r.get("permissionMode"), str) and r["permissionMode"], since)
+    return found["permissionMode"] if found else None
+
+
+def last_peer_age(path):
+    """Seconds since the last message another session sent into this transcript (`turnOrigin` or `origin.kind`
+    `peer`), or None when there is none or it has no readable time."""
+    def peer(record):
+        origin = record.get("origin")
+        return record.get("turnOrigin") == "peer" or (isinstance(origin, dict) and origin.get("kind") == "peer")
+    found = last_record(path, b'"peer"', peer)
+    try:
+        stamp = datetime.datetime.fromisoformat(str(found["timestamp"]).replace("Z", "+00:00"))
+        return max(0, int((common.now() - stamp).total_seconds()))
+    except (TypeError, KeyError, ValueError):
+        return None
 
 
 # -- condensed events (stream-json events and transcript records have the same assistant shape) -----------

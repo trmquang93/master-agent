@@ -32,6 +32,9 @@ The pane's state is read from its live bottom region only, never the whole scree
 the cursor on a numbered option and nothing below but options and a footer; busy is a spinner status line
 `<glyph> ... esc to interrupt` among the last lines (above the input box), a transcript that just moved, or a
 send under 2 s ago. Text a worker prints (source, a PR) that mentions those words is neither.
+The native backend (worker_native.py) is this backend plus a stable `--name`: its workers have meta.json backend
+"native" and every function here serves both (BACKENDS); `start` takes `extra`, a function of the new session id
+that returns the meta fields native adds (backend, agent_name, mode_offset).
 """
 import collections
 import contextlib
@@ -55,6 +58,7 @@ from worker_util import folder, load_meta, one_line, out, record_sent, redact, r
 HERE = os.path.dirname(os.path.realpath(__file__))
 DEFAULT_SOCKET = "bridge"
 PER_WINDOW = 4
+BACKENDS = ("tmux", "native")  # meta.json `backend` values served by this module
 READY_WAIT_S = float(os.environ.get("BRIDGE_TMUX_READY_S", "60"))
 SUBMIT_WAIT_S = float(os.environ.get("BRIDGE_TMUX_SUBMIT_S", "3"))
 PAUSE_S = float(os.environ.get("BRIDGE_TMUX_PAUSE", "0.4"))  # between the paste and Enter
@@ -63,7 +67,8 @@ BUSY_FILE_S = float(os.environ.get("BRIDGE_TMUX_FILE_S", "1.5"))  # a transcript
 BUSY_MARK = "esc to interrupt"
 # The first line of each dialog the tool never answers (it must START the line: the title is a box line of its own).
 DIALOG_TITLES = re.compile(r"(?:Quick safety check:\s*)?(?:Is this a project you created or one you trust|Do you trust the files"
-                           r"|WARNING: Claude Code running in Bypass Permissions mode|Bypass Permissions mode)", re.I)
+                           r"|WARNING: Claude Code running in Bypass Permissions mode|Bypass Permissions mode"
+                           r"|Another Claude session sent a message)", re.I)
 CURSOR_OPTION = re.compile(r"[❯>]\s*\d+\.\s+\S")  # the selected row of a numbered list
 LIST_OR_FOOTER = re.compile(r"(?:[❯>]\s*)?\d+\.\s+.*|(?:Enter|Esc|Press|Use|Tab|↑|↓).*", re.I)
 STATUS_LINES = 6  # the live part of the screen: the status line sits above the 3-line input box and a hint line
@@ -229,6 +234,8 @@ def pane_command(meta, resume):
     cmd += ["--resume" if resume else "--session-id", meta["session_id"], "--permission-mode", meta["permission_mode"]]
     if meta.get("model"):
         cmd += ["--model", meta["model"]]
+    if meta.get("agent_name"):  # native: the stable name `claude agents` lists the session by
+        cmd += ["--name", meta["agent_name"]]
     return " ".join(shlex.quote(x) for x in cmd)
 
 
@@ -553,10 +560,10 @@ def viewer(session, mode="split", detach=False, notes=None):
 
 
 # -- verbs ------------------------------------------------------------------
-def start(a, notes, d, old, brief, register, session):
+def start(a, notes, d, old, brief, register, session, extra=None):
     need_tmux()
     if os.path.isdir(d):
-        state, _ = state_and_busy(old) if old.get("backend") == "tmux" else ("gone", False)
+        state, _ = state_and_busy(old) if old.get("backend") in BACKENDS else ("gone", False)
         if state in ("alive", "dialog"):
             raise common.BridgeError(f"worker {a.name} is running (pane {old.get('pane')}): send to it, or stop it first")
         if state == "dead":
@@ -566,6 +573,7 @@ def start(a, notes, d, old, brief, register, session):
     meta = {"name": a.name, "backend": "tmux", "cwd": a.cwd, "session_id": sid, "model": a.model or "",
             "permission_mode": a.permission_mode, "session": session, "focus": a.focus, "started": common.now_iso(),
             "read_off": 0, "wait_off": 0}
+    meta.update(extra(sid) if extra else {})
     try:
         os.makedirs(d, mode=0o700)
     except FileExistsError:
@@ -573,7 +581,7 @@ def start(a, notes, d, old, brief, register, session):
     meta["pane"] = new_pane(session, a.name, notes, a.cwd, pane_command(meta, bool(a.resume)), layout_of(a))
     common.write_json(os.path.join(d, "meta.json"), meta)
     os.chmod(os.path.join(d, "meta.json"), 0o600)
-    out("STARTED", a.name, sid, "tmux", meta["pane"])
+    out("STARTED", a.name, sid, meta["backend"], meta["pane"])
     register(sid)  # before the brief: the worker's first Stop is then `stop`, never `unowned`
     if getattr(a, "viewer", "split") != "none":
         viewer(session, a.viewer, notes=notes)
@@ -708,7 +716,7 @@ def status(a, d, meta):
     state, busy = state_and_busy(meta)
     age = file_age(transcript(meta))
     last = int(age if age < 1e8 else min(common.age_seconds(meta.get("started")), 10 ** 9))
-    out("CLI_WORKER", a.name, state, "tmux", meta.get("pane", "-"), meta.get("cwd", "-"), meta.get("session_id") or "-",
+    out("CLI_WORKER", a.name, state, meta.get("backend", "tmux"), meta.get("pane", "-"), meta.get("cwd", "-"), meta.get("session_id") or "-",
         "busy=" + ("yes" if busy else "no"), f"last={last}s")
     if state in ("dead", "gone"):
         out("PANE_GONE", a.name, state)
@@ -738,7 +746,7 @@ def resume(a, notes, d, meta, session, brief, register):
     else:
         pane = new_pane(session, a.name, notes, meta["cwd"], command, layout_of(a))
     meta = update_meta(d, pane=pane, session=session, focus=a.focus, stopped=False, buffered=False)
-    out("STARTED", a.name, meta["session_id"], "tmux", pane)
+    out("STARTED", a.name, meta["session_id"], meta.get("backend", "tmux"), pane)
     register()  # `stop` took the worker out of its focus: a resumed one is owned again
     if brief:
         record_sent(d, brief)
@@ -765,7 +773,7 @@ def died(a):
         return
     d = folder(notes, name)
     meta = common.load_json(os.path.join(d, "meta.json"), None)
-    if not meta or meta.get("backend") != "tmux" or meta.get("stopped") or meta.get("pane") != a.pane:
+    if not meta or meta.get("backend") not in BACKENDS or meta.get("stopped") or meta.get("pane") != a.pane:
         return
     host = "cli_" + meta["session_id"]
     owner = focus.owner_of(focus.load_all(notes), host) or focus.owner_of(focus.load_all(notes), meta["session_id"])

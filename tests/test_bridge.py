@@ -80,6 +80,21 @@ class LifeCycleTest(HookCase):
         self.write(json.dumps({"repo": self.repo, "guard_bash": ["(unclosed"]}), "config.json")
         self.assertIn("guard_bash", {l[1] for l in lines(self.bridge("doctor", "--notes", self.notes), "FIX")})
 
+    def test_doctor_flags_an_install_from_before_the_sendmessage_guard(self):
+        self.bridge("start", "--notes", self.notes, "--title", "web", "--new")
+        self.bridge("hooks", "install")
+        path = os.path.join(self._tmp.name, ".claude", "settings.json")  # HOME is the temp folder
+        with open(path) as f:
+            data = json.load(f)
+        group = next(g for g in data["hooks"]["PreToolUse"] if "bridge-hook.py" in json.dumps(g))
+        group["matcher"] = group["matcher"].replace("|SendMessage", "")
+        with open(path, "w") as f:
+            json.dump(data, f)
+        out = self.bridge("doctor", "--notes", self.notes)
+        self.assertIn("hooks", {l[1] for l in lines(out, "FIX")})
+        self.assertIn("hooks install", [l for l in lines(out, "FIX") if l[1] == "hooks"][0][2])
+        self.assertRegex(self.bridge("hooks", "status"), r"HOOK\tPreToolUse\tpre-tool\tstale")  # install stays the user's
+
     def test_rendered_open_items_without_items_json_count_no_worker_rows(self):
         fid = lines(self.bridge("start", "--notes", self.notes, "--title", "web", "--new"), "CREATED")[0][1]
         self.focus("own", "--worker", W1)

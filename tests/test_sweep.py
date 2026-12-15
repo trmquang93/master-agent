@@ -1044,5 +1044,95 @@ exec "{real}" "$@"
         self.assertIn("500", lines(out, "CD_ALERT")[0][2])
 
 
+class NativeWorkerTest(SweepCase):
+    """A native worker whose pane waits on the user is reported once per change; the sweep asks `claude agents --json`
+    once, and only when the focus has a native worker. Fake tmux (state file) and a fake claude."""
+    HELD = "Another Claude session sent a message: from uds:/tmp/cc-socks/9.sock\n❯ 1. Deliver it\n  2. Deny it"
+    PERMISSION = "Bash command\n  ls\n❯ 1. Yes\n  2. No"
+
+    def setUp(self):
+        super().setUp()
+        self.full_config()
+        self.sid = "22222222-aaaa-bbbb-cccc-222222222222"
+        self.tmux_state = os.path.join(self._tmp.name, "tmux.json")
+        self.agents = os.path.join(self._tmp.name, "agents.json")
+        py = sys.executable
+        self.native_env = {"BRIDGE_TMUX": f"{py} {os.path.join(SKILL, 'tests', 'fake_tmux.py')}",
+                           "FAKE_TMUX_STATE": self.tmux_state, "FAKE_AGENTS": self.agents,
+                           "BRIDGE_CLAUDE": f"{py} {os.path.join(SKILL, 'tests', 'fake_claude.py')}"}
+        self.add_worker("api", self.b)
+        self.screen(self.HELD)
+        self.row("waiting", waitingFor="permission prompt")
+
+    def add_worker(self, name, fid, **fields):
+        meta = {"name": name, "backend": "native", "session_id": self.sid, "agent_name": "bw-api-2222", "pane": "%0",
+                "session": "bridge-" + fid, "focus": fid, "permission_mode": "bypassPermissions", "mode_offset": 0, **fields}
+        self.write(json.dumps(meta), "workers", name, "meta.json")
+
+    def screen(self, text):
+        pane = {"id": "%0", "session": "bridge-" + self.b, "window": "@0", "cwd": self.repo, "command": "x", "name": "api",
+                "screen": text, "input": "", "submitted": [], "opts": {"@worker": "api", "@notes": self.notes},
+                "dead": False, "dead_status": 0, "title": ""}
+        with open(self.tmux_state, "w") as f:
+            json.dump({"server": True, "panes": [pane]}, f)
+
+    def row(self, status, **fields):
+        with open(self.agents, "w") as f:
+            json.dump([{"pid": 77, "sessionId": self.sid, "name": "bw-api-2222", "status": status, **fields}], f)
+
+    def native_sweep(self, *args):
+        return self.sweep(B, *args, env=self.native_env)
+
+    def test_a_held_message_is_reported_once_and_again_with_all(self):
+        out = self.native_sweep()
+        found = lines(out, "NEEDS_USER")
+        self.assertEqual([(l[1], l[2]) for l in found], [("api", "held")], out)
+        self.assertIn("session=bw-api-2222", found[0])
+        self.assertIn("do NEEDS_USER:", "\n".join(__import__("bridge_common").with_do(out.splitlines())))
+        self.assertEqual(lines(self.native_sweep(), "NEEDS_USER"), [])  # unchanged: quiet
+        self.assertEqual(len(lines(self.native_sweep("--all"), "NEEDS_USER")), 1)
+
+    def test_it_is_reported_again_after_it_cleared_and_came_back(self):
+        self.native_sweep()
+        self.screen("done\n❯ ")
+        self.row("idle")
+        self.assertEqual(lines(self.native_sweep(), "NEEDS_USER"), [])
+        self.screen(self.HELD)
+        self.row("waiting")
+        self.assertEqual(len(lines(self.native_sweep(), "NEEDS_USER")), 1)
+
+    def test_a_permission_prompt_is_its_own_line_and_keeps_the_sweep_out_of_quiet(self):
+        self.screen(self.PERMISSION)
+        out = self.native_sweep("--verbose")
+        self.assertEqual(lines(out, "NEEDS_USER")[0][2], "permission")
+        self.assertIn("WAIT\tapi", out)
+        self.assertNotIn("QUIET", out)
+
+    def test_a_quiet_worker_says_nothing(self):
+        self.screen("done\n❯ ")
+        self.row("idle")
+        out = self.native_sweep()
+        self.assertEqual(lines(out, "NEEDS_USER"), [])
+        self.assertIn("QUIET", out)
+
+    def test_a_stopped_worker_and_another_focus_worker_are_not_looked_at(self):
+        self.add_worker("api", self.b, stopped=True)
+        self.assertEqual(lines(self.native_sweep(), "NEEDS_USER"), [])
+        self.add_worker("api", self.a)  # a worker of the duty focus, swept by B
+        self.assertEqual(lines(self.native_sweep(), "NEEDS_USER"), [])
+
+    def test_a_focus_without_a_native_worker_never_runs_claude(self):
+        os.remove(self.path("workers", "api", "meta.json"))
+        out = self.sweep(B, env={**self.native_env, "BRIDGE_CLAUDE": "/nonexistent/claude"})
+        self.assertEqual(lines(out, "NEEDS_USER"), [])
+        self.assertNotIn("ERROR", out)
+
+    def test_claude_agents_failing_does_not_break_the_sweep(self):
+        os.remove(self.agents)
+        out = self.native_sweep()
+        self.assertEqual([l[2] for l in lines(out, "NEEDS_USER")], ["held"])  # the screen alone still shows the dialog
+        self.assertNotIn("Traceback", out)
+
+
 if __name__ == "__main__":
     unittest.main()
