@@ -5,9 +5,9 @@ Usage:
   termweb.py setup                      one time: private venv with `iterm2` (needs network)
   termweb.py start [--write] [--session UUID] [--idle-min 30] [--max-hours 12] [--allow-node NAME]
   termweb.py url                        a fresh one-time URL (valid 10 min, single use)
-  termweb.py status | stop
+  termweb.py status | stop             stop also puts back a pane a killed server left resized (Reflow)
 
-Read-only unless started with --write. It binds only this Mac's Tailscale IPv4 and refuses to start without one.
+Read-only unless started with --write (typing and the page's Reflow button, which resizes the selected pane). It binds only this Mac's Tailscale IPv4 and refuses to start without one.
 Prints TAG<TAB>fields lines like the other scripts. The one-time URL is printed once by `start`/`url`: relay it to the
 user, never store it. State: <notes>/state/termweb.{json,log,lock}.
 """
@@ -227,6 +227,13 @@ def cmd_stop(a, notes):
     if pid and pid_alive(pid) and pid_is_ours(pid):
         os.kill(pid, signal.SIGTERM)
         time.sleep(1)
+    left = read_state(notes) or {}
+    if (left.get("reflow_orig") or {}).get("sizes") and venv_ok():  # the server died with a pane resized: put it back
+        server = os.environ.get("BRIDGE_TERMWEB_SERVER") or os.path.join(HERE, "termweb_server.py")
+        try:
+            subprocess.run([venv_python(), "-I", server, "--restore", "--notes", notes], capture_output=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            pass
     for path in (os.path.join(state_dir(notes), "termweb.json"), state.get("ctl", "")):
         try:
             os.unlink(path)

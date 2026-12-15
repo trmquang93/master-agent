@@ -12,8 +12,9 @@
   };
   const color = (c) => (c === null || c === undefined ? null : c === "dfg" ? "var(--fg)" : c === "dbg" ? "var(--bg)" : typeof c === "number" ? palette(c) : c);
 
-  const state = { ws: null, mode: "read-only", typing: false, panes: {}, tree: null, sel: null, ended: false, tries: 0, maxInput: 60000 };
+  const state = { ws: null, mode: "read-only", typing: false, panes: {}, tree: null, sel: null, ended: false, tries: 0, maxInput: 60000, reflow: false, reflowSent: null, reflowTimer: 0 };
   const FONT_MIN = 6, FONT_MAX = 32, USER_MIN = 4, USER_MAX = 40, CW = 0.602;  // CW: glyph width per px of font, only if it cannot be measured
+  const LINE_EM = 1.25, REFLOW_COLS = [20, 400], REFLOW_ROWS = [5, 200], REFLOW_WAIT_MS = 300;  // LINE_EM is .row's height; the limits are the server's
   const FILL_TAIL = /[ \u00b7]*\u00b7{3,}$/;  // tmux fill at the end of a history line
 
   // Per pane preferences (text size, raw) survive reloads. localStorage may be missing or full: never fatal.
@@ -55,7 +56,7 @@
     const prefs = loadPrefs(id);
     const p = { id, el, title, dims, body, hist, term, rows: [], lines: [], seq: 0, cols: 80, crop: 80, nrows: 24, cursor: [0, 0], fs: 12, bodyW: 0, userFs: prefs.fs, raw: prefs.raw, name: "", busy: 0, unseen: false, histStart: null, histTotal: 0 };
     // The box can change width without a window resize (layout switch, scrollbar, fonts): refit when its width moved.
-    if (window.ResizeObserver) new ResizeObserver(() => { if (body.clientWidth !== p.bodyW) fit(p); }).observe(body);
+    if (window.ResizeObserver) new ResizeObserver(() => { if (body.clientWidth !== p.bodyW) fit(p); else if (p.id === state.sel) reflowSoon(); }).observe(body);
     return p;
   }
 
@@ -114,6 +115,13 @@
     return Math.max(floor, Math.min(cap, Math.floor(raw * 100) / 100));
   }
 
+  // The grid (cols x rows) that fills a box of boxWidth x boxHeight px with text of `fs` px: whole cells only, so it ends
+  // within one cell of the edge on both axes and never passes it. Kept inside the limits the server clamps to.
+  function reflowSize(boxWidth, boxHeight, fs, cellWidth, lineEm, colLimits, rowLimits) {
+    const cols = Math.floor(boxWidth / (fs * cellWidth) + 1e-9), rows = Math.floor(boxHeight / (fs * lineEm) + 1e-9);
+    return { cols: Math.max(colLimits[0], Math.min(colLimits[1], cols)), rows: Math.max(rowLimits[0], Math.min(rowLimits[1], rows)) };
+  }
+
   // Glyph width per px of font, measured once from real text in the terminal font (a hidden span of 100 characters at 100px).
   let cellW = 0;
   function cellWidth() {
@@ -135,7 +143,30 @@
     // Fit (userFs null) fills the width; rows past the box height scroll. A hand-set size (A-/A+) stays as set.
     p.fs = p.userFs !== null ? p.userFs : fitSize(w, useful(p), cellWidth(), FONT_MIN, FONT_MAX);
     p.term.style.fontSize = p.fs + "px"; p.hist.style.fontSize = p.fs + "px";
-    if (p.id === state.sel) drawTools();
+    if (p.id === state.sel) { drawTools(); reflowSoon(); }
+  }
+
+  // ---- reflow: ask the server to resize the REAL pane to the box at this text size (opt-in, write mode only)
+  function reflowSoon() {
+    if (!state.reflow) return;
+    clearTimeout(state.reflowTimer);
+    state.reflowTimer = setTimeout(sendReflow, REFLOW_WAIT_MS);
+  }
+  function sendReflow() {
+    const p = state.panes[state.sel];
+    if (!state.reflow || !p || !p.el.isConnected) return;
+    const cs = getComputedStyle(p.body), px = (v) => parseFloat(v) || 0;
+    const w = p.body.clientWidth - px(cs.paddingLeft) - px(cs.paddingRight), h = p.body.clientHeight - px(cs.paddingTop) - px(cs.paddingBottom);
+    const g = reflowSize(w, h, p.fs, cellWidth(), LINE_EM, REFLOW_COLS, REFLOW_ROWS);
+    const last = state.reflowSent;
+    if (last && last.p === p.id && last.cols === g.cols && last.rows === g.rows) return;
+    state.reflowSent = { p: p.id, cols: g.cols, rows: g.rows };
+    send({ t: "reflow", p: p.id, cols: g.cols, rows: g.rows });
+  }
+  function setReflow(on) {
+    state.reflow = on; state.reflowSent = null; clearTimeout(state.reflowTimer);
+    if (on) sendReflow(); else send({ t: "reflow", off: true });
+    drawTools();
   }
 
   function applySnap(m) {
@@ -297,6 +328,10 @@
     $("fsfit").classList.toggle("on", !!p && p.userFs === null);
     $("fsfit").textContent = p && p.userFs === null ? `Fit ${Math.round(p.fs * 10) / 10}px` : "Fit";
     $("fsfit").title = p ? `text ${Math.round(p.fs * 10) / 10}px; Fit fills the width` : "fit the text to the width";
+    $("reflow").classList.toggle("on", state.reflow);
+    $("reflow").setAttribute("aria-pressed", state.reflow ? "true" : "false");
+    $("reflow").textContent = state.reflow ? "Reflow on" : "Reflow";
+    $("reflow").disabled = state.mode !== "write";
   }
   function setSize(delta) {
     const p = state.panes[state.sel]; if (!p) return;
@@ -307,6 +342,7 @@
   $("fsdown").addEventListener("click", () => setSize(-1));
   $("fsup").addEventListener("click", () => setSize(1));
   $("fsfit").addEventListener("click", () => { const p = state.panes[state.sel]; if (!p) return; p.userFs = null; savePrefs(p); fit(p); drawTools(); });
+  $("reflow").addEventListener("click", () => { if (state.mode === "write") setReflow(!state.reflow); });
   $("raw").addEventListener("click", () => {
     const p = state.panes[state.sel]; if (!p) return;
     p.raw = !p.raw; savePrefs(p); renderAll(p); paneHead(p); fit(p); drawTools();
@@ -323,7 +359,7 @@
   function handle(m) {
     switch (m.t) {
       case "hello":
-        state.mode = m.mode; state.maxInput = m.max_input || 60000;
+        state.mode = m.mode; state.maxInput = m.max_input || 60000; drawTools();
         $("mode").textContent = m.mode === "write" ? "WRITE" : "READ-ONLY";
         $("mode").className = "badge " + (m.mode === "write" ? "rw" : "ro");
         if (m.mode === "write" && $("input").className.indexOf("show") < 0) setupInput(); else if (m.mode === "write") setTyping(false);
@@ -346,6 +382,7 @@
     ws.onclose = () => {
       if (state.ended) return;
       if (state.typing) setTyping(false);
+      state.reflow = false; state.reflowSent = null; clearTimeout(state.reflowTimer); drawTools();  // the server put the pane back
       state.tries += 1;
       if (state.tries > 8) { showMessage("Cannot connect. The link may be used up or expired: ask the master for a new one."); setStatus("offline"); return; }
       setStatus("reconnecting");

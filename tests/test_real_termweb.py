@@ -238,6 +238,103 @@ class RealTermwebTest(ProjectCase):
                    ' set o to o & (unique id of s) & " "\n end repeat\n return o\nend tell' % self.wid)
         return set(text.split())
 
+    def grid(self, uid):
+        out = osa('tell application "iTerm"\n set w to (first window whose id is %s)\n repeat with s in sessions of current tab of w\n'
+                  ' if unique id of s is "%s" then return ((columns of s as text) & "x" & (rows of s as text))\n end repeat\nend tell' % (self.wid, uid))
+        cols, rows = out.split("x")
+        return int(cols), int(rows)
+
+    def grids(self):
+        return {uid: self.grid(uid) for uid in (self.master, self.second, self.third)}
+
+    def wait_for(self, check, what, timeout=15):
+        end = time.time() + timeout
+        while time.time() < end:
+            got = check()
+            if got:
+                return got
+            time.sleep(0.2)
+        raise AssertionError("timed out waiting for " + what)
+
+    def test_reflow_resizes_the_real_pane_the_app_sees_it_and_every_way_out_restores_it(self):
+        self.third = self.split_second()
+        time.sleep(1.0)
+        original = self.grids()
+        print("EVIDENCE original grids", original)
+        url, _ = self.start()  # read-only: a resize is refused
+        ro = self.stream(url)
+        ro.wait(lambda s: s.last("hello"))
+        ro.send({"t": "reflow", "p": self.master, "cols": 100, "rows": 30})
+        ro.wait(lambda s: next((m for m in s.msgs if m.get("t") == "err" and "read-only" in m["m"]), None))
+        time.sleep(1.0)
+        self.assertEqual(self.grids(), original)
+        ro.close()
+        self.termweb("stop")
+
+        url, _ = self.start("--write")
+        w = self.stream(url)
+        w.wait(lambda s: s.last("layout"))
+        # (1) resize the master pane: the real grid, the layout the page gets, the screen frame and the app inside all agree
+        w.send({"t": "reflow", "p": self.master, "cols": 100, "rows": 30})
+        w.wait(lambda s: (s.last("layout") or {"panes": {}})["panes"].get(self.master, {}).get("cols") == 100)
+        layout = w.last("layout")["panes"][self.master]
+        self.assertEqual((layout["cols"], layout["rows"]), (100, 30))
+        snap = w.wait(lambda s: next((m for m in reversed(s.msgs) if m.get("t") == "snap" and m["p"] == self.master and m["cols"] == 100), None))
+        self.assertEqual((snap["cols"], snap["rows"], len(snap["lines"])), (100, 30, 30))
+        self.assertEqual(self.grid(self.master), (100, 30))
+        self.type_in_pane(self.master, "clear; stty size")
+        self.wait_for(lambda: "30 100" in self.pane_text(self.master), "the app in the pane to see 30 rows x 100 cols")
+        grown = self.grids()
+        print("EVIDENCE after reflow master 100x30:", grown)
+        # (2) the user picks another pane: the first goes back to its original size in the same layout change
+        w.send({"t": "reflow", "p": self.second, "cols": 60, "rows": 12})
+        w.wait(lambda s: (s.last("layout") or {"panes": {}})["panes"].get(self.second, {}).get("cols") == 60)
+        time.sleep(1.0)
+        now = self.grids()
+        self.assertEqual(now[self.master][0], original[self.master][0])
+        self.assertEqual(now[self.second][0], 60)
+        self.assertEqual(now[self.third][0], 60)  # stacked in the same column: one width
+        print("EVIDENCE after switching to second 60x12:", now)
+        # (3) off restores every pane exactly
+        w.send({"t": "reflow", "off": True})
+        self.wait_for(lambda: self.grids() == original, "the original grids after off")
+        self.type_in_pane(self.master, "clear; stty size")
+        self.wait_for(lambda: ("%d %d" % (original[self.master][1], original[self.master][0])) in " ".join(self.pane_text(self.master).split()), "the app to see the original size again")
+        # (4) a dropped connection restores
+        w.send({"t": "reflow", "p": self.master, "cols": 90, "rows": 25})
+        self.wait_for(lambda: self.grid(self.master) == (90, 25), "90x25")
+        w.close()
+        self.wait_for(lambda: self.grids() == original, "the original grids after the page disconnected")
+        w2 = self.stream(self.new_url())
+        w2.wait(lambda s: s.last("layout"))
+        # (5) a server stop restores
+        w2.send({"t": "reflow", "p": self.master, "cols": 90, "rows": 25})
+        self.wait_for(lambda: self.grid(self.master) == (90, 25), "90x25 again")
+        state = os.path.join(self.notes, "state", "termweb.json")
+        with open(state) as f:
+            saved = json.load(f)["reflow_orig"]
+        self.assertEqual({k: tuple(v) for k, v in saved["sizes"].items()}, original)  # no secret, just sizes
+        self.assertIn("TERMWEB_STOPPED", self.termweb("stop").stdout)
+        self.wait_for(lambda: self.grids() == original, "the original grids after stop")
+        # (6) a server that is killed hard: stop of the next run puts the pane back
+        url, _ = self.start("--write")
+        w3 = self.stream(url)
+        w3.wait(lambda s: s.last("layout"))
+        w3.send({"t": "reflow", "p": self.master, "cols": 90, "rows": 25})
+        self.wait_for(lambda: self.grid(self.master) == (90, 25), "90x25 a third time")
+        with open(state) as f:
+            os.kill(json.load(f)["pid"], 9)
+        time.sleep(0.5)
+        self.assertEqual(self.grid(self.master), (90, 25))  # nobody restored it: the server is dead
+        self.assertIn("TERMWEB_STOPPED", self.termweb("stop").stdout)
+        self.wait_for(lambda: self.grids() == original, "the original grids after stop of a killed server")
+        print("EVIDENCE restored exactly after off, disconnect, stop and kill -9 + stop:", self.grids())
+
+    def split_second(self):
+        return osa('tell application "iTerm"\n set w to (first window whose id is %s)\n repeat with s in sessions of current tab of w\n'
+                   ' if unique id of s is "%s" then\n tell s\n set n to (split horizontally with default profile)\n end tell\n return unique id of n\n'
+                   ' end if\n end repeat\nend tell' % (self.wid, self.second))
+
     def test_a_non_tailscale_bind_is_refused(self):
         for bind in ("0.0.0.0", "127.0.0.1", "::"):
             r = subprocess.run([PY, "-I", os.path.join(SKILL, "termweb_server.py"), "--notes", self.notes, "--bind", bind,

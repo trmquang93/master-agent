@@ -4,7 +4,9 @@ private venv python (`<venv>/bin/python -I termweb_server.py ...`), which holds 
 
 It binds ONLY this Mac's Tailscale IPv4 (checked against `tailscale ip -4` here too: any other --bind is refused),
 checks every request (peer `tailscale whois`, Host, Origin, one-time code -> cookie), never splits, closes or restarts a
-pane, and sends input only when started with --write. The control socket (0600) mints one-time codes for `termweb.py`.
+pane, and sends input or resizes a pane only when started with --write (a resize is undone when the page turns it off,
+disconnects, or the server stops; the original sizes are kept in the state file for `--restore`, which `termweb.py stop`
+runs after a crash). The control socket (0600) mints one-time codes for `termweb.py`.
 """
 import argparse
 import asyncio
@@ -32,6 +34,8 @@ class ItermApi:
         self.watchers = {}
         self.monitors = []
         self.last_size = {}
+        self.originals = {}  # {session id: (cols, rows)} before the first resize of this run, empty when nothing is resized
+        self.persist = lambda tab_id, originals: None  # writes them to the state file, so a crashed server can be undone
 
     def alive(self):
         return all(not t.done() for t in self.monitors)
@@ -167,6 +171,29 @@ class ItermApi:
         if session is not None:
             await session.async_send_text(text, suppress_broadcast=True)
 
+    async def resize(self, pid, cols, rows):
+        """The real pane `pid` takes cols x rows. Through the tab layout, not Session.async_set_grid_size: that one moves the
+        window and lets a neighbour column soak up what it frees, so the sizes could not be restored exactly."""
+        tab = self.tab()
+        if tab is None or pid not in {s.session_id for s in tab.all_sessions}:
+            return
+        for s in tab.all_sessions:
+            self.originals.setdefault(s.session_id, self.size(s))
+        self.persist(self.tab_id, self.originals)
+        await self.apply(tab, core.reflow_plan(tab.root, self.originals, pid, cols, rows))
+
+    async def restore(self):
+        if not self.originals:
+            return
+        originals, self.originals = self.originals, {}
+        try:
+            await apply_sizes(self.iterm2, self.app, self.tab_id, originals)
+        finally:
+            self.persist(self.tab_id, {})
+
+    async def apply(self, tab, sizes):
+        await set_layout(self.iterm2, tab, sizes)
+
     async def history(self, pid, end, count):
         session = self.app.get_session_by_id(pid)
         if session is None:
@@ -178,6 +205,26 @@ class ItermApi:
             start = max(0, stop - count)
             lines = await session.async_get_contents(info.overflow + start, stop - start) if stop > start else []
         return total, [line.string for line in lines], start
+
+
+async def set_layout(iterm2, tab, sizes):
+    """Give each session of the tab its size ({session id: (cols, rows)}; sessions not listed keep theirs) in one layout
+    change: iTerm moves the window and the dividers as needed."""
+    for s in tab.all_sessions:
+        if s.session_id in sizes:
+            s.preferred_size = iterm2.Size(*sizes[s.session_id])
+    await tab.async_update_layout()
+
+
+async def apply_sizes(iterm2, app, tab_id, sizes):
+    """Put the panes of a tab back at `sizes` ({session id: (cols, rows)}); panes that are gone are skipped."""
+    try:
+        await app.async_refresh()
+    except Exception:
+        pass
+    tab = app.get_tab_by_id(tab_id)
+    if tab is not None:
+        await set_layout(iterm2, tab, {k: tuple(v) for k, v in sizes.items()})
 
 
 def refuse(message):
@@ -243,6 +290,10 @@ async def serve_main(args):
         tab = found[1] if found and found[1] else None
     if tab is None:
         refuse("termweb: that iTerm session was not found (ITERM_SESSION_ID stale, or the tab is closed)")
+    saved = core.read_state(state_path)
+    leftover = (saved or {}).get("reflow_orig") or {}
+    if leftover.get("sizes"):  # a server that was killed while a pane was resized: put that pane back first
+        await apply_sizes(iterm2, app, leftover.get("tab", ""), leftover["sizes"])
     api = ItermApi(iterm2, connection, app, tab.tab_id)
     await api.start_monitors()
     hub = core.Hub(api, write=args.write, log=log, tab_label=f"{len(tab.all_sessions)} panes")
@@ -279,6 +330,10 @@ async def serve_main(args):
             pass
         finally:
             hub.remove_client(client)
+            try:
+                await hub.release(client)  # its resize ends with it
+            except Exception:
+                pass
             sender.cancel()
             life.left()
             log("disconnect", peer, len(hub.clients))
@@ -323,6 +378,14 @@ async def serve_main(args):
     state = {"pid": os.getpid(), "started": int(time.time()), "ip": args.bind, "port": port,
              "mode": "write" if args.write else "read-only", "session": session_id, "ctl": args.ctl, "ready": True}
     core.write_state(state_path, state)
+
+    def persist(tab_id, originals):
+        if originals:
+            state["reflow_orig"] = {"tab": tab_id, "sizes": {k: list(v) for k, v in originals.items()}}
+        else:
+            state.pop("reflow_orig", None)
+        core.write_state(state_path, state)
+    api.persist = persist
     log("start", args.bind, note="write" if args.write else "read-only")
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -347,6 +410,10 @@ async def serve_main(args):
     log("stop", note=reason[0])
     server.close()
     ctl.close()
+    try:
+        await hub.shutdown()  # every resized pane goes back before the state file goes
+    except Exception:
+        pass
     await api.stop()
     await hub.stop()
     for path in (args.ctl, state_path):
@@ -356,17 +423,40 @@ async def serve_main(args):
             pass
 
 
+async def restore_main(notes):
+    """`--restore`: a server that died while a pane was resized left its original sizes in the state file; put the panes
+    back and forget them. Prints RESTORED or NOTHING_TO_RESTORE."""
+    import iterm2
+    state_path = os.path.join(notes, "state", "termweb.json")
+    state = core.read_state(state_path) or {}
+    saved = state.get("reflow_orig") or {}
+    if not saved.get("sizes"):
+        print("NOTHING_TO_RESTORE", flush=True)
+        return
+    connection = await iterm2.Connection.async_create()
+    app = await iterm2.async_get_app(connection)
+    await apply_sizes(iterm2, app, saved.get("tab", ""), saved["sizes"])
+    state.pop("reflow_orig", None)
+    core.write_state(state_path, state)
+    print(f"RESTORED\t{len(saved['sizes'])} panes", flush=True)
+
+
 def main(argv):
     p = argparse.ArgumentParser(description="termweb server (started by termweb.py)")
     p.add_argument("--notes", required=True)
-    p.add_argument("--bind", required=True)
-    p.add_argument("--session", required=True)
-    p.add_argument("--ctl", required=True)
+    p.add_argument("--restore", action="store_true", help="put back the panes a killed server left resized, then exit")
+    for name in ("--bind", "--session", "--ctl"):
+        p.add_argument(name)
     p.add_argument("--write", action="store_true")
     p.add_argument("--idle-min", type=float, default=30)
     p.add_argument("--max-hours", type=float, default=12)
     p.add_argument("--allow-node", action="append", default=[])
     args = p.parse_args(argv)
+    if args.restore:
+        asyncio.run(restore_main(args.notes))
+        return
+    if not (args.bind and args.session and args.ctl):
+        p.error("--bind, --session and --ctl are required")
     try:
         core.check_bind(args.bind)
         if args.bind != core.tailnet_ip():  # also: the address must be THIS Mac's own Tailscale address

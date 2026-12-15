@@ -31,6 +31,8 @@ FAIL_LOCK_S = 60
 FAIL_EXIT_AFTER = 50  # ... within FAIL_EXIT_WINDOW_S: old failures decay, so stale-cookie reloads cannot add up for hours
 FAIL_EXIT_WINDOW_S = 60
 INPUT_PER_S = 50
+REFLOW_COLS = (20, 400)  # the grid a page may ask the real pane to take (clamped, never refused for size)
+REFLOW_ROWS = (5, 200)
 FRAME_MAX = 64 * 1024  # one websocket message, either way
 PASTE_MAX = 60000  # UTF-8 bytes of one input frame's text (fits a 64 KB frame, whose limit counts bytes too)
 HIST_CHUNK = 500
@@ -430,6 +432,40 @@ class ScreenState:
 
 # ---------------------------------------------------------------- layout, keys, paste
 
+def clamp_grid(cols, rows):
+    """(cols, rows) inside REFLOW_COLS x REFLOW_ROWS, or None when either is not a plain integer."""
+    for v in (cols, rows):
+        if isinstance(v, bool) or not isinstance(v, int):
+            return None
+    return (max(REFLOW_COLS[0], min(REFLOW_COLS[1], cols)), max(REFLOW_ROWS[0], min(REFLOW_ROWS[1], rows)))
+
+
+def reflow_plan(root, originals, pid, cols, rows):
+    """The size every pane of the tab should have while `pid` is reflowed: everybody at the size it had before the
+    first resize (originals: {session id: (cols, rows)}), `pid` at (cols, rows), and the panes stacked above or below
+    it in the same column at the same width (a column has one width). root: iterm2 Splitter/Session-like nodes with
+    .session_id, or .children and .vertical (vertical = side by side)."""
+    sizes = {sid: tuple(size) for sid, size in originals.items()}
+    sizes[pid] = (cols, rows)
+
+    def trail(node, path):
+        if hasattr(node, "session_id"):
+            return path if node.session_id == pid else None
+        for kid in node.children:
+            found = trail(kid, path + [(node, kid)])
+            if found is not None:
+                return found
+        return None
+
+    for splitter, via in trail(root, []) or []:
+        if splitter.vertical:
+            continue
+        for kid in splitter.children:
+            if kid is not via and hasattr(kid, "session_id") and kid.session_id in sizes:
+                sizes[kid.session_id] = (cols, sizes[kid.session_id][1])
+    return sizes
+
+
 def pane_ids(tree):
     if "p" in tree:
         return [tree["p"]]
@@ -473,6 +509,7 @@ class Client:
         self.queue = asyncio.Queue(maxsize=400)
         self.bucket = Bucket(INPUT_PER_S)
         self.hist_total = {}
+        self.reflowed = False  # this page asked for a resize and has not turned it off
         self.dead = False
 
     def put(self, message):
@@ -490,9 +527,12 @@ class Hub:
         async screen(pid) -> {"lines": [runs], "cursor": [x, y], "cols": n, "rows": n}
         async send(pid, text)
         async history(pid, end, count) -> (total, [str])
+        async resize(pid, cols, rows)   (write only: the real pane takes this grid; the first call remembers the originals)
+        async restore()                 (every pane back at the size it had before the first resize)
         async next_event() -> ("layout",) | ("screen", pid) | ("end",)
         watch(pid) / unwatch(pid)
-    Input only ever goes through send() for a pane that is in the tab's current set, and only with write on."""
+    Input only ever goes through send() for a pane that is in the tab's current set, and only with write on; a resize
+    is treated like typing (write only, rate limited) and is undone when its page turns it off or disconnects."""
 
     def __init__(self, api, write=False, interval=FPS_INTERVAL, log=None, tab_label=""):
         self.api, self.write, self.interval, self.log, self.tab = api, write, interval, log or (lambda *a, **k: None), tab_label
@@ -513,6 +553,12 @@ class Hub:
         for task in self.tasks:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
+
+    async def shutdown(self):
+        """The server is going away: nobody's resize outlives it."""
+        for client in self.clients:
+            client.reflowed = False
+        await self.restore()
 
     def broadcast(self, message):
         for client in list(self.clients):
@@ -612,6 +658,8 @@ class Hub:
             kind, pid = msg.get("t"), msg.get("p")
         except (ValueError, AttributeError):
             return client.put({"t": "err", "m": "bad message"})
+        if kind == "reflow":
+            return await self.reflow(client, msg)
         if kind in ("in", "key", "snap", "hist") and not (isinstance(pid, str) and pid in self.panes):
             return client.put({"t": "err", "m": "unknown pane", "p": pid if isinstance(pid, str) else None})
         if kind in ("in", "key"):
@@ -640,6 +688,42 @@ class Hub:
             await self.history(client, pid, msg.get("end"))
         else:
             client.put({"t": "err", "m": "unknown message"})
+
+    async def reflow(self, client, msg):
+        """{"t":"reflow","p":pane,"cols":n,"rows":n} resizes the real pane (clamped); {"t":"reflow","off":true} undoes it."""
+        if not self.write:  # a resize changes the terminal for everybody: as forbidden as typing
+            return client.put({"t": "err", "m": "read-only: this view was started without --write"})
+        if not client.bucket.take():
+            return client.put({"t": "err", "m": "too fast"})
+        if msg.get("off") is True:
+            return await self.release(client)
+        pid = msg.get("p")
+        if not (isinstance(pid, str) and pid in self.panes):
+            return client.put({"t": "err", "m": "unknown pane", "p": pid if isinstance(pid, str) else None})
+        grid = clamp_grid(msg.get("cols"), msg.get("rows"))
+        if grid is None:
+            return client.put({"t": "err", "m": "bad size", "p": pid})
+        client.reflowed = True
+        try:
+            await self.api.resize(pid, *grid)
+        except Exception:
+            return client.put({"t": "err", "m": "resize failed", "p": pid})
+        self.dirty.add(pid)
+
+    async def release(self, client):
+        """This page's resize ends (off, disconnect): restore the originals unless another page still has one on."""
+        if not client.reflowed:
+            return
+        client.reflowed = False
+        if not any(c.reflowed for c in self.clients):
+            await self.restore()
+
+    async def restore(self):
+        try:
+            await self.api.restore()
+        except Exception:
+            self.log("restore failed")
+        self.dirty.update(self.panes)
 
     async def history(self, client, pid, end):
         used = client.hist_total.get(pid, 0)
@@ -701,6 +785,16 @@ def write_private(path, text):
 
 def write_state(path, state):
     write_private(path, json.dumps(state, indent=1))
+
+
+def read_state(path):
+    """The state file as a dict, or None when it is missing or not JSON."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
 
 
 class Log:

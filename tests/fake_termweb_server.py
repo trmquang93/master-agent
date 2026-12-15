@@ -12,6 +12,15 @@ import termweb_core as core  # noqa: E402
 
 args = sys.argv[1:]
 get = lambda name: args[args.index(name) + 1]
+if "--restore" in args:  # what the real server does after a crash: put the panes back, forget the sizes, say so
+    path = os.path.join(get("--notes"), "state", "termweb.json")
+    state = core.read_state(path) or {}
+    saved = state.pop("reflow_orig", None)
+    if saved:
+        with open(os.path.join(get("--notes"), "state", "fake-restored.json"), "w") as f:
+            json.dump(saved, f)
+        core.write_state(path, state)
+    sys.exit(0)
 notes, bind, ctl = get("--notes"), get("--bind"), get("--ctl")
 if os.environ.get("FAKE_SERVER_FAIL"):
     print("ERROR\tfake refusal: " + os.environ["FAKE_SERVER_FAIL"], file=sys.stderr, flush=True)

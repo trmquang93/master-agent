@@ -9,6 +9,7 @@ class FakeIterm:
         self.order = list(panes)
         self.screens = {p: [[[f"hello {p}", None, None, 0]]] for p in panes}
         self.sent = []
+        self.resized, self.restored, self.originals = [], [], {}  # resize(pid, cols, rows) calls; restore() calls with what went back
         self.events = asyncio.Queue()
         self.watched = set()
         self.gone = False
@@ -30,6 +31,16 @@ class FakeIterm:
     async def send(self, pid, text):
         assert pid in self.order, "the hub sent input to a pane that is not in the tab"
         self.sent.append((pid, text))
+
+    async def resize(self, pid, cols, rows):
+        assert pid in self.order, "the hub resized a pane that is not in the tab"
+        self.resized.append((pid, cols, rows))
+        self.originals.setdefault(pid, (80, 24))
+
+    async def restore(self):
+        if self.originals:
+            self.restored.append(dict(self.originals))
+            self.originals = {}
 
     async def history(self, pid, end, count):
         total = len(self.scrollback)
