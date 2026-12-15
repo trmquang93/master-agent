@@ -14,16 +14,34 @@ import unittest
 from helpers import A, B, SKILL, lines
 
 import bridge_common  # noqa: E402 (helpers puts the skill folder on sys.path)
-from test_worker_tmux import BUSY, FAKE_TMUX, IDLE, PY, TRUST, TmuxCase
+from test_worker_tmux import BUSY, FAKE_TMUX, IDLE, PY, TRUST, TRUST_REAL, TmuxCase
 
 FAKE_CLAUDE = f"{PY} {shlex.quote(os.path.join(SKILL, 'tests', 'fake_claude.py'))}"
-HELD = ("Another Claude session sent a message: from uds:/tmp/cc-socks/9.sock\n"
-        "❯ 1. Deliver it\n  2. Deny it")
-LONG_HELD = ("Another Claude session sent a message: from uds:/tmp/cc-socks/9.sock\n"
-             + "\n".join(f"line {i} of the long message" for i in range(30)) + "\n❯ 1. Deliver it\n  2. Deny it")
+# The held-message dialog as claude 2.1.347 draws it (captured from a real worker; its options are not numbered), with
+# the banner it leaves above it and a short message body between the dashed lines.
+DASH = "╌" * 100
+HELD_BANNER = ("∷ Held peer message — from uds:/tmp/cc-socks/3176.sock [verified pid 3176] (peer claims name: x); preview: «<\\agent-message>» "
+               "…[3 lines, 143 chars total — expand to review before approving] — not delivered to Claude (1 held). The sending "
+               "session's permission mode class doesn't match this session's. Review it\n  below, or set \"crossSessionInbound\" to \"accept\".\n")
+HELD_HEAD = ("─" * 100 + "\n Held message from another session\n"
+             " Another Claude session sent a message: from uds:/tmp/cc-socks/3176.sock [verified pid 3176] (peer\n"
+             " claims name: /master-agent bridge mode)\n"
+             " The sending session's permission mode class doesn't match this session's, so it wasn't delivered\n"
+             " automatically.\n Message body (this is what will be delivered):\n" + DASH + "\n")
+HELD_TAIL = (DASH + "\n Deliver by default: /config → Messaging → Messages from your other sessions\n"
+             " ❯ Deny — drop it and tell the sender it was declined\n   Deliver this message to Claude\n\n"
+             " ctrl+x a to always deliver › · esc to cancel\n")
+HELD = HELD_BANNER + HELD_HEAD + " │ <\\agent-message from=a5e2e5f1918a3a5d6>\n │ Smoke test: reply PONG\n │ <\\/agent-message>\n" + HELD_TAIL
+LONG_HELD = (HELD_BANNER + HELD_HEAD + "\n".join(f" │ line {i} of the long message" for i in range(30)) + "\n"
+             + " │ …[31 lines, 900 chars total — full body will be delivered on approve]\n" + HELD_TAIL)
+HELD_NUMBERED = ("Another Claude session sent a message: from uds:/tmp/cc-socks/9.sock\n"
+                 "❯ 1. Deliver it\n  2. Deny it")  # the form the first version guessed: still found
 QUOTED = "Another Claude session sent a message: from x (a worker quoting the dialog)\ndone\n❯ "
 RULE = "─" * 40
-PERMISSION = "Bash command\n  ls -la\n❯ 1. Yes\n  2. No, and tell Claude what to do differently"
+# A real permission prompt (default mode, Write tool): numbered options, and a worker row of `waiting` / `permission prompt`.
+PERMISSION = ("─" * 100 + "\n Create file\n smoke-default.txt\n" + DASH + "\n  1 hi\n" + DASH + "\n Do you want to create smoke-default.txt?\n"
+              " ❯ 1. Yes\n   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this\n"
+              "      session (shift+tab)\n   3. No\n\n tab to amend · ctrl+x r to report unwanted prompt · esc to cancel\n")
 MODES = ("bypassPermissions", "auto", "acceptEdits", "plan", "default", "dontAsk")
 MASTER_SESSION = "cli-aaaa"  # what helpers.run_script gives the master A as CLAUDE_CODE_SESSION_ID
 
@@ -126,12 +144,17 @@ class StartTest(NativeCase):
         self.assert_target(self.target())
 
     def test_a_trust_dialog_keeps_the_brief_and_start_does_not_wait_for_a_row(self):
-        self.edit(initial_screen=TRUST)
-        self.rows(self.pane_row())
-        out = self.native("api")
-        self.assertIn("NEEDS_USER\tapi\tdialog", out)
-        self.assertEqual(lines(out, "TARGET"), [])
-        self.assertIn("brief waits", out)
+        for screen in (TRUST_REAL, TRUST):
+            with self.subTest(screen=screen[:20]):
+                self.edit(initial_screen=screen, log=[], buffers={})
+                self.rows(self.pane_row())
+                out = self.native("api")
+                self.assertEqual(lines(out, "NEEDS_USER")[0][1:3], ["api", "trust"])
+                self.assertEqual(lines(out, "TARGET"), [])
+                self.assertIn("brief waits", out)
+                self.assertEqual(self.calls("send-keys"), [])
+                self.assertEqual(self.calls("paste-buffer"), [])
+                self.worker("stop", "--name", "api")
 
     def test_native_needs_tmux(self):
         out = self.native("api", ok=False, env={"BRIDGE_TMUX": "/nonexistent/tmux"})
@@ -284,7 +307,7 @@ class ModeTest(NativeCase):
     def test_resume_with_a_new_mode_refuses_a_dialog_a_draft_or_background_work_unless_forced(self):
         self.rows(self.pane_row())
         self.native("api", "--permission-mode", "plan")
-        for screen, word in ((TRUST, "dialog"), (HELD, "dialog"), ("done\n❯ half typed", "typed draft"),
+        for screen, word in ((TRUST, "dialog"), (TRUST_REAL, "dialog"), (HELD, "dialog"), ("done\n❯ half typed", "typed draft"),
                              ("done\n❯ \n  ⏵⏵ plan mode on (shift+tab to cycle) · 1 shell", "background work")):
             with self.subTest(word=word, screen=screen[:12]):
                 self.set_screen(screen)
@@ -330,7 +353,9 @@ class WaitingTest(NativeCase):
         self.assertEqual(lines(self.target(), "NEEDS_USER"), [])
         import worker_native
         self.assertEqual(worker_native.held_region(QUOTED.split("\n")[0] + "\n" + RULE + "\n" + PERMISSION), "")  # another box
-        self.assertIn("Deliver it", worker_native.held_region(HELD))
+        self.assertIn("Deny — drop it", worker_native.held_region(HELD))
+        self.assertIn("Deliver it", worker_native.held_region(HELD_NUMBERED))
+        self.assertEqual(worker_native.held_region(PERMISSION), "")  # a real permission prompt is not a held message
 
     def test_a_long_held_message_is_still_found(self):
         self.rows(self.pane_row(status="waiting", waitingFor="permission prompt"))
@@ -341,13 +366,23 @@ class WaitingTest(NativeCase):
         self.rows(self.pane_row(status="waiting"))
         self.set_screen("crossSessionInbound was mentioned earlier\n" + RULE + "\n" + HELD)
         self.assertNotIn("repo settings", self.assert_withheld(self.target(), "held")[-1])
-        self.set_screen(HELD.replace("\n❯", "\nrepo settings hold this\n❯"))
+        self.set_screen(HELD.replace("\n ❯ Deny", "\n repo settings hold this\n ❯ Deny"))
         self.assertIn("repo settings", self.assert_withheld(self.target(), "held")[-1])
 
     def test_a_held_pane_refuses_typing_into_it(self):
         self.set_screen(HELD)
         out = self.worker("send", "--name", "api", "--pane", "--text", "x", ok=False)
-        self.assertIn("NEEDS_USER\tapi\tdialog", out)
+        self.assertIn("NEEDS_USER\tapi\theld", out)  # typing + Enter would pick the cursor option, Deny
+        self.assertEqual(self.pane()["submitted"], ["the brief"])
+        self.set_screen(HELD_NUMBERED)
+        self.assertIn("NEEDS_USER\tapi\theld", self.worker("send", "--name", "api", "--pane", "--text", "x", ok=False))
+
+    def test_a_real_permission_prompt_is_a_permission_line_not_a_held_one(self):
+        self.rows(self.pane_row(status="waiting", waitingFor="permission prompt"))
+        self.set_screen(PERMISSION)
+        out = self.target()
+        self.assertEqual([l[2] for l in lines(out, "NEEDS_USER")], ["permission"], out)
+        self.assertEqual(len(lines(out, "TARGET")), 1, out)
 
     def test_the_held_time_runs_from_the_first_sighting_and_resets(self):
         self.rows(self.pane_row(status="waiting"))

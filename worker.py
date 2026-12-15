@@ -30,7 +30,7 @@ Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, send, stop, 
         pane is the viewer, see `viewer`)
         when none is attached (VIEWER_OPENED, VIEWER_ATTACHED, VIEWER_FAILED or a NOTICE; --viewer none skips it), waits for
         the input box and types the brief. A dialog in the pane (the folder-trust prompt is never answered by the
-        tool) prints NEEDS_USER name dialog and keeps the brief in tmux's memory: after the user answered it, run
+        tool) prints NEEDS_USER name trust <one-step hint> (the folder-trust dialog; any other: `dialog`) and keeps the brief in tmux's memory: after the user answered it, run
         `send --name NAME --buffered`. native: the same, then waits up to 30 s for the session's row in
         `claude agents --json` and prints TARGET or the NEEDS_USER line that withholds it (see `target`; the worker
         starts either way). headless: waits up to 30 s for the session, prints STARTED name session_id
