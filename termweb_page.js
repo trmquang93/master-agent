@@ -370,7 +370,7 @@
       case "gone": dropPane(m.p); drawSwitch(); break;
       case "hist": onHist(m); break;
       case "end": state.ended = true; setStatus("the tab was closed"); break;
-      case "err": setStatus(m.m); break;
+      case "err": state.reflowSent = null; setStatus(m.m); break;  // a refused size is asked again on the next debounce
     }
   }
 

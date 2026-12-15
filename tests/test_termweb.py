@@ -519,6 +519,11 @@ class PageTest(unittest.TestCase):
         self.assertEqual(len(re.findall(r'send\(\{ t: "reflow", p:', js)), 1)  # the only place a size is sent, behind state.reflow
         self.assertIn("if (!state.reflow", js.split("function sendReflow")[1].split("function setReflow")[0])
 
+    def test_a_refused_size_is_not_remembered_as_sent(self):
+        js = self.read("termweb_page.js")
+        err = js.split('case "err":')[1].split("break;")[0]
+        self.assertIn("state.reflowSent = null", err)  # the next debounce sends that grid again
+
     def test_reflow_waits_300_ms_and_follows_box_text_size_and_pane_changes(self):
         js = self.read("termweb_page.js")
         self.assertRegex(js, r"REFLOW_WAIT_MS = 300")
@@ -926,6 +931,21 @@ class HubTest(unittest.TestCase):
             self.assertTrue(any(m["m"] == "too fast" for m in drain(client)))
         self.serve(body, write=True)
 
+    def test_reflow_off_is_never_rate_limited_but_a_size_still_is(self):
+        async def body(api, hub):
+            await self.settle()
+            client = hub.add_client()
+            drain(client)
+            await hub.on_message(client, json.dumps({"t": "reflow", "p": "A", "cols": 120, "rows": 40}))
+            client.bucket.tokens = 0  # an empty bucket
+            await hub.on_message(client, json.dumps({"t": "reflow", "p": "A", "cols": 100, "rows": 30}))
+            self.assertEqual([m["m"] for m in drain(client)], ["too fast"])
+            await hub.on_message(client, json.dumps({"t": "reflow", "off": True}))
+            self.assertEqual(drain(client), [])  # no error: the page shows Reflow off and the pane really is put back
+            self.assertFalse(client.reflowed)
+            self.assertEqual(api.restored, [{"A": (80, 24)}])
+        self.serve(body, write=True)
+
     def test_turning_reflow_off_restores_the_original_sizes(self):
         async def body(api, hub):
             await self.settle()
@@ -1205,6 +1225,23 @@ class CliTest(ProjectCase):
         with open(os.path.join(self.notes, "state", "fake-restored.json")) as f:  # --restore ran and got the saved sizes
             self.assertEqual(json.load(f), {"tab": "t1", "sizes": {"S1": [80, 24]}})
         self.assertFalse(os.path.exists(path))
+
+    def restored_file(self):
+        return os.path.join(self.notes, "state", "fake-restored.json")
+
+    def test_status_after_a_crash_puts_the_pane_back_before_it_forgets_the_state(self):
+        path = self.crash_with_resized_pane()
+        self.assertIn("TERMWEB_STATUS\tstopped", self.termweb("status").stdout)
+        with open(self.restored_file()) as f:
+            self.assertEqual(json.load(f), {"tab": "t1", "sizes": {"S1": [80, 24]}})
+        self.assertFalse(os.path.exists(path))
+        self.assertIn("TERMWEB_STOPPED\tnot running", self.termweb("stop").stdout)  # nothing left, nothing lost
+
+    def test_start_after_a_crash_puts_the_pane_back(self):
+        self.crash_with_resized_pane()
+        self.assertIn("TERMWEB_STARTED", self.termweb("start").stdout)
+        with open(self.restored_file()) as f:
+            self.assertEqual(json.load(f), {"tab": "t1", "sizes": {"S1": [80, 24]}})
 
     def test_a_normal_stop_has_nothing_to_restore(self):
         self.termweb("start", "--write")

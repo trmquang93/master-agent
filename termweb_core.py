@@ -693,10 +693,10 @@ class Hub:
         """{"t":"reflow","p":pane,"cols":n,"rows":n} resizes the real pane (clamped); {"t":"reflow","off":true} undoes it."""
         if not self.write:  # a resize changes the terminal for everybody: as forbidden as typing
             return client.put({"t": "err", "m": "read-only: this view was started without --write"})
+        if msg.get("off") is True:  # never rate limited: dropping it would leave the pane resized
+            return await self.release(client)
         if not client.bucket.take():
             return client.put({"t": "err", "m": "too fast"})
-        if msg.get("off") is True:
-            return await self.release(client)
         pid = msg.get("p")
         if not (isinstance(pid, str) and pid in self.panes):
             return client.put({"t": "err", "m": "unknown pane", "p": pid if isinstance(pid, str) else None})

@@ -135,6 +135,7 @@ def cmd_start(a, notes):
         if running(notes):
             raise common.BridgeError("a web view already runs for this project: `termweb.py url` for a new code, "
                                      "`termweb.py stop` to turn it off (to change --write, stop and start again)")
+        restore_left(notes, read_state(notes) or {})  # a crashed server's resized pane, before the new server records its own sizes
         log_path = os.path.join(state_dir(notes), "termweb.log")
         try:
             if os.path.getsize(log_path) > core.LOG_MAX:
@@ -194,11 +195,22 @@ def cmd_url(a, notes):
     return [f"TERMWEB_URL\t{url}\tvalid {ttl // 60} min, single use"]
 
 
+def restore_left(notes, state):
+    """A server that died with a pane resized left its original sizes in the state file: put the panes back."""
+    if (state.get("reflow_orig") or {}).get("sizes") and venv_ok():
+        server = os.environ.get("BRIDGE_TERMWEB_SERVER") or os.path.join(HERE, "termweb_server.py")
+        try:
+            subprocess.run([venv_python(), "-I", server, "--restore", "--notes", notes], capture_output=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
 def cmd_status(a, notes):
     state = read_state(notes)
     answer = ask(state.get("ctl", ""), "status", 2) if state else None
     if not answer:
         if state:  # stale: the server died without cleaning up
+            restore_left(notes, state)  # before the state file (and the saved sizes in it) goes
             for path in (os.path.join(state_dir(notes), "termweb.json"), state.get("ctl", "")):
                 try:
                     os.unlink(path)
@@ -227,13 +239,7 @@ def cmd_stop(a, notes):
     if pid and pid_alive(pid) and pid_is_ours(pid):
         os.kill(pid, signal.SIGTERM)
         time.sleep(1)
-    left = read_state(notes) or {}
-    if (left.get("reflow_orig") or {}).get("sizes") and venv_ok():  # the server died with a pane resized: put it back
-        server = os.environ.get("BRIDGE_TERMWEB_SERVER") or os.path.join(HERE, "termweb_server.py")
-        try:
-            subprocess.run([venv_python(), "-I", server, "--restore", "--notes", notes], capture_output=True, timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            pass
+    restore_left(notes, read_state(notes) or {})  # the server died with a pane resized: put it back
     for path in (os.path.join(state_dir(notes), "termweb.json"), state.get("ctl", "")):
         try:
             os.unlink(path)
