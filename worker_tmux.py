@@ -45,6 +45,7 @@ that returns the meta fields native adds (backend, agent_name, mode_offset).
 """
 import collections
 import contextlib
+import glob
 import json
 import os
 import re
@@ -264,7 +265,9 @@ def pane_command(meta, resume):
     claude = shlex.split(os.environ.get("BRIDGE_CLAUDE") or "claude")
     if len(claude) == 1 and "/" not in claude[0]:
         claude = [shutil.which(claude[0]) or claude[0]]
-    gone = sorted(set(common.SCRUB_ENV) | {k for k in os.environ if common.scrubbed(k)} | server_scrubbed(meta))  # the server may hold more
+    # TMUX and TMUX_PANE: a pane inherits the master's server and its own pane id, and a worker running worker.py
+    # would take itself for a master (and a bare `tmux kill-server` would hit the user's server)
+    gone = sorted(set(common.SCRUB_ENV) | {k for k in os.environ if common.scrubbed(k)} | server_scrubbed(meta) | {"TMUX", "TMUX_PANE"})
     cmd = ["env"] + [x for k in gone for x in ("-u", k)] + claude
     cmd += ["--resume" if resume else "--session-id", meta["session_id"], "--permission-mode", meta["permission_mode"]]
     if meta.get("model"):
@@ -416,7 +419,8 @@ def new_pane_master(master, name, notes, cwd, command, column=True):
             pane = tmux("new-window", "-d", "-t", master["session"] + ":", "-n", name, "-c", cwd, *target, command)
         pane = pane.strip()
         for option, value in (("@worker", name), ("@notes", notes), ("@bridge_master", master["pane"]), ("remain-on-exit", "on")):
-            tmux("set-option", "-p", "-t", pane, option, value)
+            if tmux("set-option", "-p", "-t", pane, option, value, check=False) is None:
+                return pane  # a claude that exited at once took its pane along: `start` reports it (status: gone)
         tmux("set-hook", "-p", "-t", pane, "pane-died", "run-shell -b " + shlex.quote(hook_command(master["server"])))
         even_column(master, slot, pane)
     return pane
@@ -699,6 +703,17 @@ def master_viewer(master, mode, detach, notes):
         out("NOTICE", f"{len(hidden) - joined} hidden worker(s) stay in their own tmux windows: the window is under {MIN_COLS} columns, or the column is full")
 
 
+def workers_in_users_tmux(notes):
+    """Names of the live workers whose pane is in a user's own tmux (meta `server`): the bridge-server viewer shows
+    none of them (the master runs outside tmux now)."""
+    names = []
+    for path in sorted(glob.glob(os.path.join(notes, "workers", "*", "meta.json"))):
+        meta = common.load_json(path, None)
+        if isinstance(meta, dict) and meta.get("backend") == "tmux" and meta.get("server") and not meta.get("stopped") and find_pane(meta):
+            names.append(meta.get("name", "?"))
+    return names
+
+
 def viewer(session, mode="split", detach=False, notes=None):
     """Show the session. `split`: a pane to the right of the master's iTerm pane (same tab) running a plain tmux
     attach; `cc`: a new iTerm window with native splits (-CC); `plain`: a new window, plain attach. Only the client
@@ -711,6 +726,10 @@ def viewer(session, mode="split", detach=False, notes=None):
     master, _ = master_pane()
     if master:
         return master_viewer(master, mode, detach, notes)
+    elsewhere = workers_in_users_tmux(notes) if notes else []
+    if elsewhere:
+        out("NOTICE", f"worker(s) {', '.join(elsewhere)} run in your own tmux (the master is not in it now): `viewer` shows only the "
+                      f"bridge server; attach to that tmux to see them")
     bind("")
     if detach:
         ours = own_clients(session)
@@ -799,6 +818,9 @@ def start(a, notes, d, old, brief, register, session, extra=None):
     os.chmod(os.path.join(d, "meta.json"), 0o600)
     out("STARTED", a.name, sid, meta["backend"], meta["pane"])
     register(sid)  # before the brief: the worker's first Stop is then `stop`, never `unowned`
+    if master and not find_pane(meta):  # claude exited before the pane could be set up
+        out("NOTICE", f"worker {a.name} ended at once (its pane is gone): `worker.py resume --name {a.name}` continues it")
+        return
     if getattr(a, "viewer", "split") != "none" and not master:  # in the master's tmux the pane is already there
         viewer(session, a.viewer, notes=notes)
     record_sent(d, brief)

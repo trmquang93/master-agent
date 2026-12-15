@@ -232,6 +232,8 @@ def run(state, argv, stdin):
                 win["active"] = pane["id"]
         if "-P" in flags:
             print(expand(flags.get("-F", "#{pane_id}"), pane, state=state))
+        if state.get("vanish"):  # a claude that exits at once: the pane is gone before the next command
+            state["panes"].remove(pane)
     elif cmd == "list-panes":
         flags, _ = opts(args, ("-F", "-t"))
         for pane in state["panes"]:

@@ -1245,6 +1245,52 @@ class MasterTest(TmuxCase):
         self.assertIn("stay in their own tmux windows", out)
         self.assertEqual(self.geometry()["%1"][0], "@1")
 
+    def test_the_pane_command_unsets_tmux_and_tmux_pane_so_a_worker_never_takes_itself_for_a_master(self):
+        for name, env in (("m1", self.menv), ("b1", {})):  # the master's tmux and the bridge server
+            self.mstart(name, env=env) if env else self.worker("start", "--name", name, "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="hi")
+            command = shlex.split(self.state()["panes"][-1]["command"])
+            unset = [command[i + 1] for i, x in enumerate(command) if x == "-u"]
+            self.assertIn("TMUX", unset, name)
+            self.assertIn("TMUX_PANE", unset, name)
+
+    def test_a_claude_that_exits_at_once_is_a_notice_and_a_gone_worker_that_resume_continues(self):
+        self.edit(vanish=True)
+        out = self.mstart("w1")
+        self.assertIn("STARTED\tw1", out)
+        self.assertIn("ended at once", out)
+        self.assertNotIn("failed", out)
+        self.assertIn("gone", self.worker("status"))
+        self.assertTrue(os.path.exists(self.path("workers", "w1", "meta.json")))
+        self.edit(vanish=False)
+        self.worker("resume", "--name", "w1", env=self.menv)
+        self.assertIn("alive", self.worker("status"))
+
+    def test_viewer_from_outside_tmux_says_the_workers_are_in_the_users_tmux(self):
+        self.mstart("w1")
+        out = self.worker("viewer", "--viewer", "none")  # the master is not in tmux now
+        self.assertIn("NOTICE", out)
+        self.assertIn("w1", out)
+        self.assertIn("your own tmux", out)
+        self.worker("stop", "--name", "w1")
+        self.assertNotIn("your own tmux", self.worker("viewer", "--viewer", "none"))
+
+    def test_two_starts_in_one_window_wait_for_the_column_lock(self):
+        # Without it both starts see an empty column and split the master's pane twice.
+        import fcntl
+        lock_path = self.path("state", "column-_0__0.lock")
+        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+        results = []
+        with open(lock_path, "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            thread = threading.Thread(target=lambda: results.append(self.mstart("w1")))
+            thread.start()
+            thread.join(1.5)
+            self.assertTrue(thread.is_alive(), "a start placed its pane while the column lock was held")
+            self.assertEqual(len(self.state()["panes"]), 1)
+            fcntl.flock(held, fcntl.LOCK_UN)
+        thread.join(20)
+        self.assertIn("STARTED\tw1", results[0])
+
 
 if __name__ == "__main__":
     unittest.main()
