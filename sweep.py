@@ -19,7 +19,9 @@ Actions (one per line, tab separated: ACTION, subject, detail):
   ARCHIVE_READY  pr      merged, deployed if needed, worktree clean, evidence copied: archive the session
   DIRTY          pr      merged but its worktree has uncommitted files: ask the session
   EVIDENCE       pr      evidence folders copied to the main checkout
-  CD_ALERT       cd      paused, failed run, or the poller is silent (duty only)
+  CD_ALERT       cd      paused, failed run, or the poller is silent (duty only); also `sweep <root>: <error>`
+                         when gh/glab/the GitLab API fails for a repo that has a remote (auth, network)
+  NEEDS_USER     <root>  a GitLab repo with no glab login and no token: what to set up. Once a day per repo
   NOTES_LONG     notes   notes.md above its Log is over 120 lines (duty only, once a day)
   DUE            item    an items.py entry's due time has passed (once)
   STALE_ITEM     item    an items.py entry's session is archived (once)
@@ -47,7 +49,23 @@ are printed only with `--verbose`: the master has nothing to do with them.
 Usage: sweep.py --notes N [--all] [--init] [--verbose]   (--init: treat merged PRs as already handled)
 <notes>/config.json: repo (required); optional docs (docs repo), bot (review bot login),
 cd_host + cd_command (run over ssh, prints the CD status; both or none), deploy_prefixes
-(paths whose merge deploys), evidence_dir (default qa/evidence).
+(paths whose merge deploys), evidence_dir (default qa/evidence), gitlab_hosts (self-hosted GitLab host
+names; a host containing "gitlab" needs no entry), gitlab_token_env (name of the env var holding a GitLab
+token, default GITLAB_TOKEN).
+Repos watched: the notes repo plus every repo this focus's workers work in (a worker's `worktree`
+tells its repo; `focus.py own --repo P` for a worker without one), de-duplicated by realpath. Each root
+is handled alone with its own cwd. A root with no git, no remote, or a remote gh cannot place is
+skipped without a word; a real failure on a root with a remote is a CD_ALERT naming the root, after
+the other roots were reported. Other repos report only the PRs of this focus's workers (the notes repo
+also reports unowned ones to the duty), and have no CD: deploy tracking and CD_ALERT stay with the notes
+repo. Output of another repo ends its first detail line with `repo=<folder name>`.
+Provider by the origin host: a GitLab host (name contains "gitlab", or in gitlab_hosts) lists merge
+requests, normalized to PR records (iid = number, source branch, merge commit, draft, conflicts, head
+pipeline status as ci=); anything else goes through gh. GitLab data comes from `glab mr list -F json`
+when glab is installed, else from the REST API v4 with the token in the env var named by
+gitlab_token_env (sent only to the remote's own host, never printed or stored). No review bot is read on GitLab.
+Detail lines of a GitLab repo carry `provider=gitlab`. PR numbers are kept per repo in the state
+files: bare for the notes repo (older state stays valid), `<root>#<number>` for the others.
 A repo that is not a git repository has no PR steps; every other check (docs PRs included) still runs.
 State: <notes>/focus/<id>/state/sweep-state.json, <notes>/state/duty-sweep-state.json.
 """
@@ -56,9 +74,13 @@ import contextlib
 import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.dont_write_bytecode = True  # keep the skill folder clean
@@ -80,11 +102,94 @@ def run(cmd, cwd=None, timeout=90):
         return 1, "", str(e)
 
 
+class NoRemote(RuntimeError):
+    """The folder has no remote gh can use: nothing to monitor, never an alert."""
+
+
+class NeedsUser(RuntimeError):
+    """A GitLab root without credentials or tool: only the user can set it up."""
+
+
+NO_REMOTE_HINTS = ("no git remotes found", "none of the git remotes", "known github host")
+AUTH_HINTS = ("auth login", "not logged in", "not authenticated", "no token", "401", "unauthorized")
+
+
+def one_line(text):
+    return " ".join(str(text).split())
+
+
+def scrub(text, secret=""):
+    """Error text safe to print: no user:pass@ in a URL, never the token itself."""
+    text = re.sub(r"(?<=://)[^/@\s]+@", "", str(text))
+    return text.replace(secret, "***") if secret else text
+
+
+def parse_remote(url):
+    """(scheme, host, port, project path) of a git remote URL, without any credentials; None for a local path."""
+    url = url.strip()
+    if "://" in url:
+        u = urllib.parse.urlsplit(url)
+        try:
+            port = u.port
+        except ValueError:
+            port = None
+        host = (u.hostname or "").lower()
+        scheme = u.scheme.lower()
+        path = u.path
+    else:
+        m = re.match(r"^(?:[^@/\s]+@)?([^:/\s]+):(?!//)(.+)$", url)
+        if not m:
+            return None
+        scheme, host, port, path = "ssh", m.group(1).lower(), None, m.group(2)
+    path = path.strip("/")
+    path = path[:-4] if path.endswith(".git") else path
+    if not host or not path:
+        return None
+    # An ssh port is not the web port: only an http(s) remote says where the API lives.
+    return scheme, host, port if scheme in ("http", "https") else None, path
+
+
 def gh_json(args, cwd):
     code, out, err = run(["gh"] + args, cwd=cwd)
     if code != 0:
-        raise RuntimeError(f"gh {' '.join(args[:3])}: {err or out}")
+        text = err or out
+        if any(h in text.lower() for h in NO_REMOTE_HINTS):
+            raise NoRemote(text)
+        raise RuntimeError(f"gh {' '.join(args[:3])}: {text}")
     return json.loads(out or "[]")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The token goes to the host the remote names and nowhere else."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class Root:
+    """One repo folder whose PRs are watched. The notes repo keeps bare PR numbers in the state files
+    (what older versions wrote); every other root keys them as '<path>#<number>'."""
+
+    def __init__(self, path, notes):
+        self.path, self.notes = path, notes
+        self.name = re.sub(r"\s+", "_", os.path.basename(path) or path)
+        self.provider, self.remote = "github", None
+        self.trees, self.active = {}, False
+
+    def key(self, number):
+        return str(number) if self.notes else f"{self.path}#{number}"
+
+
+def mr_record(m):
+    """A GitLab merge request in the shape `gh pr list --json` gives."""
+    pipeline = m.get("head_pipeline") or m.get("pipeline") or {}
+    conflict = m.get("has_conflicts") or m.get("detailed_merge_status") == "conflict"
+    sha = m.get("merge_commit_sha") or m.get("squash_commit_sha") or ""
+    return {"number": m["iid"], "title": m.get("title") or "", "url": m.get("web_url", ""),
+            "isDraft": bool(m.get("draft") or m.get("work_in_progress")),
+            "mergeable": "CONFLICTING" if conflict else "MERGEABLE",
+            "headRefName": m.get("source_branch", ""), "headRefOid": m.get("sha") or "",
+            "mergeCommit": {"oid": sha}, "reviews": [], "ci": pipeline.get("status", "")}
 
 
 def load_state(path):
@@ -92,6 +197,7 @@ def load_state(path):
     state = common.load_json(path, None)
     fresh = state is None
     state = state or {}
+    # PR keys: "<number>" for the notes repo (as older versions wrote them), "<root>#<number>" for other repos
     state.setdefault("routed", {})      # pr -> review sha already routed
     state.setdefault("conflict", {})    # pr -> head sha already reported
     state.setdefault("merged", {})      # pr -> {sha, deploy, deployed, closed}
@@ -100,6 +206,7 @@ def load_state(path):
     state.setdefault("ticks", 0)        # sweeps so far: gates the SESSIONS line
     state.setdefault("questions", {})   # agents/<name>.md -> mtime already reported
     state.setdefault("notes_long", "")  # day NOTES_LONG was last printed (duty)
+    state.setdefault("needs_user", {})  # root -> day its NEEDS_USER was last printed
     return state, fresh
 
 
@@ -115,11 +222,15 @@ def worktrees(repo):
     return result
 
 
-def find_owner(records, repo, number, branch="", tree="", key="prs"):
+def find_owner(records, repo, number, branch="", tree="", key="prs", root_of=None):
     """(focus id, worker) of a PR: by its number, then its branch, then its worktree.
-    Current workers come before removed ones. (None, None) when nobody owns it."""
+    Current workers come before removed ones. (None, None) when nobody owns it.
+    root_of(worker) is the repo folder a worker works in: with it, only the workers of `repo` count,
+    so two repos' #12 never meet. Without it (docs PRs) every worker counts."""
     held = [(r["id"], w) for r in records.values() for w in r["workers"]]
     held += [(r["id"], w) for r in records.values() for w in r.get("past_work", [])]
+    if root_of:
+        held = [(fid, w) for fid, w in held if root_of(w) == os.path.realpath(repo)]
     # The main checkout is shared, so being in it says nothing about who owns a branch.
     tree = os.path.realpath(tree) if tree else ""
     if tree == os.path.realpath(repo):
@@ -229,37 +340,178 @@ class Sweep:
         self.cd_configured = bool(self.cd_host and self.cd_command)
         self.prefixes = tuple(config.get("deploy_prefixes") or ())
         self.evidence = config.get("evidence_dir") or "qa/evidence"
-        self.actions, self.infos = [], []
+        self.gitlab_hosts = {str(h).lower() for h in config.get("gitlab_hosts") or ()}
+        self.token_env = config.get("gitlab_token_env") or "GITLAB_TOKEN"
+        self.actions, self.infos, self.errors = [], [], []
+        self.root_cache = {}
         self.mine_path = os.path.join(notes, "focus", fid, "state", "sweep-state.json")
         self.duty_path = os.path.join(notes, "state", "duty-sweep-state.json")
 
-    def state_for(self, owner):
-        """Where a PR's progress is recorded, or None when it is another focus's business."""
+    def state_for(self, owner, root=None):
+        """Where a PR's progress is recorded, or None when it is another focus's business.
+        Only the notes repo has unowned PRs to report: another repo is watched for its workers' PRs."""
         if owner == self.fid:
             return self.mine
-        if owner is None and self.duty:
+        if owner is None and self.duty and (root is None or root.notes):
             return self.unowned
         return None
+
+    # -- the repos to watch --------------------------------------------------
+    def main_root(self, path):
+        """The main checkout of the repo `path` belongs to (a worktree or a folder inside it), or None."""
+        p = os.path.realpath(path)
+        while not os.path.isdir(p):  # a removed worktree: its parent folder may still tell
+            if os.path.dirname(p) == p:
+                return None
+            p = os.path.dirname(p)
+        code, out, _ = run(["git", "worktree", "list", "--porcelain"], cwd=p)
+        if code or not out.startswith("worktree "):
+            return None
+        return os.path.realpath(out.splitlines()[0][9:])
+
+    def worker_root(self, worker):
+        """The repo folder a worker works in: its own --repo, else the repo of its worktree, else the notes repo."""
+        wid = worker["id"]
+        if wid not in self.root_cache:
+            root = None
+            if worker.get("repo"):
+                root = self.main_root(worker["repo"]) or os.path.realpath(worker["repo"])
+            elif worker.get("worktree"):
+                root = self.main_root(worker["worktree"])
+            self.root_cache[wid] = root or os.path.realpath(self.repo)
+        return self.root_cache[wid]
+
+    def roots(self):
+        """The notes repo first, then every other repo this focus's workers (current or removed) work in."""
+        notes_root = os.path.realpath(self.repo)
+        found, seen = [Root(notes_root, True)], {notes_root}
+        mine = self.records.get(self.fid) or {}
+        for worker in mine.get("workers", []) + mine.get("past_work", []):
+            path = self.worker_root(worker)
+            if path not in seen:
+                seen.add(path)
+                found.append(Root(path, False))
+        return found
+
+    def setup(self, root):
+        """Decide whether the root has PRs to watch. Silent when it has no git, no remote, or no known host.
+        Only git's own answer counts: a missing notes repo must still alert."""
+        if not root.notes and not os.path.isdir(root.path):
+            return  # a repo of work that is over
+        code, _, err = run(["git", "rev-parse", "--git-dir"], cwd=root.path)
+        if code and "not a git repository" in err:
+            return
+        if not code:
+            c, out, _ = run(["git", "remote"], cwd=root.path)
+            remotes = out.split()
+            if c == 0 and not remotes:
+                return
+            if remotes:
+                c, url, _ = run(["git", "remote", "get-url", "origin" if "origin" in remotes else remotes[0]],
+                                cwd=root.path)
+                root.remote = parse_remote(url) if c == 0 else None
+        if root.remote:
+            _, host, port, _ = root.remote
+            if "gitlab" in host or host in self.gitlab_hosts or (port and f"{host}:{port}" in self.gitlab_hosts):
+                root.provider = "gitlab"
+        root.active = True
+
+    def tag(self, root, detail):
+        """Name the repo (and the provider) on the first line of a detail when it is not plain notes-repo GitHub."""
+        marks = ([] if root.notes else [f"repo={root.name}"]) + (["provider=gitlab"] if root.provider == "gitlab" else [])
+        if not marks:
+            return detail
+        first, sep, rest = detail.partition("\n")
+        return f"{first} {' '.join(marks)}".strip() + sep + rest
+
+    # -- PR sources: GitHub through gh, GitLab through glab or the REST API ----
+    def list_prs(self, root, state, fields):
+        if root.provider == "github":
+            args = ["pr", "list", "--state", state]
+            return gh_json(args + (["--limit", "20"] if state == "merged" else []) + ["--json", fields], root.path)
+        if state == "merged":
+            raw = self.gitlab(root, ["mr", "list", "-F", "json", "--merged", "--per-page", "20"],
+                              "merge_requests?state=merged&order_by=updated_at&per_page=20")
+        else:  # glab lists the opened ones by default
+            raw = self.gitlab(root, ["mr", "list", "-F", "json", "--per-page", "100"],
+                              "merge_requests?state=opened&per_page=100")
+        return [mr_record(m) for m in raw]
+
+    def pr_files(self, root, number):
+        if root.provider == "github":
+            return [f["path"] for f in gh_json(["pr", "view", str(number), "--json", "files"], root.path).get("files", [])]
+        data = self.gitlab(root, None, f"merge_requests/{number}/changes")
+        return [c.get("new_path", "") for c in data.get("changes", [])]
+
+    def gitlab(self, root, glab_args, api_path):
+        """JSON from GitLab for a root: glab when installed, else the REST API with the token in $gitlab_token_env.
+        The token is only held in memory for the request; nothing printed or stored carries it."""
+        scheme, host, port, project = root.remote
+        shown = f"{host}:{port}" if port else host
+        glab = shutil.which("glab")
+        if glab:
+            args = [glab] + glab_args if glab_args else [glab, "api", f"projects/{urllib.parse.quote(project, safe='')}/{api_path}"]
+            code, out, err = run(args, cwd=root.path)
+            if code != 0:
+                text = scrub(err or out)
+                if any(h in text.lower() for h in AUTH_HINTS):
+                    raise NeedsUser(f"glab cannot sign in to {shown}: run `glab auth login --hostname {host}`")
+                raise RuntimeError(f"glab {' '.join(args[1:3])}: {one_line(text)}")
+            return json.loads(out or "[]")
+        token = os.environ.get(self.token_env, "")
+        if not token:
+            raise NeedsUser(f"no GitLab access for {shown}: install glab and run `glab auth login --hostname {host}`, "
+                            f"or export {self.token_env} (a token with read_api scope) where the sweep runs")
+        url = f"{scheme}://{shown}/api/v4/projects/{urllib.parse.quote(project, safe='')}/{api_path}"
+        request = urllib.request.Request(url, headers={"PRIVATE-TOKEN": token, "User-Agent": "master-agent-sweep"})
+        try:
+            with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as r:
+                return json.loads(r.read() or "[]")
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"GitLab API {shown}: HTTP {e.code} for {project}") from None
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise RuntimeError(scrub(f"GitLab API {shown}: {one_line(e)}", token)) from None
+
+    def guard(self, root, step, *args):
+        """Run one PR step of a root; whatever fails stays that root's business."""
+        try:
+            step(root, *args)
+        except NoRemote:
+            root.active = False  # a remote that is not a known host: nothing to watch
+        except NeedsUser as e:
+            root.active = False
+            seen = self.mine["needs_user"]
+            today = datetime.date.today().isoformat()
+            if self.show_all or seen.get(root.path) != today:
+                self.actions.append(("NEEDS_USER", root.path, str(e)))
+                seen[root.path] = today
+        except RuntimeError as e:
+            root.active = False
+            self.errors.append(f"{root.path}: {e}")
 
     def run(self):
         self.mine, _ = load_state(self.mine_path)
         self.unowned, self.unowned_fresh = load_state(self.duty_path) if self.duty else (None, False)
-        # A project without git has no branches or PRs. Only git's own answer counts: a missing or
-        # unreadable folder must still alert.
-        code, _, err = run(["git", "rev-parse", "--git-dir"], cwd=self.repo)
-        has_git = not (code and "not a git repository" in err)
-        trees = {}
-        if has_git:
-            run(["git", "fetch", "-q", "origin"], cwd=self.repo)
-            trees = worktrees(self.repo)
-            self.open_prs(trees)
+        roots = self.roots()
+        for root in roots:
+            self.setup(root)
+            if root.active:
+                run(["git", "fetch", "-q", "origin"], cwd=root.path)
+                root.trees = worktrees(root.path)
+                self.guard(root, self.open_prs)
         if self.docs:
-            self.docs_prs()
+            try:
+                self.docs_prs()
+            except NoRemote:
+                pass
+            except RuntimeError as e:
+                self.errors.append(f"{self.docs}: {e}")
         cd, cd_raw = cd_status(self.cd_host, self.cd_command) if self.cd_configured else (None, "")
         staging = live_sha(cd.get("staging", "")) if cd else ""
         production = live_sha(cd.get("production", "")) if cd else ""
-        if has_git:
-            self.merged_prs(trees, staging, production)
+        for root in roots:
+            if root.active:
+                self.guard(root, self.merged_prs, staging, production)
         if self.duty and self.cd_configured:
             alert = cd_problem(cd, cd_raw, self.cd_host)
             if alert and (self.show_all or alert != self.unowned["cd_alert"]):
@@ -277,36 +529,42 @@ class Sweep:
         if self.duty:
             common.write_json(self.duty_path, self.unowned)
         self.report(cd, staging, production)
+        if self.errors:  # a real failure (auth, network) of a repo with a remote: after the rest was reported
+            raise RuntimeError(one_line("; ".join(self.errors)))
 
-    def open_prs(self, trees):
+    def open_prs(self, root):
         fields = "number,title,isDraft,mergeable,headRefName,headRefOid,reviews"
-        for pr in gh_json(["pr", "list", "--state", "open", "--json", fields], self.repo):
+        bot = self.bot if root.provider == "github" else None  # no review bot on GitLab
+        for pr in self.list_prs(root, "open", fields):
             n, head, branch = str(pr["number"]), pr["headRefOid"], pr["headRefName"]
-            owner, worker = find_owner(self.records, self.repo, pr["number"], branch, trees.get(branch, ""))
-            state = self.state_for(owner)
+            key = root.key(n)
+            owner, worker = find_owner(self.records, root.path, pr["number"], branch,
+                                       root.trees.get(branch, ""), root_of=self.worker_root)
+            state = self.state_for(owner, root)
             if state is None:
                 continue
             who = f"worker={worker['id'] if worker else '-'}"
-            tree = trees.get(branch, "worktree unknown")
+            tree = root.trees.get(branch, "worktree unknown")
             label = f"#{n} {pr['title'][:70]}"
-            if pr.get("mergeable") == "CONFLICTING" and (self.show_all or state["conflict"].get(n) != head):
-                self.actions.append(("CONFLICT", label, f"{who} head {head[:8]} | {tree}"))
-                state["conflict"][n] = head
+            if pr.get("mergeable") == "CONFLICTING" and (self.show_all or state["conflict"].get(key) != head):
+                self.actions.append(("CONFLICT", label, self.tag(root, f"{who} head {head[:8]} | {tree}")))
+                state["conflict"][key] = head
             if pr["isDraft"]:
-                self.infos.append(("DRAFT", label, tree))
+                self.infos.append(("DRAFT", label, self.tag(root, tree)))
                 continue
-            if not self.bot:
-                self.infos.append(("OPEN", label, tree))
+            if not bot:
+                ci = f" ci={pr['ci']}" if pr.get("ci") else ""
+                self.infos.append(("OPEN", label, self.tag(root, tree + ci)))
                 continue
-            review = bot_review(pr, self.bot)
+            review = bot_review(pr, bot)
             if review is None or (review[1] and not head.startswith(review[1][:8]) and not review[1].startswith(head[:8])):
-                self.infos.append(("WAIT_BOT", label, f"head {head[:8]}"))
+                self.infos.append(("WAIT_BOT", label, self.tag(root, f"head {head[:8]}")))
             elif review[0] == "NOT_READY":
-                if self.show_all or state["routed"].get(n) != review[1]:
-                    self.actions.append(("ROUTE", label, f"{who} {tree}\n{review[2]}"))
-                    state["routed"][n] = review[1]
+                if self.show_all or state["routed"].get(key) != review[1]:
+                    self.actions.append(("ROUTE", label, self.tag(root, f"{who} {tree}\n{review[2]}")))
+                    state["routed"][key] = review[1]
             else:
-                self.infos.append(("WAIT_BOT", label, "bot review is clean, waiting for the auto-merge"))
+                self.infos.append(("WAIT_BOT", label, self.tag(root, "bot review is clean, waiting for the auto-merge")))
 
     def docs_prs(self):
         for pr in gh_json(["pr", "list", "--state", "open", "--json", "number,title,isDraft,mergeable"], self.docs):
@@ -322,53 +580,55 @@ class Sweep:
                                      "merges now, a guide for a code change merges after its code PR"))
                 state["docs"][n] = True
 
-    def merged_prs(self, trees, staging, production):
-        merged = gh_json(["pr", "list", "--state", "merged", "--limit", "20", "--json",
-                          "number,title,mergeCommit,headRefName"], self.repo)
+    def merged_prs(self, root, staging, production):
+        merged = self.list_prs(root, "merged", "number,title,mergeCommit,headRefName")
         for pr in merged:
             n, branch = str(pr["number"]), pr["headRefName"]
+            key = root.key(n)
             sha = (pr.get("mergeCommit") or {}).get("oid", "")
             label = f"#{n} {pr['title'][:70]}"
-            owner, _ = find_owner(self.records, self.repo, pr["number"], branch, trees.get(branch, ""))
-            if owner is None and not self.mine["merged"].get(n, {"closed": True}).get("closed"):
+            owner, _ = find_owner(self.records, root.path, pr["number"], branch,
+                                  root.trees.get(branch, ""), root_of=self.worker_root)
+            if owner is None and root.notes and not self.mine["merged"].get(key, {"closed": True}).get("closed"):
                 owner = self.fid  # already following it, e.g. state moved over from a single bridge
-            state = self.state_for(owner)
+            state = self.state_for(owner, root)
             if state is None:
                 continue
-            entry = state["merged"].get(n)
+            entry = state["merged"].get(key)
             if entry is None:
                 # Old merges nobody owns are not news; this focus's own always are.
                 if self.init or (owner is None and self.unowned_fresh):
-                    state["merged"][n] = {"sha": sha, "deploy": False, "deployed": True, "closed": True}
+                    state["merged"][key] = {"sha": sha, "deploy": False, "deployed": True, "closed": True}
                     continue
                 deploy = False
-                if self.cd_configured and self.prefixes:
-                    files = gh_json(["pr", "view", n, "--json", "files"], self.repo).get("files", [])
-                    deploy = any(f["path"].startswith(self.prefixes) for f in files)
+                if root.notes and self.cd_configured and self.prefixes:  # the CD belongs to the notes repo only
+                    deploy = any(p.startswith(self.prefixes) for p in self.pr_files(root, n))
                 entry = {"sha": sha, "deploy": deploy, "deployed": not deploy, "closed": False, "branch": branch}
-                state["merged"][n] = entry
-                self.actions.append(("MERGED", label, f"{sha[:8]} | " + (
-                    "deploy expected (staging then production)" if deploy else "no deploy expected")))
+                state["merged"][key] = entry
+                self.actions.append(("MERGED", label, self.tag(root, f"{sha[:8]} | " + (
+                    "deploy expected (staging then production)" if deploy else "no deploy expected"))))
             if entry.get("closed"):
                 continue
             if entry["deploy"] and not entry["deployed"]:
-                if is_ancestor(self.repo, entry["sha"], staging) and is_ancestor(self.repo, entry["sha"], production):
+                if is_ancestor(root.path, entry["sha"], staging) and is_ancestor(root.path, entry["sha"], production):
                     entry["deployed"] = True
                     self.actions.append(("DEPLOYED", label, f"staging {staging[:8]}, production {production[:8]}"))
                 else:
                     self.infos.append(("WAIT_CD", label, f"staging {staging[:8]}, production {production[:8]}"))
                     continue
-            tree = trees.get(entry.get("branch", ""))
+            tree = root.trees.get(entry.get("branch", ""))
             if tree:
-                copied = copy_evidence(self.repo, tree, self.evidence)
+                copied = copy_evidence(root.path, tree, self.evidence)
                 if copied:
-                    self.actions.append(("EVIDENCE", label, f"copied to {self.evidence}: " + ", ".join(copied)))
+                    self.actions.append(("EVIDENCE", label, self.tag(
+                        root, f"copied to {self.evidence}: " + ", ".join(copied))))
                 _, dirty, _ = run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=tree)
                 if dirty:
-                    self.actions.append(("DIRTY", label, f"{tree}: {len(dirty.splitlines())} uncommitted file(s)"))
+                    self.actions.append(("DIRTY", label, self.tag(
+                        root, f"{tree}: {len(dirty.splitlines())} uncommitted file(s)")))
                     continue
-            self.actions.append(("ARCHIVE_READY", label,
-                                 tree or "worktree not found (branch switched or already archived)"))
+            self.actions.append(("ARCHIVE_READY", label, self.tag(
+                root, tree or "worktree not found (branch switched or already archived)")))
             entry["closed"] = True
 
     def pending_starts(self):
@@ -468,7 +728,7 @@ class Sweep:
         # and no agent is quiet too. A HELD ask is the user's to answer, not work to watch either.
         waiting = [i for i in self.infos if i[0] not in ("AWAY", "HELD")]
         cd_idle = not (self.duty and self.cd_configured) or bool(cd and str(cd.get("running", "")).startswith("no"))
-        if not self.actions and not waiting and cd_idle:
+        if not self.actions and not waiting and cd_idle and not self.errors:
             print("QUIET")
         if self.sessions_due or self.verbose:
             print("SESSIONS")

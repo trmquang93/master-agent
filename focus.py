@@ -20,7 +20,11 @@ Commands (all take --notes N; --sessions is the JSON array from
                                             older than 14 days is forgotten
   --sessions defaults to the cache the List sessions hook keeps (<notes>/state/sessions.json, fresh for
   10 minutes); a given list also refreshes that cache
-  own --worker SID [--name N] [--worktree P] [--branch B] [--pr N]... [--docs-pr N]... [--remove]
+  own --worker SID [--name N] [--worktree P] [--branch B] [--repo P] [--pr N]... [--docs-pr N]... [--remove]
+                                            --repo: absolute path of the repo the worker works in, for a worker
+                                            with no worktree (or a worktree the sweep cannot place); the sweep
+                                            monitors the PRs of every repo its workers work in (the repo of
+                                            a worktree is found by itself), not only the notes repo
                                             a removed worker's PRs stay with the focus (past_work); a
                                             planning worker whose plan is not approved or dropped (plan.py)
                                             is refused
@@ -478,7 +482,9 @@ def cmd_own(a, notes, me):
         if not worker:
             worker = {"id": a.worker, "name": "", "worktree": "", "branch": "", "prs": [], "app": me["app"]}
             mine["workers"].append(worker)
-        for key in ("name", "worktree", "branch"):
+        if a.repo is not None and not os.path.isabs(a.repo):
+            raise common.BridgeError("--repo needs an absolute path")
+        for key in ("name", "worktree", "branch", "repo"):
             if getattr(a, key) is not None:
                 worker[key] = getattr(a, key)
         worker["prs"] = sorted(set(worker["prs"]) | set(a.pr or []))
@@ -569,7 +575,7 @@ def main(argv):
     attach.add_argument("--sessions")
     own = command("own", cmd_own)
     own.add_argument("--worker", required=True)
-    for flag in ("--name", "--worktree", "--branch"):
+    for flag in ("--name", "--worktree", "--branch", "--repo"):
         own.add_argument(flag)
     own.add_argument("--pr", type=int, action="append")
     own.add_argument("--docs-pr", type=int, action="append")

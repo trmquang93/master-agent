@@ -29,7 +29,8 @@ flowchart LR
 | --- | --- |
 | Claude desktop app (Code tab), or the plain CLI | The app gives session tools (`mcp__ccd_session__*`, `mcp__ccd_session_mgmt__*`, `mcp__ccd_pr__*`). In the CLI the master is `cli_<session id>` (new on every restart: `start` asks which focus to continue; attach with the user's word, `--force` inside the heartbeat window) and workers are background `Agent`s, owned by hand with `focus.py own`; `Agent` has no cwd option, so a worker's brief gives the absolute path of its repo and it runs `git -C <repo> worktree add` there |
 | `python3` (3.9+) | The helper scripts (stdlib only) |
-| `gh` CLI, signed in | PR, review and CI status in the sweep |
+| `gh` CLI, signed in | PR, review and CI status in the sweep (GitHub repos) |
+| `glab` signed in, or a GitLab token | Merge requests of GitLab repos, see [GitLab and other repos](#gitlab-and-other-repos) |
 | A git repository | The notes folder lives in `<repo>/.claude/session-bridge-notes/` |
 
 ## Install
@@ -83,12 +84,27 @@ Example project rule, a done-check for projects whose workers run in their own w
 | --- | --- |
 | Scope check when a worker reports done | `git -C <worktree> diff --name-only <base>...HEAD` and `git -C <worktree> status --short`. A changed file outside the worker's claimed paths (`focus.py claim` keeps them in `<N>/focus/<id>/focus.json` under `claims`, each `{name, worker, paths}`), or an uncommitted stray file: ask the session why before relaying the result or asking for a PR |
 
+### GitLab and other repos
+
+The sweep watches the PRs of the notes repo and of every repo the focus's workers work in (found from each worker's worktree; `focus.py own --worker <sid> --repo <abs path>` for a worker without one). A folder with no git, no remote, or a remote that is not on a known host is skipped without a word. Lines of another repo end their first detail line with `repo=<folder>`; the CD (`cd_host`) and its alerts stay with the notes repo.
+
+A repo whose `origin` host contains `gitlab`, or is listed in `gitlab_hosts` (self-hosted), is read as GitLab merge requests (same tags: `ROUTE`, `CONFLICT`, `MERGED`, ...; detail lines carry `provider=gitlab`; no review bot is read there). Set up one of:
+
+1. `glab auth login --hostname <host>` (glab is used when installed), or
+2. export a token with `read_api` scope in the env var named by `gitlab_token_env` (default `GITLAB_TOKEN`) where the sweep runs. The token is sent only to the remote's host and is never printed or stored.
+
+```json
+{ "gitlab_hosts": ["git.example.com"], "gitlab_token_env": "GITLAB_TOKEN" }
+```
+
+Without either, the sweep prints one `NEEDS_USER` line per repo per day; a failing API with credentials is a `CD_ALERT` naming the repo.
+
 ### Notes folder
 
 | Path in `.claude/session-bridge-notes/` | Holds | Written by |
 | --- | --- | --- |
 | `notes.md` | shared memory: rules, facts, decisions; `## Log` keeps the newest 30 entries, older ones go to `archive/notes-log-<month>.md` | `memory.py` |
-| `config.json` | `repo`; optional `docs`, `bot`, `cd_host` + `cd_command`, `deploy_prefixes`, `evidence_dir`, `guard_bash` | first start; then by hand |
+| `config.json` | `repo`; optional `docs`, `bot`, `cd_host` + `cd_command`, `deploy_prefixes`, `evidence_dir`, `guard_bash`, `gitlab_hosts`, `gitlab_token_env` | first start; then by hand |
 | `focus/<id>/focus.json` | the focus: session, workers, claims, past work (archived workers kept 14 days) | scripts and hooks |
 | `focus/<id>/items.json`, `open-items.md` | open items; the `.md` is generated (`open-items.legacy.md` keeps a hand-written one) | `items.py`, hooks |
 | `focus/<id>/briefs/`, `agents/` | plans the master writes by hand (briefs go in the start prompt, never here); worker question files | master, workers |
