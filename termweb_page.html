@@ -9,9 +9,10 @@
 :root { --fg:#d8dee9; --bg:#14161a; --dim:#7b8494; --acc:#4c9aff; --warn:#e5a50a; --vh:100dvh; }
 * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
 html { -webkit-text-size-adjust:100%; text-size-adjust:100%; }
-html, body { margin:0; height:var(--vh); background:#0b0c0e; color:var(--fg); font:14px -apple-system, system-ui, sans-serif; overflow:hidden; }
-#app { display:flex; flex-direction:column; height:var(--vh); }
-#bar { display:flex; gap:6px; align-items:center; padding:6px 8px; background:#1b1e24; flex:none; flex-wrap:wrap; }
+html, body { margin:0; width:100%; max-width:100%; height:var(--vh); background:#0b0c0e; color:var(--fg); font:14px -apple-system, system-ui, sans-serif; overflow:hidden; }
+/* Never wider than the viewport: no page-level horizontal scroll (width:100%, never a vw unit; content scrolls inside .pbody). */
+#app { display:flex; flex-direction:column; height:var(--vh); width:100%; max-width:100%; min-width:0; overflow:hidden; }
+#bar { display:flex; gap:6px; align-items:center; padding:6px 8px; background:#1b1e24; flex:none; flex-wrap:wrap; min-width:0; max-width:100%; }
 .badge { padding:2px 8px; border-radius:10px; font-weight:700; font-size:12px; letter-spacing:.04em; }
 .badge.ro { background:#2a2f3a; color:#9fb0c9; }
 .badge.rw { background:#7a2a2a; color:#ffd6d6; }
@@ -19,23 +20,25 @@ button { font:inherit; color:var(--fg); background:#2a2f3a; border:1px solid #3a
 button:active { background:#3a4150; }
 button.on { background:var(--warn); color:#111; border-color:var(--warn); }
 button:disabled { opacity:.35; }
-#switch { display:flex; gap:6px; overflow-x:auto; flex:1 1 auto; min-width:0; }
+#switch { display:flex; gap:6px; overflow-x:auto; -webkit-overflow-scrolling:touch; flex:1 1 120px; min-width:0; max-width:100%; }
+#switch button { flex:none; max-width:60vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #switch button.sel { border-color:var(--acc); color:#fff; }
 #switch .dot { color:var(--warn); }
-#tools { display:flex; gap:6px; align-items:center; flex:none; flex-wrap:wrap; }
-#status { color:var(--dim); font-size:12px; }
-#main { flex:1 1 auto; min-height:0; display:flex; padding:4px; gap:4px; }
+#tools { display:flex; gap:6px; align-items:center; flex:0 1 auto; flex-wrap:wrap; min-width:0; max-width:100%; }
+#status { color:var(--dim); font-size:12px; min-width:0; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#main { flex:1 1 auto; min-height:0; min-width:0; max-width:100%; display:flex; padding:4px; gap:4px; overflow:hidden; }
 .split { display:flex; flex:1 1 0; min-width:0; min-height:0; gap:4px; }
-.pane { display:flex; flex-direction:column; min-width:0; min-height:0; border:1px solid #2a2f3a; border-radius:6px; background:var(--bg); flex:1 1 0; }
+.pane { display:flex; flex-direction:column; min-width:0; min-height:0; border:1px solid #2a2f3a; border-radius:6px; background:var(--bg); flex:1 1 0; overflow:hidden; max-width:100%; }
 .pane.sel { border-color:var(--acc); }
 .phead { display:flex; justify-content:space-between; gap:8px; padding:2px 8px; font-size:12px; color:var(--dim); background:#1b1e24; flex:none; }
-.pbody { flex:1 1 auto; overflow:auto; min-height:0; padding:2px; touch-action:pan-x pan-y pinch-zoom; }
+/* The text box scrolls inside itself (pan to see the cells past the edge); nothing paints outside the pane. */
+.pbody { flex:1 1 auto; overflow-x:auto; overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain; min-height:0; min-width:0; max-width:100%; padding:2px; scrollbar-gutter:stable; touch-action:pan-x pan-y pinch-zoom; }
 .hist { white-space:pre; font-family:ui-monospace, Menlo, monospace; color:var(--dim); border-bottom:1px dashed #3a4150; margin-bottom:4px; }
 .term { font-family:ui-monospace, Menlo, Consolas, monospace; white-space:pre; color:var(--fg); }
 .row { white-space:pre; height:1.25em; }
 .cur { background:var(--fg); color:var(--bg); }
 .wide { display:inline-block; width:2ch; }
-#input { display:none; flex:none; padding:6px 8px; background:#1b1e24; gap:6px; flex-direction:column; }
+#input { display:none; flex:none; min-width:0; max-width:100%; padding:6px 8px; background:#1b1e24; gap:6px; flex-direction:column; }
 #input.show { display:flex; }
 #target { color:var(--dim); font-size:12px; }
 #compose { display:flex; gap:6px; }
@@ -56,6 +59,7 @@ button:disabled { opacity:.35; }
       <button id="fsdown" title="smaller text">A&minus;</button>
       <button id="fsup" title="bigger text">A+</button>
       <button id="fsfit" title="fit the text to the width">Fit</button>
+      <button id="reflow" title="resize the real pane to fill this box (changes what the Mac shows; needs typing mode)" aria-pressed="false" disabled>Reflow</button>
       <button id="raw" title="show the tmux fill too" aria-pressed="false">Raw</button>
       <button id="histbtn">History</button>
       <span id="status">connecting</span>

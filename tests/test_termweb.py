@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -417,6 +418,121 @@ class PageTest(unittest.TestCase):
         self.assertIn("TextEncoder", js)
         self.assertNotIn("text.slice(0, state.maxInput)", js)
 
+    def test_the_pane_box_scrolls_inside_itself_and_the_page_never_widens(self):
+        html = self.read("termweb_page.html")
+        body = re.search(r"\.pbody \{([^}]*)\}", html).group(1)
+        self.assertIn("overflow-x:auto", body.replace(" ", ""))
+        self.assertIn("-webkit-overflow-scrolling:touch", body.replace(" ", ""))
+        self.assertRegex(re.search(r"\.pane \{([^}]*)\}", html).group(1), r"overflow:\s*hidden")
+        self.assertRegex(re.search(r"html, body \{([^}]*)\}", html).group(1), r"overflow:\s*hidden")
+        self.assertNotIn("100vw", html)
+        self.assertRegex(self.read("termweb_page.js"), r"FONT_MIN = 6,")
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the page's label function")
+    def test_a_pane_without_a_name_gets_a_pane_n_label(self):
+        js = self.read("termweb_page.js")
+        fn = re.search(r"function paneLabel\(p\) \{.*?\n  \}\n", js, re.S).group(0)
+        script = "const state = {panes: {a: {id: 'a', name: 'work'}, b: {id: 'b', name: ''}, c: {id: 'c', name: ' \\t '}}};\n" + fn + \
+                 "console.log(JSON.stringify(['a', 'b', 'c'].map((k) => paneLabel(state.panes[k]))));"
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(json.loads(out.stdout), ["work", "Pane 2", "Pane 3"], out.stderr)
+        self.assertIn("paneLabel(p)", js.split("function drawSwitch")[1].split("function onLayout")[0])
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the page's fit function")
+    def test_fit_size_makes_the_useful_columns_fill_the_box_width(self):
+        js = self.read("termweb_page.js")
+        fn = re.search(r"function fitSize\(.*?\n  \}\n", js, re.S).group(0)
+        consts = re.search(r"const FONT_MIN = (\d+), FONT_MAX = (\d+),", js)
+        floor, cap = int(consts.group(1)), int(consts.group(2))
+        cw = 0.602
+        cases = {  # name: (box content width px, useful columns) -> expected size
+            "phone, a pane that was cropped to 60 columns": (380, 60, 10.52),
+            "phone, 116 columns: the floor, the box scrolls sideways": (380, 116, floor),
+            "phone, 40 columns: bigger than the old 14px cap": (380, 40, 15.78),
+            "tablet, 100 columns": (600, 100, 9.96),
+            "wide desktop, 37 columns: the cap": (1200, 37, cap),
+            "tiny pane, 10 columns: the cap, not absurd": (380, 10, cap),
+        }
+        script = fn + "const cases = " + json.dumps(list(cases.values())) + ";" + \
+                 f"console.log(JSON.stringify(cases.map(([w, c]) => fitSize(w, c, {cw}, {floor}, {cap}))));"
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        self.assertEqual(json.loads(out.stdout), [v[2] for v in cases.values()], out.stderr)
+        self.assertGreater(cap, 14)  # the old cap left the text small and the right of the box empty
+        for (w, c, size), name in zip(cases.values(), cases):
+            if floor < size < cap:
+                self.assertLessEqual(size * c * cw, w, name)  # never past the edge
+                self.assertLess(w - size * c * cw, 1, name)  # and within a pixel of it
+
+    def test_fit_is_the_default_and_the_cell_width_is_measured_not_guessed(self):
+        js = self.read("termweb_page.js")
+        fit = js.split("function fit(p)")[1].split("function applySnap")[0]
+        self.assertIn("fitSize(w, useful(p), cellWidth(), FONT_MIN, FONT_MAX)", fit)
+        self.assertIn("p.userFs !== null ? p.userFs", fit)
+        self.assertNotIn("FONT_MAX = 14", js)
+        self.assertRegex(js, r'"0"\.repeat\(100\)')  # the glyph width comes from a rendered span
+        self.assertIn("getBoundingClientRect().width", js.split("function cellWidth")[1].split("function fit(p)")[0])
+        self.assertRegex(js, r"fs: 12, bodyW: 0, userFs: prefs\.fs")  # no stored size means Fit
+        self.assertIn("ResizeObserver", js)
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the page's reflow function")
+    def test_reflow_size_is_whole_cells_that_fill_the_box_inside_the_server_limits(self):
+        js = self.read("termweb_page.js")
+        fn = re.search(r"function reflowSize\(.*?\n  \}\n", js, re.S).group(0)
+        cw, line = 0.602, 1.25
+        consts = re.search(r"REFLOW_COLS = (\[[^\]]*\]), REFLOW_ROWS = (\[[^\]]*\])", js)
+        cols_lim, rows_lim = json.loads(consts.group(1)), json.loads(consts.group(2))
+        self.assertEqual((cols_lim, rows_lim), ([core.REFLOW_COLS[0], core.REFLOW_COLS[1]], [core.REFLOW_ROWS[0], core.REFLOW_ROWS[1]]))
+        self.assertEqual(line, float(re.search(r"LINE_EM = ([\d.]+)", js).group(1)))
+        cases = {  # name: (box width, box height, font px) -> expected (cols, rows)
+            "phone 390x700 at 8px": (374, 560, 8, (77, 56)),
+            "phone, bigger text gives fewer columns": (374, 560, 12, (51, 37)),
+            "desktop at 12px": (1200, 800, 12, (166, 53)),
+            "a box that is a hair short of a whole cell": (4.816 * 50 - 0.01, 10 * 20 - 0.01, 8, (49, 19)),
+            "a box that is exactly 50 cells": (4.816 * 50, 10 * 20, 8, (50, 20)),
+            "tiny box: the lower limits": (60, 30, 12, (20, 5)),
+            "huge box at a tiny font: the upper limits": (9000, 9000, 4, (400, 200)),
+        }
+        script = fn + "const cases = " + json.dumps([c[:3] for c in cases.values()]) + ";" + \
+                 f"console.log(JSON.stringify(cases.map(([w, h, f]) => reflowSize(w, h, f, {cw}, {line}, {json.dumps(cols_lim)}, {json.dumps(rows_lim)}))));"
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=20)
+        got = json.loads(out.stdout)
+        self.assertEqual([(g["cols"], g["rows"]) for g in got], [c[3] for c in cases.values()], out.stderr)
+        for (w, h, f, _), g, name in zip(cases.values(), got, cases):
+            if cols_lim[0] < g["cols"] < cols_lim[1] and rows_lim[0] < g["rows"] < rows_lim[1]:
+                self.assertLessEqual(g["cols"] * f * cw, w + 1e-6, name)  # never past the edge
+                self.assertLess(w - g["cols"] * f * cw, f * cw + 1e-6, name)  # within one cell of it
+                self.assertLessEqual(g["rows"] * f * line, h + 1e-6, name)
+                self.assertLess(h - g["rows"] * f * line, f * line + 1e-6, name)
+
+    def test_reflow_is_off_by_default_opt_in_and_goes_off_with_the_connection(self):
+        html, js = self.read("termweb_page.html"), self.read("termweb_page.js")
+        button = re.search(r'<button id="reflow"([^>]*)>([^<]*)</button>', html)
+        self.assertEqual(button.group(2), "Reflow")
+        self.assertIn("disabled", button.group(1))  # until the server says it is in write mode
+        self.assertRegex(js, r"reflow: false, reflowSent: null")  # nothing is asked of the server on load
+        self.assertIn('state.reflow ? "Reflow on" : "Reflow"', js)  # the label shows the state
+        self.assertIn('$("reflow").disabled = state.mode !== "write"', js)
+        self.assertIn('send({ t: "reflow", off: true })', js)  # turning it off tells the server to restore
+        close = js.split("ws.onclose")[1].split("setStatus(\"reconnecting\")")[0]
+        self.assertIn("state.reflow = false", close)  # a new connection never starts with a resized pane
+        self.assertIn("setReflow(!state.reflow)", js)
+        self.assertEqual(len(re.findall(r'send\(\{ t: "reflow", p:', js)), 1)  # the only place a size is sent, behind state.reflow
+        self.assertIn("if (!state.reflow", js.split("function sendReflow")[1].split("function setReflow")[0])
+
+    def test_a_refused_size_is_not_remembered_as_sent(self):
+        js = self.read("termweb_page.js")
+        err = js.split('case "err":')[1].split("break;")[0]
+        self.assertIn("state.reflowSent = null", err)  # the next debounce sends that grid again
+
+    def test_reflow_waits_300_ms_and_follows_box_text_size_and_pane_changes(self):
+        js = self.read("termweb_page.js")
+        self.assertRegex(js, r"REFLOW_WAIT_MS = 300")
+        self.assertIn("setTimeout(sendReflow, REFLOW_WAIT_MS)", js)
+        fit = js.split("function fit(p)")[1].split("function reflowSoon")[0]
+        self.assertIn("reflowSoon()", fit)  # fit runs on every size, A-/A+, layout and window change of the selected pane
+        self.assertIn("else if (p.id === state.sel) reflowSoon()", js)  # the box got taller or shorter
+        self.assertIn("last.p === p.id && last.cols === g.cols && last.rows === g.rows", js)  # no repeat of the same grid, a new pane always sends
+
     def test_the_bar_has_size_fit_and_raw_buttons(self):
         html = self.read("termweb_page.html")
         for ident in ("fsdown", "fsup", "fsfit", "raw"):
@@ -566,6 +682,108 @@ class ServerGlueTest(unittest.TestCase):
         self.assertTrue(self.extra.closed)
 
 
+class Node:
+    """A Splitter / Session stand-in for reflow_plan and ItermApi."""
+
+    def __init__(self, sid=None, children=(), vertical=True, size=(80, 24)):
+        if sid:
+            self.session_id = sid
+            self.grid_size = type("G", (), {"width": size[0], "height": size[1]})()
+            self.preferred_size = type("G", (), {"width": size[0], "height": size[1]})()  # iterm2: defaults to the grid size
+        self.children, self.vertical = list(children), vertical
+
+
+class ReflowPlanTest(unittest.TestCase):
+    def tree(self):
+        self.left, self.top, self.bottom = Node("L"), Node("T"), Node("B")
+        self.right = Node(children=[self.top, self.bottom], vertical=False)  # stacked
+        return Node(children=[self.left, self.right], vertical=True)  # side by side
+
+    def test_the_resized_pane_gets_the_grid_and_the_rest_keep_their_original_size(self):
+        plan = core.reflow_plan(self.tree(), {"L": (39, 21), "T": (39, 10), "B": (39, 10)}, "T", 100, 30)
+        self.assertEqual(plan, {"L": (39, 21), "T": (100, 30), "B": (100, 10)})  # B shares T's column, so its width
+
+    def test_a_pane_beside_the_resized_one_keeps_its_width_and_height(self):
+        plan = core.reflow_plan(self.tree(), {"L": (39, 21), "T": (39, 10), "B": (39, 10)}, "L", 60, 30)
+        self.assertEqual(plan, {"L": (60, 30), "T": (39, 10), "B": (39, 10)})  # a neighbouring column is its own width
+
+    def test_the_originals_are_not_changed_and_a_single_pane_works(self):
+        originals = {"L": (39, 21)}
+        self.assertEqual(core.reflow_plan(Node("L"), originals, "L", 120, 50), {"L": (120, 50)})
+        self.assertEqual(originals, {"L": (39, 21)})
+
+
+class ItermApiResizeTest(unittest.TestCase):
+    """ItermApi.resize / restore against a fake iterm2 module: the originals are taken before the first resize only,
+    saved to the state, and put back exactly."""
+
+    @classmethod
+    def setUpClass(cls):
+        import termweb_server
+        cls.server = termweb_server
+
+    def setUp(self):
+        self.layouts = []
+        outer = self
+
+        class Size:
+            def __init__(self, width, height):
+                self.width, self.height = width, height
+
+        class Tab:
+            tab_id = "tab1"
+
+            def __init__(self):
+                self.left, self.top, self.bottom = Node("L", size=(39, 21)), Node("T", size=(39, 10)), Node("B", size=(39, 10))
+                self.root = Node(children=[self.left, Node(children=[self.top, self.bottom], vertical=False)])
+                self.all_sessions = [self.left, self.top, self.bottom]
+
+            async def async_update_layout(self):
+                outer.layouts.append({s.session_id: (s.preferred_size.width, s.preferred_size.height) for s in self.all_sessions})
+
+        class App:
+            async def async_refresh(self):
+                pass
+
+        self.tab = Tab()
+        self.app = App()
+        self.app.get_tab_by_id = lambda tid: self.tab if tid == "tab1" else None
+        self.iterm2 = type("M", (), {"Size": Size})()
+        self.api = self.server.ItermApi(self.iterm2, None, self.app, "tab1")
+        self.saved = []
+        self.api.persist = lambda tab_id, originals: self.saved.append((tab_id, dict(originals)))
+
+    def test_the_first_resize_remembers_every_pane_and_a_second_does_not_overwrite_them(self):
+        run(self.api.resize("T", 100, 30))
+        self.assertEqual(self.saved[-1], ("tab1", {"L": (39, 21), "T": (39, 10), "B": (39, 10)}))
+        self.assertEqual(self.layouts[-1], {"L": (39, 21), "T": (100, 30), "B": (100, 10)})
+        for s in self.tab.all_sessions:  # iTerm now reports the resized grid
+            s.grid_size = type("G", (), {"width": 100, "height": 30})()
+        run(self.api.resize("L", 60, 25))  # the user switched pane: the first pane goes back, in the same layout change
+        self.assertEqual(self.layouts[-1], {"L": (60, 25), "T": (39, 10), "B": (39, 10)})
+        self.assertEqual(self.saved[-1][1], {"L": (39, 21), "T": (39, 10), "B": (39, 10)})
+
+    def test_restore_puts_every_pane_back_once_and_forgets_the_sizes(self):
+        run(self.api.resize("T", 100, 30))
+        run(self.api.restore())
+        self.assertEqual(self.layouts[-1], {"L": (39, 21), "T": (39, 10), "B": (39, 10)})
+        self.assertEqual(self.saved[-1], ("tab1", {}))  # the state file no longer holds sizes
+        count = len(self.layouts)
+        run(self.api.restore())
+        self.assertEqual(len(self.layouts), count)  # nothing resized: nothing to do
+
+    def test_a_pane_that_is_not_in_the_tab_is_never_resized(self):
+        run(self.api.resize("FOREIGN", 100, 30))
+        self.assertEqual((self.layouts, self.saved), ([], []))
+
+    def test_apply_sizes_skips_panes_that_are_gone_and_a_tab_that_is_gone(self):
+        run(self.server.apply_sizes(self.iterm2, self.app, "tab1", {"L": [39, 21], "GONE": [10, 10]}))
+        self.assertEqual(self.layouts[-1]["L"], (39, 21))
+        self.assertNotIn("GONE", self.layouts[-1])
+        run(self.server.apply_sizes(self.iterm2, self.app, "nope", {"L": [1, 1]}))
+        self.assertEqual(len(self.layouts), 1)
+
+
 class LifetimeTest(unittest.TestCase):
     def test_idle_max_and_lost(self):
         clock = Clock()
@@ -665,6 +883,109 @@ class HubTest(unittest.TestCase):
             self.assertTrue(all("read-only" in m["m"] for m in errs))
             self.assertEqual(api.sent, [])
         self.serve(body, write=False)
+
+    # ---- reflow
+
+    def test_read_only_server_refuses_reflow_like_typing(self):
+        async def body(api, hub):
+            await self.settle()
+            client = hub.add_client()
+            drain(client)
+            for frame in ({"t": "reflow", "p": "A", "cols": 120, "rows": 40}, {"t": "reflow", "off": True}):
+                await hub.on_message(client, json.dumps(frame))
+            errs = drain(client)
+            self.assertEqual([m["t"] for m in errs], ["err", "err"])
+            self.assertTrue(all("read-only: this view was started without --write" == m["m"] for m in errs))
+            self.assertEqual((api.resized, api.restored), ([], []))
+            self.assertFalse(client.reflowed)
+        self.serve(body, write=False)
+
+    def test_reflow_sizes_are_clamped_and_bad_ones_refused(self):
+        async def body(api, hub):
+            await self.settle()
+            client = hub.add_client()
+            drain(client)
+            for cols, rows in ((5, 1), (9999, 100000), (120, 40), (20, 5), (400, 200)):
+                await hub.on_message(client, json.dumps({"t": "reflow", "p": "A", "cols": cols, "rows": rows}))
+                client.bucket.tokens = 50
+            self.assertEqual(api.resized, [("A", 20, 5), ("A", 400, 200), ("A", 120, 40), ("A", 20, 5), ("A", 400, 200)])
+            self.assertEqual(drain(client), [])
+            api.resized.clear()
+            for frame in ({"t": "reflow", "p": "A", "cols": "80", "rows": 24}, {"t": "reflow", "p": "A", "cols": 80},
+                          {"t": "reflow", "p": "A", "cols": True, "rows": 24}, {"t": "reflow", "p": "A", "cols": 80.5, "rows": 24},
+                          {"t": "reflow", "p": "FOREIGN", "cols": 80, "rows": 24}, {"t": "reflow", "cols": 80, "rows": 24},
+                          {"t": "reflow", "p": "A", "off": 1}):
+                await hub.on_message(client, json.dumps(frame))
+            self.assertEqual(api.resized, [])
+            self.assertEqual([m["m"] for m in drain(client)], ["bad size", "bad size", "bad size", "bad size", "unknown pane", "unknown pane", "bad size"])
+        self.serve(body, write=True)
+
+    def test_reflow_is_rate_limited_like_input(self):
+        async def body(api, hub):
+            await self.settle()
+            client = hub.add_client()
+            drain(client)
+            for i in range(core.INPUT_PER_S + 10):
+                await hub.on_message(client, json.dumps({"t": "reflow", "p": "A", "cols": 100 + i % 5, "rows": 30}))
+            self.assertLessEqual(len(api.resized), core.INPUT_PER_S + 1)
+            self.assertTrue(any(m["m"] == "too fast" for m in drain(client)))
+        self.serve(body, write=True)
+
+    def test_reflow_off_is_never_rate_limited_but_a_size_still_is(self):
+        async def body(api, hub):
+            await self.settle()
+            client = hub.add_client()
+            drain(client)
+            await hub.on_message(client, json.dumps({"t": "reflow", "p": "A", "cols": 120, "rows": 40}))
+            client.bucket.tokens = 0  # an empty bucket
+            await hub.on_message(client, json.dumps({"t": "reflow", "p": "A", "cols": 100, "rows": 30}))
+            self.assertEqual([m["m"] for m in drain(client)], ["too fast"])
+            await hub.on_message(client, json.dumps({"t": "reflow", "off": True}))
+            self.assertEqual(drain(client), [])  # no error: the page shows Reflow off and the pane really is put back
+            self.assertFalse(client.reflowed)
+            self.assertEqual(api.restored, [{"A": (80, 24)}])
+        self.serve(body, write=True)
+
+    def test_turning_reflow_off_restores_the_original_sizes(self):
+        async def body(api, hub):
+            await self.settle()
+            client = hub.add_client()
+            await hub.on_message(client, json.dumps({"t": "reflow", "p": "A", "cols": 120, "rows": 40}))
+            self.assertTrue(client.reflowed)
+            self.assertEqual(api.restored, [])
+            await hub.on_message(client, json.dumps({"t": "reflow", "off": True}))
+            self.assertFalse(client.reflowed)
+            self.assertEqual(api.restored, [{"A": (80, 24)}])
+            await hub.on_message(client, json.dumps({"t": "reflow", "off": True}))  # off again: nothing to undo
+            self.assertEqual(len(api.restored), 1)
+        self.serve(body, write=True)
+
+    def test_a_disconnect_restores_but_only_when_no_other_page_still_has_reflow_on(self):
+        async def body(api, hub):
+            await self.settle()
+            first, second = hub.add_client(), hub.add_client()
+            await hub.on_message(first, json.dumps({"t": "reflow", "p": "A", "cols": 120, "rows": 40}))
+            await hub.on_message(second, json.dumps({"t": "reflow", "p": "B", "cols": 100, "rows": 30}))
+            hub.remove_client(second)
+            await hub.release(second)
+            self.assertEqual(api.restored, [])  # the first page's resize is still wanted
+            hub.remove_client(first)
+            await hub.release(first)
+            self.assertEqual(len(api.restored), 1)
+            third = hub.add_client()
+            hub.remove_client(third)
+            await hub.release(third)  # a page that never reflowed restores nothing
+            self.assertEqual(len(api.restored), 1)
+        self.serve(body, write=True)
+
+    def test_a_server_stop_restores_whatever_is_still_resized(self):
+        async def body(api, hub):
+            await self.settle()
+            client = hub.add_client()
+            await hub.on_message(client, json.dumps({"t": "reflow", "p": "A", "cols": 120, "rows": 40}))
+            await hub.shutdown()
+            self.assertEqual(api.restored, [{"A": (80, 24)}])
+        self.serve(body, write=True)
 
     def test_write_server_delivers_text_and_keys_to_the_named_pane_only(self):
         async def body(api, hub):
@@ -886,6 +1207,46 @@ class CliTest(ProjectCase):
         self.assertIn("TERMWEB_STOPPED\tnot running", self.termweb("stop").stdout)
         self.assertIn("TERMWEB_STATUS\tstopped", self.termweb("status").stdout)
         self.assertEqual(self.termweb("url").returncode, 2)
+
+    def crash_with_resized_pane(self):
+        """Start the fake server, put a saved original size in its state file like a resized pane would, kill it hard."""
+        self.assertIn("TERMWEB_STARTED", self.termweb("start", "--write").stdout)
+        path = os.path.join(self.notes, "state", "termweb.json")
+        state = core.read_state(path)
+        state["reflow_orig"] = {"tab": "t1", "sizes": {"S1": [80, 24]}}
+        core.write_state(path, state)
+        os.kill(state["pid"], 9)
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        return path
+
+    def test_stop_puts_back_a_pane_a_killed_server_left_resized(self):
+        path = self.crash_with_resized_pane()
+        self.assertIn("TERMWEB_STOPPED", self.termweb("stop").stdout)
+        with open(os.path.join(self.notes, "state", "fake-restored.json")) as f:  # --restore ran and got the saved sizes
+            self.assertEqual(json.load(f), {"tab": "t1", "sizes": {"S1": [80, 24]}})
+        self.assertFalse(os.path.exists(path))
+
+    def restored_file(self):
+        return os.path.join(self.notes, "state", "fake-restored.json")
+
+    def test_status_after_a_crash_puts_the_pane_back_before_it_forgets_the_state(self):
+        path = self.crash_with_resized_pane()
+        self.assertIn("TERMWEB_STATUS\tstopped", self.termweb("status").stdout)
+        with open(self.restored_file()) as f:
+            self.assertEqual(json.load(f), {"tab": "t1", "sizes": {"S1": [80, 24]}})
+        self.assertFalse(os.path.exists(path))
+        self.assertIn("TERMWEB_STOPPED\tnot running", self.termweb("stop").stdout)  # nothing left, nothing lost
+
+    def test_start_after_a_crash_puts_the_pane_back(self):
+        self.crash_with_resized_pane()
+        self.assertIn("TERMWEB_STARTED", self.termweb("start").stdout)
+        with open(self.restored_file()) as f:
+            self.assertEqual(json.load(f), {"tab": "t1", "sizes": {"S1": [80, 24]}})
+
+    def test_a_normal_stop_has_nothing_to_restore(self):
+        self.termweb("start", "--write")
+        self.termweb("stop")
+        self.assertFalse(os.path.exists(os.path.join(self.notes, "state", "fake-restored.json")))
 
     def test_there_is_no_way_to_choose_the_bind_address(self):
         r = self.termweb("start", "--bind", "0.0.0.0")
