@@ -56,12 +56,18 @@ CLASSES = {"bypassPermissions": "bypass", "auto": "prompting", "acceptEdits": "p
            "default": "prompting", "manual": "prompting", "dontAsk": "prompting"}
 SOCK_DIR = "/tmp/cc-socks"
 HELD_TITLE = re.compile(r"Another Claude session sent a message", re.I)  # .match: the title starts its line
+# Real screen (claude 2.1.347): the options are NOT numbered, `❯ Deny — drop it and tell the sender it was declined` /
+# `Deliver this message to Claude`, the footer is `ctrl+x a to always deliver › · esc to cancel`, and dashed `╌╌╌` lines
+# frame the message body between the title and the options. A numbered form (`❯ 1. Deliver it`) is still accepted.
+HELD_OPTION = re.compile(r"(?:[❯>]\s*)?(?:\d+\.\s+)?(?:Deny|Deliver)\b.*", re.I)
+HELD_CURSOR = re.compile(r"[❯>]\s*(?:\d+\.\s+)?(?:Deny|Deliver)\b", re.I)
+HELD_FOOTER = re.compile(r".*\besc to cancel\b.*|ctrl\+x\b.*", re.I)
 HELD_REPO = re.compile(r"crossSessionInbound|repo(?:sitory)? settings|project settings", re.I)
 ROW_WAIT_S = float(os.environ.get("BRIDGE_NATIVE_ROW_S", "30"))
 AGENTS_S = 15
 GUARD_AGENTS_S = 3  # the SendMessage guard's call: shorter than its hook's 5 s timeout, so a slow claude fails open cleanly
 HELD_LINES = 60  # how far above the options of the dialog its title may be (a long message sits between them)
-RULE = re.compile(r"[─━═╌╍┄┅]{8,}|[╭┌╔]")  # the top edge of a box
+RULE = re.compile(r"[─━═]{8,}|[╭┌╔]")  # the top edge of a box (not the dashed ╌ lines inside the held dialog)
 DRAFT = re.compile(r"[❯>]\s*(?!Try \")\S")
 BACKGROUND = re.compile(r"\b\d+\s+(?:shells?|bash(?:es)?|local agents?|background (?:tasks?|agents?|shells?)|monitors?)\b", re.I)
 Side = collections.namedtuple("Side", "mode cls reason")
@@ -189,9 +195,10 @@ def held_region(text):
     message sits between them, and the same words in the worker's output are not a dialog."""
     lines = [l.strip().strip("│| ").strip() for l in text.splitlines() if l.strip()]
     top = len(lines)
-    while top and tmuxb.LIST_OR_FOOTER.fullmatch(lines[top - 1]):
+    while top and (tmuxb.LIST_OR_FOOTER.fullmatch(lines[top - 1]) or HELD_OPTION.fullmatch(lines[top - 1])
+                   or HELD_FOOTER.fullmatch(lines[top - 1])):
         top -= 1
-    if not any(tmuxb.CURSOR_OPTION.match(l) for l in lines[top:]):
+    if not any(HELD_CURSOR.match(l) or tmuxb.CURSOR_OPTION.match(l) for l in lines[top:]):
         return ""
     for i in range(top - 1, max(-1, top - 1 - HELD_LINES), -1):
         if HELD_TITLE.match(lines[i]):
@@ -201,12 +208,11 @@ def held_region(text):
     return ""
 
 
-def is_held(text, row):
-    """The pane shows the dialog a held peer message waits behind, while the row says `waiting` or the dialog
-    has the shape of one the tool never answers."""
-    if not held_region(text):
-        return False
-    return (row or {}).get("status") == "waiting" or tmuxb.dialog_shown(text)
+def is_held(text, row=None):
+    """The pane shows the dialog a held peer message waits behind. The dialog's own shape decides (title, the cursor
+    on Deny/Deliver, only options and a footer below): the row of a held worker reads `waiting` / `permission prompt`,
+    the same as a real permission prompt, so it cannot tell them apart."""
+    return bool(held_region(text))
 
 
 def held_since(d, meta, held):
@@ -339,8 +345,9 @@ def resume(a, notes, d, meta, session, brief, register):
     changes = bool(a.permission_mode) and a.permission_mode != worker_side(meta).mode
     old = [(meta["pid"], None)] if isinstance(meta.get("pid"), int) else []
     if state in ("alive", "dialog") and changes:
-        if state == "dialog" or busy:
-            raise common.BridgeError(f"worker {a.name} is {'showing a dialog' if state == 'dialog' else 'busy'}: wait for its "
+        dialog = state == "dialog" or is_held(tmuxb.capture(meta["pane"]))
+        if dialog or busy:
+            raise common.BridgeError(f"worker {a.name} is {'showing a dialog' if dialog else 'busy'}: wait for its "
                                      f"result (worker.py wait --name {a.name}) before changing its mode")
         rows = agents() or []
         mine = [r for r in rows if r.get("sessionId") == meta["session_id"]]
@@ -359,10 +366,19 @@ def resume(a, notes, d, meta, session, brief, register):
     after_launch(d, old)
 
 
+def state_held(meta):
+    return tmuxb.state_and_busy(meta)[0] in ("alive", "dialog") and is_held(tmuxb.capture(meta["pane"]))
+
+
 def check_send(a, d, meta, text):
     if not (getattr(a, "pane", False) or a.buffered):
         raise common.BridgeError(f"native worker {a.name}: send follow-ups with SendMessage to the `to=` of `worker.py target "
                                  f"--name {a.name}`; `send --pane` types into the pane instead (any mode)")
+    if state_held(meta) and not a.force:  # typing + Enter would pick the cursor option, Deny
+        for line in attention(d, meta, None, tmuxb.capture(meta["pane"])):
+            out(*line)
+        raise common.BridgeError(f"worker {a.name} shows a held peer message only the user answers (in its pane: worker.py "
+                                 f"viewer); typing into it would answer Deny")
     tmuxb.check_send(a, d, meta, text)
 
 
