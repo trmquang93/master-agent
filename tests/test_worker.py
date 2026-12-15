@@ -21,8 +21,8 @@ class WorkerCase(ProjectCase):
         self.fid = self.create("web", me=A)
         self.addCleanup(self.stop_all)
 
-    def worker(self, *args, ok=True, stdin="", **kw):
-        env = {"BRIDGE_CLAUDE": FAKE, "FAKE_CLAUDE_LOG": self.log}
+    def worker(self, *args, ok=True, stdin="", env=None, **kw):
+        env = {"BRIDGE_CLAUDE": FAKE, "FAKE_CLAUDE_LOG": self.log, **(env or {})}
         r = self.run_script("worker.py", list(args) + ["--notes", self.notes], me=A, stdin=stdin, extra_env=env,
                             timeout=60, **kw)
         if ok:
@@ -75,6 +75,16 @@ class WorkerTest(WorkerCase):
             argv = json.loads(f.readline())["argv"]
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "acceptEdits")
         self.assertEqual(argv[argv.index("--resume") + 1], "old-session-1")
+
+    def test_start_resume_runs_under_the_config_dir_that_holds_the_session(self):
+        config = os.path.join(self._tmp.name, ".claude-other")
+        path = os.path.join(config, "projects", "-some-cwd", "old-session-1.jsonl")
+        os.makedirs(os.path.dirname(path))
+        open(path, "w").close()
+        out = self.worker("start", "--name", "api", "--cwd", self.repo, "--brief", "-", "--resume", "old-session-1",
+                          stdin="x", env={"CLAUDE_CONFIG_DIR": "/Users/x/.claude-mine"})
+        self.assertEqual(self.data("workers", "api", "meta.json")["account"], os.path.realpath(config))
+        self.assertTrue(any("NOTICE" in l and "resumes under" in l for l in out.splitlines()), out)
 
     def test_the_brief_goes_through_stdin_not_a_file(self):
         self.worker("start", "--name", "api", "--cwd", self.repo, "--brief", "brief.md", stdin="x", ok=False)

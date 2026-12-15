@@ -299,7 +299,7 @@ class TmuxRunTest(TmuxCase):
     def test_a_trust_dialog_returns_at_once_with_needs_user_and_keeps_the_pane(self):
         self.edit(initial_screen=TRUST)
         out = self.run_job("api", "x")
-        self.assertEqual(lines(out, "NEEDS_USER")[0][:3], ["NEEDS_USER", "api", "dialog"])
+        self.assertEqual(lines(out, "NEEDS_USER")[0][:3], ["NEEDS_USER", "api", "trust"])
         self.assertIn("do NEEDS_USER:", out)
         self.assertEqual(lines(out, "RESULT"), [])
         self.assertNotIn("WORKER_STOPPED", out)
