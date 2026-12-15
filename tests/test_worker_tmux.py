@@ -202,6 +202,33 @@ class StartTest(TmuxCase):
     def test_the_numbered_trust_dialog_is_never_answered_and_the_brief_waits_in_tmux(self):
         self.check_trust_start(TRUST)
 
+    def test_the_trust_options_alone_are_the_dialog_when_the_title_is_out_of_view(self):
+        # Regression: a 12-row pane (or a narrow wrap) pushes the title out of the live tail; `❯ No, exit` was then
+        # taken for the input box, and the brief + Enter picked `No, exit`.
+        short = "\n".join(TRUST_REAL.splitlines()[-10:])  # a 12-row pane: only the bottom of the dialog
+        self.assertNotIn("safety check", short)
+        self.check_trust_start(short)
+
+    def test_the_trust_options_after_a_narrow_wrapped_title_are_the_dialog(self):
+        words = TRUST_REAL.split("Quick safety check:")[1].split("\n\n")[0].split()
+        wrapped = "\n".join(" ".join(words[i:i + 2]) for i in range(0, len(words), 2))  # a 12-column wrap
+        self.check_trust_start(wrapped + "\n\nTrusting this folder\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm")
+
+    def test_send_into_the_trust_dialog_says_trust(self):
+        self.edit(initial_screen=TRUST_REAL)
+        self.worker("start", "--name", "api", "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="B")
+        out = self.worker("send", "--name", "api", "--text", "x", ok=False)
+        self.assertEqual(lines(out, "NEEDS_USER")[0][1:3], ["api", "trust"])
+
+    def test_buffered_send_waits_for_the_input_box(self):
+        self.edit(initial_screen=TRUST_REAL)
+        self.worker("start", "--name", "api", "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="B")
+        self.set_screen("loading...")  # answered, but claude has not drawn its input box yet
+        self.assertIn("not at its input box", self.worker("send", "--name", "api", "--buffered", ok=False))
+        self.assertEqual(self.pane()["submitted"], [])
+        self.assertEqual(self.state()["buffers"], {"brief-api": "B"})
+        self.assertTrue(self.meta()["buffered"])  # still waiting: nothing was consumed
+
     def test_tmux_missing_falls_back_to_headless_with_a_notice_and_an_explicit_tmux_is_an_error(self):
         env = {"BRIDGE_TMUX": "/nonexistent/tmux", "BRIDGE_CLAUDE": f"{PY} {os.path.join(SKILL, 'tests', 'fake_claude.py')}"}
         out = self.worker("start", "--name", "api", "--cwd", self.repo, "--brief", "-", stdin="x", env=env)
@@ -311,7 +338,7 @@ class SendTest(TmuxCase):
     def test_a_dialog_refuses_send_with_needs_user(self):
         self.set_screen(TRUST)
         out = self.send("--text", "x", ok=False)
-        self.assertIn("NEEDS_USER\tapi\tdialog", out)
+        self.assertIn("NEEDS_USER\tapi\ttrust", out)  # the folder-trust dialog, not a generic one
 
 
 class ReadWaitStatusTest(TmuxCase):
@@ -439,6 +466,22 @@ class ResumeStopTest(TmuxCase):
         self.assertEqual([w["id"] for w in self.record(self.fid)["workers"]], ["cli_" + self.sid])
         self.assertFalse(self.meta()["stopped"])
         self.assertEqual(lines(self.worker("status"), "CLI_WORKER")[0][2], "alive")
+
+    def test_stop_and_resume_never_leave_a_brief_buffer_in_tmux(self):
+        # Regression: the brief waiting for a dialog answer stayed in the server's memory (a `prefix ]` paste).
+        self.edit(buffers={"brief-api": "secret"})
+        self.worker("stop", "--name", "api")
+        self.assertEqual(self.state()["buffers"], {})
+        self.edit(buffers={"brief-api": "secret"})
+        meta = self.meta()
+        meta["buffered"] = True
+        with open(self.path("workers", "api", "meta.json"), "w") as f:
+            json.dump(meta, f)
+        self.edit(initial_screen="❯ ")
+        out = self.worker("resume", "--name", "api")
+        self.assertEqual(self.state()["buffers"], {})
+        self.assertIn("send --name api", out)
+        self.assertFalse(self.meta()["buffered"])
 
     def test_stop_keep_leaves_the_worker_in_its_focus(self):
         self.worker("stop", "--name", "api", "--keep")
