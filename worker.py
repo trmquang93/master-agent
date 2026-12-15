@@ -76,9 +76,11 @@ Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, run, ask, se
                                    the process ends). Never raw JSON. Ends with READ name state count
   status [--name NAME]             CLI_WORKER name alive|dead|gone|dialog|stopped|attached backend pane cwd
                                    session_id busy=yes|no|- last=<s>s acct=default|<config dir name>|? (the master's
-                                   Claude account the worker runs under: every worker pane/process gets the master's
-                                   CLAUDE_CONFIG_DIR, or none; start, run, resume print a NOTICE when the tmux server's
-                                   own value differed). dead (process ended, pane kept) or gone
+                                   Claude account the worker runs under: a new worker pane/process gets the master's
+                                   CLAUDE_CONFIG_DIR, or none; a resumed one the dir that holds its session (its
+                                   recorded account, else where its transcript is, else the master's); start, run,
+                                   resume print a NOTICE when the tmux server's own value differed, resume also when
+                                   the worker's account is not the master's). dead (process ended, pane kept) or gone
                                    (pane missing): PANE_GONE name state, then `resume`. native: also NATIVE name
                                    agent=idle|busy|waiting|? class=<master>/<worker> held=yes|no last_peer=<s>s|-
                                    and NEEDS_USER name held|permission when the pane waits on the user

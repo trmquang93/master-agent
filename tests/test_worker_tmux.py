@@ -1096,13 +1096,62 @@ class WorkerSafetyTest(TmuxCase):
         self.assertIn("CLAUDE_CONFIG_DIR=" + self.MINE, self.words())
         self.assertEqual([l for l in out.splitlines() if "CLAUDE_CONFIG_DIR" in l], [])
 
-    def test_resume_runs_under_the_account_of_the_master_that_resumes(self):
-        self.start()
+    # `claude --resume <id>` finds a session only in the config dir that holds it: resume runs the pane there.
+    def stopped_worker(self, account):
+        """A stopped worker whose meta has `account` (None: absent, a worker from before it was recorded)."""
+        sid = self.start()[2]
         self.worker("stop", "--name", "api")
-        self.edit(initial_screen="❯ ", submit_screen=BUSY, server_env=["CLAUDE_CONFIG_DIR=" + self.OTHER])
-        self.worker("resume", "--name", "api", "--brief", "-", stdin="back", env={"CLAUDE_CONFIG_DIR": self.MINE})
+        meta = self.meta()
+        meta.pop("account")
+        if account is not None:
+            meta["account"] = account
+        with open(self.path("workers", "api", "meta.json"), "w") as f:
+            json.dump(meta, f)
+        self.edit(initial_screen="❯ ", submit_screen=BUSY)
+        return sid
+
+    def resume(self, env=None):
+        return self.worker("resume", "--name", "api", "--brief", "-", stdin="back", env=env or {})
+
+    def transcript_under(self, dirname, sid):
+        config = os.path.join(self._tmp.name, dirname)
+        path = os.path.join(config, "projects", "-some-cwd", sid + ".jsonl")
+        os.makedirs(os.path.dirname(path))
+        open(path, "w").close()
+        return os.path.realpath(config)
+
+    def test_resume_runs_under_the_dir_that_holds_the_transcript_not_the_masters(self):
+        sid = self.stopped_worker(None)
+        config = self.transcript_under(".claude-other", sid)
+        out = self.resume(env={"CLAUDE_CONFIG_DIR": self.MINE})
+        self.assertIn("CLAUDE_CONFIG_DIR=" + config, self.words())
+        self.assertNotIn("CLAUDE_CONFIG_DIR=" + self.MINE, self.words())
+        self.assertEqual(self.meta()["account"], config)
+        self.assertTrue(any("NOTICE" in l and "resumes under" in l and config in l and self.MINE in l
+                            for l in out.splitlines()), out)
+
+    def test_resume_of_a_default_dir_session_unsets_the_masters_config_dir(self):
+        sid = self.stopped_worker(None)
+        self.transcript(sid)  # <HOME>/.claude/projects/p/<sid>.jsonl
+        self.resume(env={"CLAUDE_CONFIG_DIR": self.MINE})
+        words = self.words()
+        self.assertEqual([w for w in words if w.startswith("CLAUDE_CONFIG_DIR=")], [])
+        self.assertIn("CLAUDE_CONFIG_DIR", [words[i + 1] for i, w in enumerate(words) if w == "-u"])
+        self.assertEqual(self.meta()["account"], "")
+
+    def test_resume_runs_under_the_account_recorded_at_start(self):
+        self.stopped_worker(self.OTHER)
+        out = self.resume(env={"CLAUDE_CONFIG_DIR": self.MINE})
+        self.assertIn("CLAUDE_CONFIG_DIR=" + self.OTHER, self.words())
+        self.assertEqual(self.meta()["account"], self.OTHER)
+        self.assertTrue(any("NOTICE" in l and "resumes under" in l and self.OTHER in l for l in out.splitlines()), out)
+
+    def test_resume_keeps_the_masters_account_when_the_session_is_nowhere(self):
+        self.stopped_worker(None)
+        out = self.resume(env={"CLAUDE_CONFIG_DIR": self.MINE})
         self.assertIn("CLAUDE_CONFIG_DIR=" + self.MINE, self.words())
         self.assertEqual(self.meta()["account"], self.MINE)
+        self.assertEqual([l for l in out.splitlines() if "resumes under" in l], [])
 
     def test_the_dedicated_server_ignores_the_users_tmux_conf(self):
         self.start()

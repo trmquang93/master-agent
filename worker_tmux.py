@@ -30,7 +30,9 @@ server and its panes get the master's
 environment minus every CLAUDE* and BRIDGE_* variable but the few bridge_common.KEEP_ENV names. The pane command
 sets CLAUDE_CONFIG_DIR itself (`env CLAUDE_CONFIG_DIR=<master's>`, or `env -u` when the master has none): a pane gets
 the server's environment, which may hold another master's account; meta.json `account` records it, `status` prints
-`acct=`, and start/resume print a NOTICE when the server's value differed.
+`acct=`, and start/resume print a NOTICE when the server's value differed. `resume` runs the pane under the dir that
+holds the session (claude finds it nowhere else): meta `account` if recorded, else the dir of its transcript
+(worker_util.resume_account), else the master's; a NOTICE when that is not the master's.
 Server options set on every start: remain-on-exit on (a dead pane keeps its last screen), exit-empty off, and a
 `pane-died` hook running `worker.py _died --pane %N`. No pane data (a path, a name) is ever put into the hook's
 shell text: `_died` reads `@worker` and `@notes` from the pane itself, through tmux argv.
@@ -63,7 +65,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.dont_write_bytecode = True  # keep the skill folder clean
 import bridge_common as common  # noqa: E402
 import focus  # noqa: E402
-from worker_util import acct_label, account, folder, load_meta, one_line, out, record_sent, redact, render, result_out, update_meta  # noqa: E402
+from worker_util import acct_label, account, folder, load_meta, one_line, out, record_sent, redact, render, result_out, resume_account, update_meta  # noqa: E402
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 DEFAULT_SOCKET = "bridge"
@@ -319,15 +321,17 @@ def server_account(meta):
     return ""
 
 
-def account_notice(a, meta):
-    """A NOTICE when a running server's CLAUDE_CONFIG_DIR is not the master's: the pane command overrode it."""
+def account_notice(a, meta, acct=None):
+    """A NOTICE when a running server's CLAUDE_CONFIG_DIR is not the one the worker runs under (the master's, or on
+    resume where its session lives): the pane command overrode it."""
+    acct = account() if acct is None else acct
     theirs = server_account(meta)
-    if theirs != account():
-        out("NOTICE", f"tmux server has CLAUDE_CONFIG_DIR={theirs or '(unset)'}, the master's is {account() or '(unset)'}: "
-                      f"worker {a.name} runs under the master's account (set in its pane command)")
+    if theirs != acct:
+        out("NOTICE", f"tmux server has CLAUDE_CONFIG_DIR={theirs or '(unset)'}, worker {a.name} gets "
+                      f"{acct or '(unset)'} (set in its pane command)")
 
 
-def pane_command(meta, resume):
+def pane_command(meta, resume, acct=None):
     claude = shlex.split(os.environ.get("BRIDGE_CLAUDE") or "claude")
     if len(claude) == 1 and "/" not in claude[0]:
         claude = [shutil.which(claude[0]) or claude[0]]
@@ -336,7 +340,8 @@ def pane_command(meta, resume):
     gone = sorted(set(common.SCRUB_ENV) | {k for k in os.environ if common.scrubbed(k)} | server_scrubbed(meta) | {"TMUX", "TMUX_PANE"})
     # The account is the master's, set explicitly: a pane inherits the server's environment, and a server that
     # outlives its starter (or belongs to the user) may hold another master's CLAUDE_CONFIG_DIR. `env`: any tmux.
-    acct = ["CLAUDE_CONFIG_DIR=" + account()] if account() else ["-u", "CLAUDE_CONFIG_DIR"]
+    acct = account() if acct is None else acct
+    acct = ["CLAUDE_CONFIG_DIR=" + acct] if acct else ["-u", "CLAUDE_CONFIG_DIR"]
     cmd = ["env"] + [x for k in gone for x in ("-u", k)] + acct + claude
     cmd += ["--resume" if resume else "--session-id", meta["session_id"], "--permission-mode", meta["permission_mode"]]
     if meta.get("model"):
@@ -1098,22 +1103,26 @@ def resume(a, notes, d, meta, session, brief, register):
     if state in ("alive", "dialog"):
         raise common.BridgeError(f"worker {a.name} is running (pane {meta.get('pane')}): send to it")
     tmux("delete-buffer", "-b", "brief-" + a.name, check=False)  # on the worker's own server, before use_master rebinds
+    acct = resume_account(meta)  # the session lives in one config dir: claude finds it only there
+    if acct != account():
+        out("NOTICE", f"worker {a.name} resumes under CLAUDE_CONFIG_DIR={acct or '(unset)'} (where its session is), "
+                      f"the master's is {account() or '(unset)'}")
     if meta.get("buffered") and not brief:
         out("NOTICE", f"the brief that waited for the dialog answer was dropped: send it again with `worker.py send --name {a.name}`")
     probe = meta if meta.get("server") else {**meta, "session": session}  # a bridge pane of another focus is not found
     row = find_pane(probe) if state == "dead" else None
     if row:  # respawned in place: same server
-        tmux("respawn-pane", "-k", "-t", row["id"], "-c", meta["cwd"], pane_command(probe, True))
+        tmux("respawn-pane", "-k", "-t", row["id"], "-c", meta["cwd"], pane_command(probe, True, acct))
         pane, where = row["id"], {"session": probe["session"]}
     else:  # a gone pane: a new one where the master is now (its own tmux, else the bridge server)
         master = use_master(a)
         where = {"server": "", "master_pane": "", **placement(master)} if master else {"server": "", "session": session}
         meta = {**meta, **where}
-        pane = new_pane(session, a.name, notes, meta["cwd"], pane_command(meta, True), layout_of(a), master,
+        pane = new_pane(session, a.name, notes, meta["cwd"], pane_command(meta, True, acct), layout_of(a), master,
                         getattr(a, "viewer", "split") in ("split", "cc"))
-    meta = update_meta(d, pane=pane, focus=a.focus, stopped=False, buffered=False, account=account(), **where)
+    meta = update_meta(d, pane=pane, focus=a.focus, stopped=False, buffered=False, account=acct, **where)
     out("STARTED", a.name, meta["session_id"], meta.get("backend", "tmux"), pane)
-    account_notice(a, meta)
+    account_notice(a, meta, acct)
     register()  # `stop` took the worker out of its focus: a resumed one is owned again
     if brief:
         record_sent(d, brief)
