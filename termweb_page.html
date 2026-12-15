@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>master tab</title>
+<style>
+:root { --fg:#d8dee9; --bg:#14161a; --dim:#7b8494; --acc:#4c9aff; --warn:#e5a50a; --vh:100dvh; }
+* { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+html { -webkit-text-size-adjust:100%; text-size-adjust:100%; }
+html, body { margin:0; height:var(--vh); background:#0b0c0e; color:var(--fg); font:14px -apple-system, system-ui, sans-serif; overflow:hidden; }
+#app { display:flex; flex-direction:column; height:var(--vh); }
+#bar { display:flex; gap:6px; align-items:center; padding:6px 8px; background:#1b1e24; flex:none; flex-wrap:wrap; }
+.badge { padding:2px 8px; border-radius:10px; font-weight:700; font-size:12px; letter-spacing:.04em; }
+.badge.ro { background:#2a2f3a; color:#9fb0c9; }
+.badge.rw { background:#7a2a2a; color:#ffd6d6; }
+button { font:inherit; color:var(--fg); background:#2a2f3a; border:1px solid #3a4150; border-radius:8px; padding:6px 10px; min-height:34px; }
+button:active { background:#3a4150; }
+button.on { background:var(--warn); color:#111; border-color:var(--warn); }
+button:disabled { opacity:.35; }
+#switch { display:flex; gap:6px; overflow-x:auto; flex:1 1 auto; min-width:0; }
+#switch button.sel { border-color:var(--acc); color:#fff; }
+#switch .dot { color:var(--warn); }
+#tools { display:flex; gap:6px; align-items:center; flex:none; flex-wrap:wrap; }
+#status { color:var(--dim); font-size:12px; }
+#main { flex:1 1 auto; min-height:0; display:flex; padding:4px; gap:4px; }
+.split { display:flex; flex:1 1 0; min-width:0; min-height:0; gap:4px; }
+.pane { display:flex; flex-direction:column; min-width:0; min-height:0; border:1px solid #2a2f3a; border-radius:6px; background:var(--bg); flex:1 1 0; }
+.pane.sel { border-color:var(--acc); }
+.phead { display:flex; justify-content:space-between; gap:8px; padding:2px 8px; font-size:12px; color:var(--dim); background:#1b1e24; flex:none; }
+.pbody { flex:1 1 auto; overflow:auto; min-height:0; padding:2px; touch-action:pan-x pan-y pinch-zoom; }
+.hist { white-space:pre; font-family:ui-monospace, Menlo, monospace; color:var(--dim); border-bottom:1px dashed #3a4150; margin-bottom:4px; }
+.term { font-family:ui-monospace, Menlo, Consolas, monospace; white-space:pre; color:var(--fg); }
+.row { white-space:pre; height:1.25em; }
+.cur { background:var(--fg); color:var(--bg); }
+.wide { display:inline-block; width:2ch; }
+#input { display:none; flex:none; padding:6px 8px; background:#1b1e24; gap:6px; flex-direction:column; }
+#input.show { display:flex; }
+#target { color:var(--dim); font-size:12px; }
+#compose { display:flex; gap:6px; }
+#text { flex:1; font-size:16px; min-height:38px; max-height:90px; background:#0f1115; color:var(--fg); border:1px solid #3a4150; border-radius:8px; padding:6px 8px; resize:none; font-family:inherit; }
+#keys { display:flex; gap:6px; overflow-x:auto; }
+#keys button { flex:none; min-width:44px; }
+#input.off { opacity:.45; }
+#msg { padding:30px; text-align:center; color:var(--dim); }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="bar">
+    <span id="mode" class="badge ro">...</span>
+    <button id="enable" hidden>Enable typing</button>
+    <div id="switch"></div>
+    <div id="tools">
+      <button id="fsdown" title="smaller text">A&minus;</button>
+      <button id="fsup" title="bigger text">A+</button>
+      <button id="fsfit" title="fit the text to the width">Fit</button>
+      <button id="raw" title="show the tmux fill too" aria-pressed="false">Raw</button>
+      <button id="histbtn">History</button>
+      <span id="status">connecting</span>
+    </div>
+  </div>
+  <div id="main"><div id="msg">connecting...</div></div>
+  <div id="input" class="off">
+    <div id="target"></div>
+    <div id="compose">
+      <textarea id="text" rows="1" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="type or paste here"></textarea>
+      <button id="type">Type</button>
+      <button id="send">Send</button>
+    </div>
+    <div id="keys"></div>
+  </div>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

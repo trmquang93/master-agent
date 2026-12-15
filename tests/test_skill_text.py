@@ -9,7 +9,7 @@ import unittest
 from helpers import A, B, SKILL, W1, ProjectCase
 
 SCRIPTS = ("bridge.py", "focus.py", "memory.py", "items.py", "bridge-inbox.py", "sweep.py", "reports.py",
-           "pending-start.py", "plan.py", "worker.py")
+           "pending-start.py", "plan.py", "worker.py", "termweb.py")
 SPAN = re.compile(r"`(?:python3 -I \S*/)?((?:%s) [^`]*)`" % "|".join(map(re.escape, SCRIPTS)))
 
 with open(os.path.join(SKILL, "SKILL.md"), encoding="utf-8") as handle:
