@@ -148,6 +148,19 @@ class SweepCase(ProjectCase):
         return [(l.split("\t")[0], l.split("\t")[1].split()[0]) for l in head.splitlines() if "\t" in l]
 
 
+class StaleCliWorkerTest(SweepCase):
+    def test_the_sweep_retires_an_ended_cli_worker_idle_for_a_week_and_only_that_one(self):
+        self.full_config()
+        for name, sid, days in (("old", "cli_s1", 9), ("fresh", "cli_s2", 1)):
+            self.own(B, sid, "--name", name)
+            self.write(json.dumps({"name": name, "backend": "headless", "session_id": sid[4:], "stopped": True,
+                                   "pid": 999999}), "workers", name, "meta.json")
+            os.utime(self.path("workers", name, "meta.json"), (time.time() - days * 86400,) * 2)
+        self.sweep(B)
+        self.assertEqual([w["id"] for w in self.record(self.b)["workers"]], ["cli_s2"])
+        self.assertEqual([w["id"] for w in self.record(self.b)["past_work"]], ["cli_s1"])
+
+
 class OwnershipTest(SweepCase):
     def test_sweep_does_not_consume_other_focus(self):
         self.full_config()

@@ -17,7 +17,11 @@ Commands (all take --notes N; --sessions is the JSON array from
                                             its WORKER lines. A CLI focus held by another cli_ session
                                             within the heartbeat window needs --force (the user's word)
   prune [--sessions F]                      archived workers -> past_work (PRUNED sid name); past_work
-                                            older than 14 days is forgotten
+                                            older than 14 days is forgotten. A `cli_` worker (worker.py)
+                                            that ended and did nothing for 7 days goes there too (no
+                                            session list shows it archived); join and sweep.py do the
+                                            same, so a stale one never keeps a focus in the ASK list.
+                                            In the plain CLI no session list is needed
   --sessions defaults to the cache the List sessions hook keeps (<notes>/state/sessions.json, fresh for
   10 minutes); a given list also refreshes that cache
   own --worker SID [--name N] [--worktree P] [--branch B] [--repo P] [--pr N]... [--docs-pr N]... [--remove]
@@ -48,6 +52,7 @@ import os
 import re
 import shutil
 import sys
+import time
 import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -111,6 +116,11 @@ def touch(record, me):
     record["session"].update(cli=me["cli"], app=me["app"], heartbeat=common.now_iso())
 
 
+def raw_id(worker):
+    """A CLI worker's bare session id: its hook host is `cli_<id>`, older records hold `<id>`."""
+    return worker[4:] if worker.startswith("cli_") else worker
+
+
 def owner_of(records, worker):
     return next((r for r in records.values() if any(w["id"] == worker for w in r["workers"])), None)
 
@@ -157,6 +167,56 @@ def prune(record, listed):
         for worker in record["past_work"]:
             worker.setdefault("removed", common.now_iso())  # entries from before this field
         record["past_work"] = [w for w in record["past_work"] if common.age_seconds(w["removed"]) < PAST_WORK_S]
+    return gone
+
+
+STALE_CLI_S = 7 * 24 * 3600
+
+
+def cli_idle_seconds(notes, meta):
+    """Seconds since a CLI worker last did anything: its newest file in workers/<name>/ or its transcript."""
+    d = os.path.join(notes, "workers", meta.get("name", ""))
+    paths = [os.path.join(d, n) for n in ("meta.json", "sent.jsonl", "out.jsonl")]
+    paths += glob.glob(os.path.expanduser(os.path.join("~", ".claude", "projects", "*", f"{meta.get('session_id', 'none')}.jsonl")))
+    stamps = []
+    for path in paths:
+        try:
+            stamps.append(os.path.getmtime(path))
+        except OSError:
+            pass
+    return (time.time() - max(stamps)) if stamps else 0
+
+
+def cli_worker_ended(meta):
+    """True when a CLI worker's process or pane is surely gone (stopped, dead or its pane missing). A tmux that
+    cannot be asked (not installed) proves nothing: not ended."""
+    if meta.get("stopped"):
+        return True
+    try:
+        if meta.get("backend") == "tmux":
+            import worker_tmux
+            return worker_tmux.available() and worker_tmux.state_and_busy(meta)[0] in ("dead", "gone", "stopped")
+        import worker_headless
+        return worker_headless.state_of(meta) in ("dead", "stopped")
+    except Exception:  # a probe that fails proves nothing
+        return False
+
+
+def retire_stale_cli(notes, record):
+    """Retire the `cli_` workers that ended and did nothing for STALE_CLI_S (7 days): no session list ever shows
+    them archived, so nothing else would, and a stale one keeps its focus in join's ASK list. Returns them."""
+    gone = []
+    for worker in list(record["workers"]):
+        name = worker.get("name") or ""
+        if not worker["id"].startswith("cli_") or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", name):
+            continue
+        try:
+            meta = common.load_json(os.path.join(notes, "workers", name, "meta.json"), None)
+        except common.BridgeError:
+            continue
+        if meta and cli_idle_seconds(notes, meta) > STALE_CLI_S and cli_worker_ended(meta):
+            retire(record, worker)
+            gone.append(worker)
     return gone
 
 
@@ -292,6 +352,8 @@ def cmd_join(a, notes, me):
         out("TAKEN_OVER", record["id"], f"by={holder}")
     waiting = []
     for record in records.values():
+        if retire_stale_cli(notes, record):
+            save(notes, record)
         status = status_of(record, listed, me)
         describe(notes, record, status)
         if (unattended(record, status) or cli_rival(record, me)) and (record["workers"] or open_items(notes, record["id"])):
@@ -454,7 +516,7 @@ def deliver_early_stop(notes, records, mine, worker):
                 event = json.loads(line)
             except ValueError:
                 continue
-            if event.get("type") == "unowned" and event.get("host") == worker \
+            if event.get("type") == "unowned" and raw_id(event.get("host") or "") == raw_id(worker) \
                     and (not early or event.get("ts", "") >= early.get("ts", "")):
                 early, queued = event, fid == mine["id"]
     if early:
@@ -523,10 +585,10 @@ def cmd_move(a, notes, me):
 
 def cmd_prune(a, notes, me):
     listed = read_sessions(a.sessions, notes)
-    if listed is None:
+    if listed is None and not me["host"].startswith("cli_"):  # the plain CLI has no session list: only its workers
         raise common.BridgeError("NEED_SESSIONS: call List sessions (include_archived true, limit 200) first")
     mine = my_focus(load_all(notes), me)
-    gone = prune(mine, listed)
+    gone = prune(mine, listed or {}) + retire_stale_cli(notes, mine)
     touch(mine, me)
     save(notes, mine)
     for w in gone:
