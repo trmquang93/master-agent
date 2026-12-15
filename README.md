@@ -145,7 +145,7 @@ Without a login or token (or with a "gitlab" host not in `gitlab_hosts`), the sw
 | `focus/<id>/briefs/`, `agents/` | plans the master writes by hand (briefs go in the start prompt, never here); worker question files | master, workers |
 | `focus/<id>/plans.json` | per plan file or Claude Docs link (key `pending:<sid>` until `plan.py attach` gives the reported file or link; a link is kept as `https://claude.ai/artifact/<id>`): planning worker, state (`open`, `revising`, `approved`, `dropped`), sha256 at approval (a link: the approved `rev` of its first tab, and `rev_seen` at attach); approved and dropped entries kept 60 days. SessionStart and each prompt list the pending ones as `PLAN_PENDING` | `plan.py`, hooks |
 | `workers/<name>/` | CLI worker: `meta.json` (backend, cwd, session id, model, tmux pane, read offsets; native also `agent_name`, `pid`, `mode_offset`), `sent.jsonl` (hashes and times of what the tool typed); headless also `in` (fifo), `out.jsonl`, `err`, `pid`; all mode 0600 | `worker.py` |
-| `state/sessions.json` | session list cache (fresh 10 min) | PostToolUse hook |
+| `state/sessions.json` | session list cache (fresh 10 min; in the plain CLI 1 min, then `claude agents` is asked again); the plain CLI has no List sessions, so the sweep (every 3rd) and `focus.py`/`reports.py` fill it from `claude agents --json --all` (each session as a bare id row and a `cli_<id>` row, `lastActivityAt` = its transcript's mtime, else `startedAt`) and no `SESSIONS` line is printed | PostToolUse hook; CLI: sweep |
 
 `bridge.py start` adds the folder to `.git/info/exclude` when git does not ignore it yet (no `.git` in the project: it says `EXCLUDE_SKIPPED` and writes nothing). A project without git still works: pass `--notes <project>/.claude/session-bridge-notes`, the only path form `start` creates.
 
@@ -156,7 +156,7 @@ Without a login or token (or with a "gitlab" host not in `gitlab_hosts`), the sw
 | Nothing happens after a start | `bridge.py doctor`: every line should be `OK` |
 | A hook blocks normal work | `touch ~/.claude/session-bridge/guards-warn` (warn only) or `.../hooks-off` (all off) |
 | `ERROR NOT_ATTACHED: not a notes folder` | run `bridge.py start` from inside the project, or pass `--notes <project>/.claude/session-bridge-notes` (absolute; the only form a new notes folder is created at) |
-| `NEED_SESSIONS` | call List sessions once: the hook caches it |
+| `NEED_SESSIONS` | call List sessions once: the hook caches it (plain CLI: never raised, `claude agents` is read instead; a `NOTICE` means it gave none) |
 | `USER_MSG` missing | `bridge.py doctor`; the worker must be owned (`focus.py own`) and the text typed in its chat by you: a message sent by a session is never a `USER_MSG`. It arrives at that worker's next turn end |
 | Archive denied: "is a planning session and its plan … is not approved yet" | the user approved it: `plan.py approve <sid>`; refused with "not rewritten since the answers" means the planning session has not rewritten the plan after the relayed answers (have it do so, or `--as-is "<why>"`); the user dropped it: `plan.py drop <sid> --reason "<their words>"` |
 | Plan not reported, or reported at a wrong path (`PLAN_PENDING … <not reported>`; approve says "no plan file reported yet") | ask the planning session for the absolute path of its file, then `plan.py attach <sid> --path <file>` |

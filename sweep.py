@@ -49,7 +49,8 @@ Actions (one per line, tab separated: ACTION, subject, detail):
   RUNNING / HELD / AWAY  info: recorded agents that are alive, asks still waiting on the user, the Away flag
   (no output)            nothing to do: silence means no change
   SESSIONS               every 3rd sweep: run part 2 (list_sessions + reports.py). Part 2 is the
-                         fallback when the inbox watch is down; a STOPPED watch event runs it at once
+                         fallback when the inbox watch is down; a STOPPED watch event runs it at once.
+                         Never printed in the plain CLI: the sweep reads `claude agents` itself
   QUIET                  also printed when this focus has nothing open at all (no open PR, nothing
                          waiting on CD, no pending start or agent, and for the duty focus CD idle):
                          input for `bridge-inbox.py quiet`
@@ -733,6 +734,8 @@ class Sweep:
             self.notes_long()
         # The first sweeps after a start are by hand or just after a check, so the first SESSIONS is the 3rd.
         self.sessions_due = self.mine["ticks"] % SESSIONS_EVERY == SESSIONS_EVERY - 1
+        if self.sessions_due or self.verbose:
+            self.cli_sessions()
         self.mine["ticks"] += 1
         common.write_json(self.mine_path, self.mine)
         if self.duty:
@@ -740,6 +743,14 @@ class Sweep:
         self.report(cd, staging, production)
         if self.errors:  # a real failure (auth, network) of a repo with a remote: after the rest was reported
             raise RuntimeError(one_line("; ".join(self.errors)))
+
+    def cli_sessions(self):
+        """The plain CLI has no List sessions: part 2's rows come from `claude agents` (quietly), into the cache."""
+        if focus.is_cli_host():
+            try:
+                focus.refresh_cli_sessions(self.notes)
+            except (common.BridgeError, OSError):
+                pass  # a bad cache file must not fail the sweep
 
     def skip(self, root):
         if root not in self.skipped:
@@ -982,7 +993,7 @@ class Sweep:
         cd_idle = not (self.duty and self.cd_configured) or bool(cd and str(cd.get("running", "")).startswith("no"))
         if not self.actions and not waiting and cd_idle and not self.errors:
             print("QUIET")
-        if self.sessions_due or self.verbose:
+        if (self.sessions_due or self.verbose) and not focus.is_cli_host():  # the CLI has no List sessions to call
             print("SESSIONS")
         if self.verbose:
             print(f"--- focus {self.fid} duty={'yes' if self.duty else 'no'}")
