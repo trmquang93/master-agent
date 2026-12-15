@@ -7,6 +7,11 @@ the session's current window (a new window or split without `-d` takes them over
 (a split halves the target; `select-layout even-vertical` stacks evenly), so a test can see what moved under the user. A test plays claude by editing a pane's `screen`:
 `initial_screen` is what a new pane shows, `submit_screen` (a busy status line by default; null: nothing
 happens) replaces the screen when Enter is pressed. FAKE_TMUX_WATCH (a file) is copied into the log entry of each paste-buffer. `;` as a separate argument chains commands, as tmux does.
+Master mode (the tool inside the user's own tmux, `-S <path>` instead of `-L`): panes also have left/top/width, a tty
+(`/dev/ttys777`, what fake_ps.py answers) and pane-level hooks; windows have a width and a `zoomed` flag a test sets;
+`split-window -h -l N%`, `select-layout -E` (evens the column of the target pane), `break-pane`, `join-pane`,
+`set-option -p -u`, `show-environment` (the lines of state["server_env"]) and `$N` session ids work as in tmux, and
+a pane leaving a two-column window gives its space to its neighbours.
 """
 import fcntl
 import json
@@ -19,13 +24,17 @@ ALLOWED = ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERT
            "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH", "CLAUDE_CODE_OAUTH_TOKEN", "BRIDGE_REGISTRY",
            "BRIDGE_SETTINGS")  # what a worker's environment may keep
 DEFAULT = {"server": False, "panes": [], "buffers": {}, "clients": [], "hooks": {}, "options": {}, "log": [],
-           "n_pane": 0, "n_window": 0, "initial_screen": "Welcome\n❯ ", "submit_screen": "✻ Working… (3s · esc to interrupt)\n", "windows": {}}
+           "n_pane": 0, "n_window": 0, "session_ids": {}, "server_env": [], "initial_screen": "Welcome\n❯ ", "submit_screen": "✻ Working… (3s · esc to interrupt)\n", "windows": {}}
 
 
 def load():
     try:
         with open(STATE) as f:
-            return {**DEFAULT, **json.load(f)}
+            state = {**DEFAULT, **json.load(f)}
+        for pane in state["panes"]:  # a test may add a bare pane
+            for key, value in (("left", 0), ("top", 0), ("width", 200), ("tty", "/dev/ttys777"), ("hooks", {})):
+                pane.setdefault(key, value)
+        return state
     except FileNotFoundError:
         return json.loads(json.dumps(DEFAULT))
 
@@ -58,9 +67,17 @@ def opts(args, takes):
     return flags, rest
 
 
+CUR = {}
+
+
+def session_id(name):
+    return CUR["session_ids"].setdefault(name, "$%d" % len(CUR["session_ids"]))
+
+
 def session_of(target):
-    """tmux's target-session: a leading `=` asks for an exact name (the fake always matches exact)."""
-    return target.lstrip("=").rstrip(":")
+    """tmux's target-session: a leading `=` asks for an exact name (the fake always matches exact); `$N` is an id."""
+    target = target.lstrip("=").rstrip(":")
+    return next((n for n, i in CUR["session_ids"].items() if i == target), target)
 
 
 def pane_by(state, target):
@@ -78,7 +95,9 @@ def expand(fmt, pane=None, client=None, state=None):
             table = {"pane_height": str(pane.get("height", 0)), "window_height": str(win.get("height", 0)),
                      "pane_active": "1" if win.get("active") == pane["id"] else "0", "pane_id": pane["id"], "session_name": pane["session"], "window_id": pane["window"],
                      "pane_dead": "1" if pane["dead"] else "0", "pane_dead_status": str(pane["dead_status"]) if pane["dead"] else "",
-                     "pane_title": pane["title"]}
+                     "pane_title": pane["title"], "pane_top": str(pane["top"]), "pane_left": str(pane["left"]),
+                     "pane_width": str(pane["width"]), "pane_tty": pane["tty"], "session_id": session_id(pane["session"]),
+                     "window_width": str(win.get("width", 0)), "window_zoomed_flag": "1" if win.get("zoomed") else "0"}
             if key in table:
                 return table[key]
             if key.startswith("@"):
@@ -91,13 +110,14 @@ def expand(fmt, pane=None, client=None, state=None):
     return re.sub(r"#\{([^}]*)\}", one, fmt)
 
 
-def make_pane(state, session, window, cwd, command, name, height=0):
-    pane = {"height": height, "id": f"%{state['n_pane']}", "session": session, "window": window, "cwd": cwd, "command": command,
+def make_pane(state, session, window, cwd, command, name, height=0, width=200):
+    session_id(session)
+    pane = {"height": height, "width": width, "left": 0, "top": 0, "tty": "/dev/ttys777", "hooks": {}, "id": f"%{state['n_pane']}", "session": session, "window": window, "cwd": cwd, "command": command,
             "name": name, "screen": state["initial_screen"], "input": "", "submitted": [], "opts": {}, "dead": False,
             "dead_status": 0, "title": ""}
     state["n_pane"] += 1
     state["panes"].append(pane)
-    win = state["windows"].setdefault(window, {"height": height, "active": pane["id"]})
+    win = state["windows"].setdefault(window, {"height": height, "width": width, "active": pane["id"]})
     win["active"] = win["active"] if len([p for p in state["panes"] if p["window"] == window]) > 1 else pane["id"]
     return pane
 
@@ -108,6 +128,43 @@ def stack(state, window):
     room = state["windows"][window]["height"] - (len(panes) - 1)
     for i, pane in enumerate(panes):
         pane["height"] = room // len(panes) + (1 if i < room % len(panes) else 0)
+
+
+def even_column(column, total):
+    """Stack the panes of one column (top to bottom) evenly in `total` rows, a separator line between them."""
+    room = total - (len(column) - 1)
+    top = column[0]["top"]
+    for i, pane in enumerate(column):
+        pane["height"] = room // len(column) + (1 if i < room % len(column) else 0)
+        pane["top"] = top
+        top += pane["height"] + 1
+
+
+def place(target, pane, horizontal, percent=None):
+    """tmux's split: the new pane takes `percent` of the target's width (else half) or half its height."""
+    if horizontal:
+        new = target["width"] * percent // 100 if percent else (target["width"] - 1) // 2
+        target["width"] -= new + 1
+        pane.update(left=target["left"] + target["width"] + 1, top=target["top"], width=new, height=target["height"])
+    else:
+        new = (target["height"] - 1) // 2
+        target["height"] -= new + 1
+        pane.update(left=target["left"], width=target["width"], top=target["top"] + target["height"] + 1, height=new)
+
+
+def leave_layout(state, pane, window_height):
+    """`pane` is gone from its window (killed, broken out, joined elsewhere): in a two-column window the rest of its
+    column grows, or the column on its left when it was alone (a one-column legacy window keeps its heights)."""
+    rest = [p for p in state["panes"] if p["window"] == pane["window"] and p is not pane]
+    if not any(p["left"] for p in rest + [pane]):
+        return
+    column = sorted((p for p in rest if p["left"] == pane["left"] and p["width"] == pane["width"]), key=lambda p: p["top"])
+    if column:
+        even_column(column, window_height)
+    else:
+        for p in rest:
+            if p["left"] + p["width"] + 1 == pane["left"]:
+                p["width"] += pane["width"] + 1
 
 
 def new_window_id(state):
@@ -123,7 +180,9 @@ def run(state, argv, stdin):
         state["server"] = True
     elif cmd in ("set-option", "set"):
         flags, rest = opts(args, ("-t",))
-        if "-p" in flags:
+        if "-p" in flags and "-u" in flags:
+            pane_by(state, flags["-t"])["opts"].pop(rest[0], None)
+        elif "-p" in flags:
             pane_by(state, flags["-t"])["opts"][rest[0]] = rest[1]
         else:
             state["options"][rest[0]] = rest[1]
@@ -137,20 +196,25 @@ def run(state, argv, stdin):
         state["buffers"].pop(flags["-b"], None)
     elif cmd == "set-hook":
         flags, rest = opts(args, ("-t",))
-        state["hooks"][rest[0]] = rest[1]
+        if "-p" in flags:
+            pane_by(state, flags["-t"])["hooks"][rest[0]] = rest[1]
+        else:
+            state["hooks"][rest[0]] = rest[1]
     elif cmd in ("new-session", "new-window", "split-window"):
-        flags, rest = opts(args, ("-s", "-n", "-c", "-x", "-y", "-F", "-t"))
+        flags, rest = opts(args, ("-s", "-n", "-c", "-x", "-y", "-F", "-t", "-l"))
         command = rest[0] if rest else ""
         if cmd == "new-session":
             state["server"] = True
             window = new_window_id(state)
-            pane = make_pane(state, flags["-s"], window, flags.get("-c", ""), command, flags.get("-n"), int(flags.get("-y", 24)))
+            pane = make_pane(state, flags["-s"], window, flags.get("-c", ""), command, flags.get("-n"), int(flags.get("-y", 24)),
+                             int(flags.get("-x", 200)))
             state.setdefault("current", {})[flags["-s"]] = window
         elif cmd == "new-window":
             session = session_of(flags["-t"])
             window = new_window_id(state)
-            height = next((state["windows"][p["window"]]["height"] for p in state["panes"] if p["session"] == session), 24)
-            pane = make_pane(state, session, window, flags.get("-c", ""), command, flags.get("-n"), height)
+            size = next((state["windows"][p["window"]] for p in state["panes"] if p["session"] == session), {})
+            height, width = size.get("height", 24), size.get("width", 200)
+            pane = make_pane(state, session, window, flags.get("-c", ""), command, flags.get("-n"), height, width)
             state["windows"][window]["height"] = height
             if "-d" not in flags:
                 state.setdefault("current", {})[session] = window
@@ -161,9 +225,9 @@ def run(state, argv, stdin):
             win = state["windows"][target["window"]]
             if flags["-t"] == target["window"]:
                 target = pane_by(state, win["active"])
-            new = (target["height"] - 1) // 2
-            target["height"] -= new + 1
-            pane = make_pane(state, target["session"], target["window"], flags.get("-c", ""), command, None, new)
+            pane = make_pane(state, target["session"], target["window"], flags.get("-c", ""), command, None, 0)
+            pct = int(flags["-l"].rstrip("%")) if "-l" in flags else None
+            place(target, pane, "-h" in flags, pct)
             if "-d" not in flags:
                 win["active"] = pane["id"]
         if "-P" in flags:
@@ -172,7 +236,7 @@ def run(state, argv, stdin):
         flags, _ = opts(args, ("-F", "-t"))
         for pane in state["panes"]:
             target = flags.get("-t", "")
-            if "-a" in flags or target in (pane["session"], pane["window"]):
+            if "-a" in flags or session_of(target) == pane["session"] or target == pane["window"]:
                 print(expand(flags.get("-F", "#{pane_id}"), pane, state=state))
     elif cmd == "list-clients":
         flags, _ = opts(args, ("-F", "-t"))
@@ -185,7 +249,12 @@ def run(state, argv, stdin):
             pane_by(state, flags["-t"])["title"] = flags["-T"]
     elif cmd == "select-layout":
         flags, rest = opts(args, ("-t",))
-        if rest and rest[0] == "even-vertical":
+        if "-E" in flags:  # even the column of the target pane, nothing else
+            pane = pane_by(state, flags["-t"])
+            column = sorted((p for p in state["panes"] if p["window"] == pane["window"] and p["left"] == pane["left"]
+                             and p["width"] == pane["width"]), key=lambda p: p["top"])
+            even_column(column, sum(p["height"] for p in column) + len(column) - 1)
+        elif rest and rest[0] == "even-vertical":
             stack(state, flags["-t"])
     elif cmd == "has-session":
         flags, _ = opts(args, ("-t",))
@@ -193,9 +262,12 @@ def run(state, argv, stdin):
             fail(f"can't find session: {flags['-t']}")
     elif cmd == "display-message":
         flags, rest = opts(args, ("-t", "-F"))
-        session = session_of(flags["-t"])
-        window = state.get("current", {}).get(session)
-        print(expand(rest[0], pane_by(state, state["windows"][window]["active"]), state=state))
+        if flags["-t"].startswith("%"):
+            print(expand(rest[0], pane_by(state, flags["-t"]), state=state))
+        else:
+            session = session_of(flags["-t"])
+            window = state.get("current", {}).get(session)
+            print(expand(rest[0], pane_by(state, state["windows"][window]["active"]), state=state))
     elif cmd == "load-buffer":
         flags, rest = opts(args, ("-b",))
         state["buffers"][flags["-b"]] = stdin
@@ -221,7 +293,29 @@ def run(state, argv, stdin):
         print(pane_by(state, flags["-t"])["screen"])
     elif cmd == "kill-pane":
         flags, _ = opts(args, ("-t",))
-        state["panes"].remove(pane_by(state, flags["-t"]))
+        pane = pane_by(state, flags["-t"])
+        state["panes"].remove(pane)
+        leave_layout(state, pane, state["windows"][pane["window"]]["height"])
+    elif cmd == "break-pane":
+        flags, _ = opts(args, ("-s", "-n"))
+        pane = pane_by(state, flags["-s"])
+        old = state["windows"][pane["window"]]
+        state["panes"].remove(pane)
+        leave_layout(state, pane, old["height"])
+        state["panes"].append(pane)
+        window = new_window_id(state)
+        state["windows"][window] = {"height": old["height"], "width": old["width"], "active": pane["id"]}
+        pane.update(window=window, left=0, top=0, width=old["width"], height=old["height"], name=flags.get("-n"))
+    elif cmd == "join-pane":
+        flags, _ = opts(args, ("-s", "-t", "-l"))
+        pane, target = pane_by(state, flags["-s"]), pane_by(state, flags["-t"])
+        state["panes"].remove(pane)
+        leave_layout(state, pane, state["windows"][pane["window"]]["height"])
+        state["panes"].append(pane)
+        pane.update(window=target["window"], session=target["session"])
+        place(target, pane, "-h" in flags, int(flags["-l"].rstrip("%")) if "-l" in flags else None)
+    elif cmd == "show-environment":
+        print("\n".join(state["server_env"]))
     elif cmd == "respawn-pane":
         flags, rest = opts(args, ("-t", "-c"))
         pane = pane_by(state, flags["-t"])
@@ -239,12 +333,16 @@ def run(state, argv, stdin):
 
 
 def main(argv):
-    while argv[:1] in (["-L"], ["-f"]):
+    while argv[:1] in (["-L"], ["-f"], ["-S"]):
         argv = argv[2:]
+    if argv == ["-V"]:
+        print("tmux " + os.environ.get("FAKE_TMUX_VERSION", "3.8a"))
+        return
     stdin = sys.stdin.read() if "load-buffer" in argv else ""
     with open(STATE + ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = load()
+        CUR.update(state)
         entry = {"argv": argv, "stdin": stdin,
                  "leak": [k for k in os.environ if k.startswith(("CLAUDE", "BRIDGE_")) and k not in ALLOWED],
                  "head": sys.argv[1:5]}

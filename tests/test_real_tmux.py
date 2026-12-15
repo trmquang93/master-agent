@@ -201,5 +201,118 @@ class PasteTest(RealCase):
         self.assertNotIn("^[", "".join(self.submitted()))
 
 
+class MasterTest(RealCase):
+    """The master runs in a pane of the user's OWN tmux (a private server here, `mit-<pid>-...`): the workers are panes
+    of that server, a right-hand column of the master's window. The master is a shell in pane %0 that runs
+    `worker.py` (so TMUX, TMUX_PANE and the pane's tty are the real ones); the bridge server of this test's private
+    socket must never start."""
+
+    def setUp(self):
+        super().setUp()
+        self.msock = f"mit-{os.getpid()}-{self.id().split('.')[-1][-10:]}"
+        self.addCleanup(self.kill_master)
+        self.count = 0
+
+    def kill_master(self):
+        subprocess.run([TMUX, "-L", self.msock, "kill-server"], capture_output=True)
+        for path in glob.glob(f"/tmp/tmux-{os.getuid()}/{self.msock}") + glob.glob(f"/private/tmp/tmux-{os.getuid()}/{self.msock}"):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def mtmux(self, *args):
+        return subprocess.run([TMUX, "-L", self.msock, *args], capture_output=True, text=True).stdout
+
+    def open_master(self, width):
+        # the server's environment is this process's (it may hold CLAUDE* names, which the pane command unsets) plus
+        # what the stub claude needs: the workers are panes of the user's server and get ITS environment
+        subprocess.run([TMUX, "-L", self.msock, "-f", "/dev/null", "new-session", "-d", "-s", "master", "-x", str(width), "-y", "50", "sh"],
+                       env={**os.environ, "FAKE_TTY_LOG": self.log}, check=True)
+
+    def in_master(self, *args, stdin="hi"):
+        """Run `worker.py <args>` from the master pane's shell; its output."""
+        self.count += 1
+        base = os.path.join(self._tmp.name, f"cmd{self.count}")
+        env = ["PATH=" + os.environ["PATH"], "HOME=" + self._tmp.name, "BRIDGE_REGISTRY=" + self.registry,
+               "CLAUDE_CODE_HOST_SESSION_ID=" + A, "CLAUDE_CODE_SESSION_ID=cli-" + A[6:10],
+               "CLAUDE_CODE_EXECPATH=/Users/x/Library/Application Support/Claude/claude-code/1/x/claude",
+               "BRIDGE_TMUX=" + TMUX, "BRIDGE_TMUX_SOCKET=" + self.socket, "BRIDGE_CLAUDE=" + self.env["BRIDGE_CLAUDE"],
+               "FAKE_TTY_LOG=" + self.log, "BRIDGE_TMUX_PAUSE=0.3", "BRIDGE_TMUX_BUSY_S=0", "BRIDGE_TMUX_FILE_S=0"]
+        command = " ".join(["env", "-i"] + [shlex.quote(e) for e in env] + ['TMUX="$TMUX"', 'TMUX_PANE="$TMUX_PANE"', shlex.quote(sys.executable),
+                                                                        "-I", shlex.quote(os.path.join(SKILL, "worker.py"))]
+                           + [shlex.quote(x) for x in args] + ["--notes", shlex.quote(self.notes)])
+        with open(base + ".sh", "w") as f:
+            f.write(f"echo {shlex.quote(stdin)} | {command} > {base}.out 2>&1\ntouch {base}.done\n")
+        self.mtmux("send-keys", "-t", "%0", f"sh {base}.sh", "Enter")
+        self.until(lambda: os.path.exists(base + ".done"), "the master's command " + " ".join(args), 60)
+        with open(base + ".out") as f:
+            return f.read()
+
+    def start_worker(self, name, viewer="split"):
+        return self.in_master("start", "--name", name, "--cwd", self.repo, "--brief", "-", "--viewer", viewer)
+
+    def panes(self):
+        text = self.mtmux("list-panes", "-a", "-F", "#{pane_id} #{window_id} #{pane_left} #{pane_width} #{pane_top} #{pane_height} #{pane_active} #{@worker}")
+        return {l.split()[0]: [int(x) if x.isdigit() else x for x in l.split()[1:]] for l in text.splitlines() if l}
+
+    def test_the_master_pane_keeps_its_width_while_four_workers_stack_in_a_right_column(self):
+        self.open_master(200)
+        for i in range(1, 5):
+            self.assertIn("STARTED", self.start_worker(f"w{i}"))
+            geometry = self.panes()
+            print(f"after {i} worker(s): " + "; ".join(f"{k} win={v[0]} left={v[1]} w={v[2]} top={v[3]} h={v[4]}" for k, v in geometry.items()))
+            self.assertEqual(geometry["%0"][:5], ["@0", 0, 99, 0, 50])  # the master: never narrower than half, full height
+            self.assertEqual(geometry["%0"][5], 1)  # and it keeps the focus
+            column = [geometry[f"%{n}"] for n in range(1, i + 1)]
+            self.assertEqual({(c[0], c[1], c[2]) for c in column}, {("@0", 100, 100)})
+            heights = [c[4] for c in column]
+            self.assertEqual(sum(heights) + i - 1, 50, heights)
+            self.assertLessEqual(max(heights) - min(heights), 1, heights)
+        self.assertIn("STARTED", self.start_worker("w5"))
+        self.assertNotEqual(self.panes()["%5"][0], "@0")  # the fifth: a tmux window of its own
+        self.assertIn("--server", self.mtmux("show-hooks", "-p", "-t", "%1", "pane-died"))
+        self.assertEqual(subprocess.run([TMUX, "-L", self.socket, "list-sessions"], capture_output=True).returncode, 1)  # no bridge server
+        # a worker of the master's server, reached from outside tmux (meta.json names the server)
+        self.assertEqual(lines(self.worker("status"), "CLI_WORKER")[0][2:5], ["alive", "tmux", "%1"])
+        self.worker("send", "--name", "w1", "--text", "/exit", "--raw")
+        self.until(lambda: self.inbox(self.fid), "the pane-died hook's stop", 20)
+        self.assertEqual(self.inbox(self.fid)[0]["text"], "[pane ended, exit status 0]")
+
+    def test_a_window_under_120_columns_gets_a_tmux_window_not_a_column(self):
+        self.open_master(100)
+        self.assertIn("STARTED", self.start_worker("w1"))
+        geometry = self.panes()
+        print("narrow: " + "; ".join(f"{k} win={v[0]} left={v[1]} w={v[2]}" for k, v in geometry.items()))
+        self.assertEqual(geometry["%0"][:3], ["@0", 0, 100])  # the master pane was not split
+        self.assertNotEqual(geometry["%1"][0], "@0")
+
+    def test_viewer_detach_gives_the_master_the_full_width_and_viewer_brings_the_column_back(self):
+        self.open_master(200)
+        self.start_worker("w1")
+        self.start_worker("w2")
+        self.assertIn("VIEWER_DETACHED", self.in_master("viewer", "--detach"))
+        geometry = self.panes()
+        self.assertEqual(geometry["%0"][:4], ["@0", 0, 200, 0])
+        self.assertTrue(geometry["%1"][0] != "@0" and geometry["%2"][0] != "@0")
+        self.assertEqual([l[2] for l in map(lambda l: l.split(), self.worker("status").splitlines()) if l[0] == "CLI_WORKER"], ["alive", "alive"])
+        self.assertIn("joined=2", self.in_master("viewer"))
+        geometry = self.panes()
+        self.assertEqual((geometry["%0"][:3], geometry["%1"][:3], geometry["%2"][:3]), (["@0", 0, 99], ["@0", 100, 100], ["@0", 100, 100]))
+        for pane in ("%1", "%2"):  # the user closes the column: the master is full width again, the next worker re-splits
+            self.mtmux("kill-pane", "-t", pane)
+        self.assertEqual(self.panes()["%0"][:4], ["@0", 0, 200, 0])
+        self.start_worker("w3")
+        self.assertEqual(self.panes()["%3"][:3], ["@0", 100, 100])
+
+    def test_a_zoomed_master_stays_zoomed_when_a_worker_starts(self):
+        self.open_master(200)
+        self.start_worker("w1")
+        self.mtmux("resize-pane", "-Z", "-t", "%0")
+        self.start_worker("w2")
+        self.assertEqual(self.mtmux("display-message", "-p", "-t", "%0", "#{window_zoomed_flag}").strip(), "1")
+        self.assertEqual(self.mtmux("list-panes", "-t", "@0", "-F", "#{pane_id}").split(), ["%0", "%1", "%2"])
+
+
 if __name__ == "__main__":
     unittest.main()
