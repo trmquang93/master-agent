@@ -19,7 +19,7 @@ flowchart LR
 ## Why
 
 - **Plan before build:** every new task starts with a planning session; implementation starts only after you confirm.
-- **Nothing gets missed:** a 10-minute sweep and a Stop-hook inbox, both run by one background script that stays silent until something changes, catch bot reviews, red CI, conflicts and finished workers.
+- **Nothing gets missed:** a 10-minute sweep, a 1-minute PR check and a Stop-hook inbox, all run by one background script that stays silent until something changes, catch bot reviews, red CI, conflicts, merges and finished workers.
 - **Several masters, one memory:** each conversation holds its own focus; decisions and rules are shared through one notes folder.
 - **Safe by default:** no commits, pushes or merges unless you ask; secrets are never read or forwarded; a PR opens only after the change was verified by running it.
 
@@ -66,7 +66,7 @@ Plus the inbox Stop hook, so a worker's turn end reaches its master (add once to
 | PreToolUse Edit/Write/NotebookEdit/Bash | denies project edits, git writes (commit, push, merge, rebase, `reset --hard`, ...) and build/test commands run as a command, also behind `timeout`, `bash -c`, a full path or git's global options (not words inside a heredoc, quote or comment; `guard_bash` in `config.json` replaces the build list, an invalid one falls back to the default and `doctor` flags it). Best effort: a redirect, `tee` or `sed -i` into a project file is not caught. The master's own subagents (`agent_id` in the hook input) pass |
 | PostToolUse start/list/get/archive_session | owns started workers (a brief with a `Plan output:` line marks a planning session: `PLAN_OPEN`; no path yet shows `<not reported>`), caches the session list, prunes archived workers, records branch/worktree/PR, prints `READ` lines |
 | PostToolUse SendMessage/send_message | a message to a planning session (the user's answers) sets its plan to `revising`: `plan.py approve` waits until the plan file is newer, or for a Docs link a `--rev` newer than the one seen at attach (`--as-is "<why>"` when the answers did not change it) |
-| Stop (`asyncRewake`) | background waiter: drains the inbox, runs the sweep every 10 min, wakes the idle master with what to act on |
+| Stop (`asyncRewake`) | background waiter: drains the inbox, runs the PR check (`sweep.py --fast`) every minute (`BRIDGE_PR_POLL_EVERY`, 0 = off) and the sweep every 10 min (`BRIDGE_SWEEP_EVERY`, 0 = off), wakes the idle master with what to act on. It is a background process, not a gate: the PR check's one `gh pr list` per GitHub repo (8 s cap) is its only network use besides the sweep's |
 
 **Isolation.** The hooks run for every session, but act only for a session listed in `~/.claude/session-bridge/masters.json` that still holds its focus (`bridge.py start` adds it, `bridge.py stop` removes it). Every other session: exit 0, no output, no file read beyond that index (~25 ms). Off switches: `BRIDGE_HOOKS=off`, or the file `~/.claude/session-bridge/hooks-off`. Guards deny by default; `BRIDGE_GUARDS=warn` or the file `~/.claude/session-bridge/guards-warn` turns them into warnings.
 
@@ -144,6 +144,10 @@ It reads and types into iTerm sessions only: it never splits, closes or restarts
 ### GitLab and other repos
 
 The sweep watches the PRs of the notes repo and of every repo the focus's workers work in (found from each worker's worktree and remembered in the worker's record, so a removed worktree still places it; `focus.py own --worker <sid> --repo <abs path>` for a worker without one). A folder with no git, no remote, or a remote that is not on a known host is skipped without a word (a GitHub Enterprise or other host the sweep does not recognize stays skipped: only GitHub hosts known to `gh` and GitLab hosts, below, are read). A worker whose worktree is gone and sits in no git repo is never guessed to be the notes repo's: one `NEEDS_USER` line asks for `focus.py own --worker <sid> --repo <abs path>`. Lines of another repo end their first detail line with `repo=<folder>`; the CD (`cd_host`) and its alerts stay with the notes repo.
+
+**PR check between sweeps.** Every `BRIDGE_PR_POLL_EVERY` seconds (default 60, 0 = off) the waiter (or `bridge-inbox.py watch`) runs `sweep.py --fast`: one `gh pr list --state all --limit 30` per GitHub repo (8 s cap, `BRIDGE_PR_CALL_S`; no ssh, no `git fetch`, no CD status, no GitLab) and prints `ROUTE` (bot "Not ready" or "Undecided"), `CONFLICT`, `CI_RED` (a failed check on the current head, once per head) and `MERGED` in the sweep's own format, from the same functions and state, so the 10-minute sweep never repeats a line and still does the rest (`DEPLOYED`, `ARCHIVE_READY`, CD, items). It is silent before the first full sweep and on any gh failure; the third failing poll in a row prints one `CD_ALERT fast-poll` line. The poll clock is a file (`state/last-pr-poll`), so a new waiter at every turn end does not restart it.
+
+**Who owns a PR.** By PR number, branch or worktree in a worker's record; else the live CLI worker (tmux or native) whose pane runs in the PR's worktree (`#{pane_current_path}`: a CLI worker makes its worktree after it starts), which is then written to its record. A CLI worker with a name prints as `worker=<name>` (what `worker.py send --name` takes), any other as `worker=<id>`, `-` for nobody.
 
 A repo whose `origin` host contains `gitlab`, or is listed in `gitlab_hosts` (self-hosted), is read as GitLab merge requests (same tags: `ROUTE`, `CONFLICT`, `MERGED`, ...; detail lines carry `provider=gitlab`; no review bot is read there; `ci=` shows the head pipeline only when glab or the API returns one). Set up one of:
 

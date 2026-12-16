@@ -29,7 +29,12 @@ if data.get("raw"):
 if data.get("no_git"):
     sys.exit("failed to run git: fatal: not a git repository (or any of the parent directories): .git")
 if args[:2] == ["pr", "list"]:
-    print(json.dumps(data.get(args[args.index("--state") + 1], [])))
+    state = args[args.index("--state") + 1]
+    if state == "all":  # the PR lane: open and merged together, each with its state
+        print(json.dumps([dict(p, state="OPEN") for p in data.get("open", [])]
+                         + [dict(p, state="MERGED") for p in data.get("merged", [])]))
+    else:
+        print(json.dumps(data.get(state, [])))
 elif args[:2] == ["pr", "view"]:
     print(json.dumps({"files": [{"path": p} for p in data.get("files", {}).get(args[2], [])]}))
 else:

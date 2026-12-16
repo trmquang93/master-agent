@@ -97,7 +97,7 @@ def expand(fmt, pane=None, client=None, state=None):
             win = (state or {}).get("windows", {}).get(pane["window"], {})
             table = {"pane_height": str(pane.get("height", 0)), "window_height": str(win.get("height", 0)),
                      "pane_active": "1" if win.get("active") == pane["id"] else "0", "pane_id": pane["id"], "session_name": pane["session"], "window_id": pane["window"],
-                     "pane_dead": "1" if pane["dead"] else "0", "pane_dead_status": str(pane["dead_status"]) if pane["dead"] else "",
+                     "pane_dead": "1" if pane["dead"] else "0", "pane_current_path": pane["cwd"], "pane_dead_status": str(pane["dead_status"]) if pane["dead"] else "",
                      "pane_title": pane["title"], "pane_top": str(pane["top"]), "pane_left": str(pane["left"]),
                      "pane_width": str(pane["width"]), "pane_tty": pane["tty"], "session_id": session_id(pane["session"]),
                      "window_width": str(win.get("width", 0)), "window_zoomed_flag": "1" if win.get("zoomed") else "0"}

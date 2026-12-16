@@ -39,6 +39,8 @@ class ProjectCase(unittest.TestCase):
             "BRIDGE_OSASCRIPT": "/nonexistent/osascript",
             # nor the real claude (`claude agents` in a CLI host): a test that wants one names a fake
             "BRIDGE_CLAUDE": "/nonexistent/claude",
+            # the PR lane (gh every minute) runs only in the tests that ask for it
+            "BRIDGE_PR_POLL_EVERY": "0",
         }
         if me:
             env["CLAUDE_CODE_HOST_SESSION_ID"] = me
