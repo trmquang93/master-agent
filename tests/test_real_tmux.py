@@ -158,25 +158,118 @@ class PlacementTest(RealCase):
     """Regression: a new pane without `-d` became the active pane of the window the user reads, and a new window
     the current one (checked without a client: the active pane and window are the session's own state)."""
 
-    def test_five_workers_leave_the_first_pane_and_window_active_and_share_one_even_grid(self):
+    def test_five_workers_leave_the_first_pane_and_window_active_and_share_one_even_grid_with_the_status_board(self):
         for i in range(5):
             self.worker("start", "--name", f"w{i}", "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="hi")
         tmux = lambda *a: subprocess.run([TMUX, "-L", self.socket, *a], capture_output=True, text=True).stdout.split("\n")
         self.assertEqual([l for l in tmux("list-windows", "-t", "=bridge-" + self.fid, "-F", "#{window_id} #{window_active}")
                           if l.endswith(" 1")], ["@0 1"])
         self.assertEqual(tmux("list-windows", "-t", "=bridge-" + self.fid, "-F", "#{window_id}")[:-1], ["@0"])  # one window: all five visible
-        panes = [l.split() for l in tmux("list-panes", "-t", "@0", "-F", "#{pane_id} #{pane_active} #{pane_left} #{pane_width} #{pane_height}") if l]
+        panes = [l.split("|") for l in tmux("list-panes", "-t", "@0", "-F", "#{pane_id}|#{pane_active}|#{pane_left}|#{pane_width}|#{pane_height}|#{@bridge_board}") if l]
         self.assertEqual([p[0] for p in panes if p[1] == "1"], ["%0"])
-        self.assertEqual(len(panes), 5)
+        self.assertEqual(len(panes), 6)  # five workers and the board in the sixth cell
         columns = {}
         for p in panes:
             columns.setdefault(int(p[2]), []).append(p)
-        self.assertEqual(sorted(len(c) for c in columns.values()), [2, 3])  # a near-square grid: 3 + 2
+        self.assertEqual(sorted(len(c) for c in columns.values()), [2, 2, 2])  # 200x50: three columns of 66, the board in the sixth cell
+        self.assertEqual(sorted(sum(not p[5] for p in c) for c in columns.values()), [1, 2, 2])
         widths = [int(c[0][3]) for c in columns.values()]
         self.assertLessEqual(max(widths) - min(widths), 1, widths)
         for column in columns.values():
             heights = [int(p[4]) for p in column]
-            self.assertEqual((sum(heights) + len(column) - 1, max(heights) - min(heights) <= 1), (50, True), heights)
+            self.assertEqual(sum(heights) + len(column) - 1, 50, heights)
+        sizes = {(int(p[3]), int(p[4])) for p in panes if not p[5]}
+        self.assertLessEqual(max(h for w, h in sizes) - min(h for w, h in sizes), 1, sizes)  # every worker pane the same size
+
+
+class GridAspectTest(RealCase):
+    """The grid on a real server in the size of the owner's viewer (193x104): the pane sizes for 1 to 9 workers, and
+    the status board (a real board.py in a real pane) in the empty cells."""
+    SHAPES = {1: [1], 2: [2], 3: [2, 1], 4: [2, 2], 5: [3, 2], 6: [3, 3], 7: [4, 3], 8: [4, 4], 9: [3, 3, 3]}
+
+    def tmux(self, *args):
+        return subprocess.run([TMUX, "-L", self.socket, *args], capture_output=True, text=True).stdout
+
+    def panes(self):
+        rows = [l.split("|") for l in self.tmux("list-panes", "-t", "@0", "-F",
+                "#{pane_id}|#{pane_left}|#{pane_top}|#{pane_width}|#{pane_height}|#{@bridge_board}|#{@worker}|#{pane_input_off}").splitlines()]
+        return [dict(zip(("id", "left", "top", "w", "h", "board", "worker", "input_off"), r)) for r in rows]
+
+    def test_pane_sizes_for_one_to_nine_workers_on_a_193_by_104_window_and_the_board_in_the_empty_cell(self):
+        for n in range(1, 10):
+            self.worker("start", "--name", f"w{n}", "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="hi")
+            if n == 1:
+                self.tmux("resize-window", "-t", "@0", "-x", "193", "-y", "104")  # the owner's viewer (nobody is attached here)
+                self.assertEqual(self.tmux("display-message", "-p", "-t", "@0", "#{window_width}x#{window_height}").strip(), "193x104")
+                continue
+            panes = self.panes()
+            workers = [p for p in panes if p["worker"]]
+            boards = [p for p in panes if p["board"]]
+            columns = {}
+            for p in workers:
+                columns.setdefault(int(p["left"]), []).append(p)
+            shape = [len(c) for _, c in sorted(columns.items())]
+            sizes = sorted({(int(p["w"]), int(p["h"])) for p in workers})
+            print(f"{n} workers: columns {shape}, pane sizes {sizes}" + (f", board {boards[0]['w']}x{boards[0]['h']}" if boards else ""))
+            self.assertEqual(shape, self.SHAPES[n])
+            self.assertEqual(len(boards), int(shape[-1] < max(shape)))
+            self.assertLessEqual(max(h for w, h in sizes) - min(h for w, h in sizes), 1, sizes)
+            self.assertLessEqual(max(w for w, h in sizes) - min(w for w, h in sizes), 1, sizes)
+            self.assertTrue(all(1.4 <= w / h <= 4 for w, h in sizes), sizes)  # no wide strips
+            for column in columns.values():
+                self.assertEqual(sum(int(p["h"]) for p in column) + len(column) - 1 + sum(int(b["h"]) + 1 for b in boards if b["left"] == column[0]["left"]), 104)
+            if boards:
+                self.assertEqual(boards[0]["input_off"], "1")
+                shows = lambda: all(f"w{i}" in self.tmux("capture-pane", "-p", "-t", boards[0]["id"]) for i in range(1, n + 1))
+                self.until(shows, f"the board to list the {n} workers (it draws again when the layout resizes it)", 6)  # well under its 5 s refresh
+                text = self.tmux("capture-pane", "-p", "-t", boards[0]["id"])
+                self.assertIn("OPEN ITEMS", text)
+                if n == 5:
+                    print("the board's pane at 5 workers:\n" + text.rstrip())
+        self.worker("stop", "--name", "w9")
+        self.worker("stop", "--name", "w8")
+        self.worker("stop", "--name", "w7")  # 6 workers fill 3x2: the board closes
+        panes = self.panes()
+        self.assertEqual([p for p in panes if p["board"]], [])
+        self.assertEqual(len(panes), 6)
+        self.assertEqual(sorted(int(p["left"]) for p in panes), [0, 0, 0, 97, 97, 97])  # two columns of 3, 96 wide
+        print("6 workers again: " + ", ".join(f"{p['w']}x{p['h']}" for p in panes))
+        self.worker("stop", "--name", "w6")  # 5: the board is back
+        for p in self.panes():
+            if p["worker"]:
+                self.tmux("kill-pane", "-t", p["id"])  # closed by hand: no layout step runs
+        self.until(lambda: not self.panes(), "the board ends by itself once no worker pane is left", 12)
+
+
+    def start(self, n):
+        self.worker("start", "--name", f"w{n}", "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="hi")
+
+    def test_a_resized_window_keeps_the_grid_ours_a_dragged_border_with_the_board_in_it_is_kept_until_rebalance(self):
+        for n in (1, 2, 3):
+            self.start(n)
+        self.tmux("resize-window", "-t", "@0", "-x", "193", "-y", "104")
+        self.start(4)  # (a resize of the window rounds each pane on its own: not a drag)
+        self.start(5)
+        panes = self.panes()
+        self.assertEqual(len([p for p in panes if p["board"]]), 1)
+        self.assertEqual(len({(p["w"], p["h"]) for p in panes if p["worker"]}), 1, panes)
+        self.tmux("resize-window", "-t", "@0", "-x", "160", "-y", "90")  # the user's window changed size
+        self.start(6)
+        panes = self.panes()
+        self.assertEqual([p for p in panes if p["board"]], [])
+        self.assertEqual(len(panes), 6)
+        self.assertLessEqual(max(int(p["w"]) for p in panes) - min(int(p["w"]) for p in panes), 1, panes)  # 2 columns of 3, the same size again
+        self.assertLessEqual(max(int(p["h"]) for p in panes) - min(int(p["h"]) for p in panes), 1, panes)
+        self.start(7)
+        first = next(p for p in self.panes() if p["worker"] == "w1")
+        self.tmux("resize-pane", "-t", first["id"], "-y", "10")  # a dragged border
+        out = self.worker("start", "--name", "w8", "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="hi")
+        self.assertIn("manual layout", out)
+        self.assertEqual(next(p for p in self.panes() if p["worker"] == "w1")["h"], "10")
+        self.worker("viewer", "--viewer", "none", "--rebalance")
+        sizes = {(p["w"], p["h"]) for p in self.panes() if p["worker"]}
+        self.assertLessEqual(max(int(h) for w, h in sizes) - min(int(h) for w, h in sizes), 1, sizes)  # 8 workers fill 2x4: the same size again
+        self.assertEqual([p for p in self.panes() if p["board"]], [])
 
 
 class ServerConfigTest(RealCase):
@@ -298,6 +391,7 @@ class MasterTest(RealCase):
     def assert_even(self, geometry, window="@0", master="%0"):
         """Every worker pane is in `window`; the panes of a column are the same height, the columns the same width."""
         workers = {k: v for k, v in geometry.items() if len(v) > 6 and k != master}
+        boards = [v for k, v in geometry.items() if len(v) == 6 and k != master]  # no @worker: the status board
         self.assertEqual({v[0] for v in workers.values()}, {window})
         columns = {}
         for k, v in workers.items():
@@ -306,14 +400,15 @@ class MasterTest(RealCase):
         self.assertLessEqual(max(widths) - min(widths), 1, widths)
         for column in columns.values():
             heights = [v[4] for v in column]
-            self.assertEqual({v[2] for v in column}, {column[0][2]})
-            self.assertEqual(sum(heights) + len(heights) - 1, 50, heights)
+            below = [b for b in boards if b[1] == column[0][1]]
+            self.assertEqual({v[2] for v in column + below}, {column[0][2]})
+            self.assertEqual(sum(heights) + len(heights) - 1 + sum(b[4] + 1 for b in below), 50, heights)
             self.assertLessEqual(max(heights) - min(heights), 1, heights)
         return sorted(len(c) for c in columns.values())
 
     def test_the_master_pane_keeps_its_width_while_one_to_eight_workers_share_an_even_grid_in_its_window(self):
         self.open_master(200)
-        shapes = {1: [1], 2: [2], 3: [3], 4: [4], 5: [5], 6: [3, 3], 7: [3, 4], 8: [4, 4]}
+        shapes = {1: [1], 2: [2], 3: [3], 4: [4], 5: [5], 6: [3, 3], 7: [3, 4], 8: [4, 4]}  # 100 columns right of the master
         for i in range(1, 9):
             out = self.start_worker(f"w{i}")
             self.assertIn("STARTED", out)
@@ -325,11 +420,11 @@ class MasterTest(RealCase):
         self.assertEqual(len(self.mtmux("list-windows", "-F", "#{window_id}").split()), 1)  # one window: all eight visible
         self.assertIn("--server", self.mtmux("show-hooks", "-p", "-t", "%1", "pane-died"))
         self.assertEqual(subprocess.run([TMUX, "-L", self.socket, "list-sessions"], capture_output=True).returncode, 1)  # no bridge server
-        for name in ("w3", "w6"):  # a worker ends: the rest grows to the same size again (reached from outside tmux)
+        for left, name in ((7, "w3"), (6, "w6")):  # a worker ends: the rest grows to the same size again (reached from outside tmux)
             self.assertIn("WORKER_STOPPED", self.worker("stop", "--name", name))
             geometry = self.grid_table(f"after stop {name}")
             self.assertEqual(geometry["%0"][:5], ["@0", 0, 99, 0, 50])
-            self.assertEqual(sum(self.assert_even(geometry)), len(geometry) - 1)
+            self.assertEqual(sum(self.assert_even(geometry)), left)
         self.assertEqual(self.assert_even(self.panes()), [3, 3])
         # a worker of the master's server, reached from outside tmux (meta.json names the server)
         self.assertEqual(lines(self.worker("status", "--name", "w1"), "CLI_WORKER")[0][2:5], ["alive", "tmux", "%1"])

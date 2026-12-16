@@ -172,9 +172,9 @@ class ModeTest(NativeCase):
         for i, mode in enumerate(MODES):
             with self.subTest(mode=mode):
                 self.master(mode)
-                self.rows(*[self.pane_row(f"%{n}", pid=5000 + n) for n in range(len(MODES))])
+                self.rows(*[self.pane_row(f"%{n}", pid=5000 + n) for n in range(2 * len(MODES))])  # the status board takes pane ids too
                 out = self.native(f"w{i}", "--permission-mode", mode)
-                fields = self.assert_target(out, pid=5000 + i, name=f"w{i}")
+                fields = self.assert_target(out, pid=5000 + int(self.meta(f"w{i}")["pane"][1:]), name=f"w{i}")
                 cls = "bypass" if mode == "bypassPermissions" else "prompting"
                 self.assertEqual(fields["class"], f"{cls}/{cls}")
                 self.assertEqual(lines(out, "NEEDS_USER"), [])
