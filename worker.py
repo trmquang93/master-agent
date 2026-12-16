@@ -104,24 +104,30 @@ Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, run, ask, se
                                    --keep leaves it there; `resume` takes it back). The transcript stays: `resume`
                                    continues it. WORKER_STOPPED. An ended worker idle for 7 days is retired anyway
                                    (sweep.py, focus.py join, focus.py prune)
-  viewer [--viewer split|cc|plain|none] [--detach]
+  viewer [--viewer split|cc|plain|none] [--detach] [--rebalance]
+                                   Every worker is always shown, all panes the same size: `VIEW <n> workers <cols>x<rows>`
+                                   (start, resume, stop and viewer print it). One window holds them all: columns
+                                   = ceil(workers / panes that fit at 8 rows), re-evened after every start, resume,
+                                   stop and join-back (a worker of an older second window is pulled in). A border
+                                   the user dragged (or a zoom) is left alone, `VIEW ... manual layout`: --rebalance
+                                   lays the grid out once (even when dragged), and every later change evens it again.
                                    Master inside tmux ($TMUX, $TMUX_PANE, the pane's tty is the master's: tmux >= 3.3;
                                    BRIDGE_TMUX_MASTER=0 off): the workers are panes of the master's OWN tmux server
                                    (no bridge server, no iTerm): the first is split to the RIGHT of the master pane,
-                                   the next stacked under it, 4 per column, the master pane keeps its width and focus.
-                                   A full column, a window under 120 columns (BRIDGE_TMUX_MIN_COLS) or --viewer
-                                   plain|none: a tmux window of its own (C-b n); cc is a NOTICE and acts as split.
-                                   --detach: VIEWER_DETACHED, every column pane is broken into its own window (the
+                                   the next join it as a grid, the master pane keeps its width and focus.
+                                   A window under 120 columns (BRIDGE_TMUX_MIN_COLS) or --viewer plain|none: a tmux
+                                   window of its own (C-b n); cc is a NOTICE and acts as split.
+                                   --detach: VIEWER_DETACHED, every grid pane is broken into its own window (the
                                    workers keep running, the master is full width: a phone); no --detach: join them
-                                   back (VIEWER_OPENED ... joined=N, VIEWER_ATTACHED when the column is there).
+                                   back (VIEWER_OPENED ... joined=N, VIEWER_ATTACHED when the grid is there).
                                    meta.json then holds `server` (socket path) and `master_pane`. $TMUX unusable: a
                                    NOTICE with the reason, then the following (legacy, master not in tmux).
                                    tmux: show the focus's session, once (VIEWER_OPENED / VIEWER_ATTACHED /
                                    VIEWER_FAILED, + the manual command). split (default): a split on the RIGHT of
                                    the master's own iTerm pane (same tab) running a plain `tmux attach`: the tab is
-                                   two columns, the master and the workers stacked in one tmux window (4 live panes
-                                   per window, each at least 8 rows high, else a new window in the same client:
-                                   C-b n / p). Only when the master is really in that pane (TERM_PROGRAM=iTerm.app,
+                                   two columns, the master and the workers' grid in one tmux window (all
+                                   live and ended panes, a column added when the panes would get under 8 rows).
+                                   Only when the master is really in that pane (TERM_PROGRAM=iTerm.app,
                                    not in tmux, ITERM_SESSION_ID's iTerm session on the master's own tty): else
                                    NOTICE, then the `cc` window. The master keeps the keyboard. cc: a new iTerm
                                    window with native splits (tmux -CC); plain: a new window, normal attach. Only
@@ -463,7 +469,8 @@ def cmd_resume(a, notes):
 
 def cmd_viewer(a, notes):
     tmuxb.need_tmux()
-    tmuxb.viewer(session_name(notes), a.viewer, a.detach, notes)
+    tmuxb.viewer(session_name(notes), a.viewer, a.detach, notes, a.rebalance)
+    tmuxb.say_view()
 
 
 def main(argv):
@@ -536,6 +543,7 @@ def main(argv):
     viewer = command("viewer", cmd_viewer, needs_name=False)
     viewer.add_argument("--viewer", choices=("split", "cc", "plain", "none"), default="split")
     viewer.add_argument("--detach", action="store_true")
+    viewer.add_argument("--rebalance", action="store_true")
     died = sub.add_parser("_died")  # the pane-died hook of the tmux server; prints nothing
     died.add_argument("--pane")
     died.add_argument("--server")  # the master's own tmux socket (absent: the bridge server)
