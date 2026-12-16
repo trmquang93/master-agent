@@ -1712,6 +1712,31 @@ class BoardTest(TmuxCase):
         self.worker("viewer", env=menv)
         self.assert_grid([2, 2, 1])
 
+    def test_workers_closed_by_hand_leave_no_board_to_halve_the_master_with(self):
+        menv = {"TMUX": SOCK + ",4242,0", "TMUX_PANE": "%0", "BRIDGE_PS": FAKE_PS}
+        self.fake("new-session", "-d", "-s", "master", "-x", "400", "-y", "50", "sh")
+        start = lambda name: self.worker("start", "--name", name, "--cwd", self.repo, "--brief", "-", "--viewer", "split", stdin="hi", env=menv)
+        for name in ("w1", "w2", "w3"):
+            start(name)
+        self.assertEqual(len(self.boards()), 1)
+        for pane in [p["id"] for p in self.workers()]:
+            self.fake("kill-pane", "-t", pane)
+        start("w4")
+        self.assertEqual(self.boards(), [])
+        self.assertEqual(self.pane_named("%0")["width"], 199)  # as after the first split, not a quarter
+
+    def test_board_py_ends_once_its_window_has_no_worker_pane(self):
+        for n in range(3):
+            self.start(f"w{n}")
+        board_id = self.boards()[0]["id"]
+        sys.path.insert(0, SKILL)
+        import board
+        with mock.patch.dict(os.environ, self.env):
+            self.assertFalse(board.alone("", board_id))
+            for pane in [p["id"] for p in self.workers()]:
+                self.fake("kill-pane", "-t", pane)
+            self.assertTrue(board.alone("", board_id))
+
     def test_board_py_lists_the_workers_with_state_age_and_prs_and_counts_items_without_their_text(self):
         for name in ("alpha", "beta", "gamma"):
             self.start(name)

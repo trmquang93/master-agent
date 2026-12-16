@@ -717,6 +717,8 @@ def column_slot(master, allowed):
         return None
     cells = grid_cells(rows, master["pane"])
     if not cells:
+        for r in grid_boards(rows, master["pane"]):  # its workers were closed by hand: splitting beside it would halve the master
+            tmux("kill-pane", "-t", r["id"], check=False)
         return "h", [master["pane"]], zoomed
     first = [cells[-1]] if allowed else []
     return "v", [r["id"] for r in first + sorted((r for r in cells if r not in first), key=lambda r: -r["h"])], zoomed

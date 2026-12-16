@@ -7,7 +7,7 @@ Redraws every BRIDGE_BOARD_S seconds (5), and at once when its pane is resized: 
 `--session`; `--server` is that tmux's socket, empty = the bridge server) with their state (busy, idle, dialog = a
 trust dialog waits for the user, ended), the time since their transcript last moved, and their PRs from focus.json;
 then the number of open items of their focus. Plain text, no item text, no network, no input (the pane is
-`select-pane -d`, echo is off). `--once` prints one frame without screen codes.
+`select-pane -d`, echo is off). It ends when its window has no worker pane left. `--once` prints one frame without screen codes.
 """
 import argparse
 import collections
@@ -92,6 +92,17 @@ def draw(lines):
     sys.stdout.flush()
 
 
+def alone(server, pane):
+    """The board's window has no worker pane left (closed by hand: no layout step ran): the board ends, so it does
+    not keep a window, or half of the master's, to itself. An unreadable tmux is not "alone"."""
+    if not pane:
+        return False
+    wt.bind(server)
+    window = (wt.tmux("display-message", "-p", "-t", pane, "#{window_id}", check=False) or "").strip()
+    text = wt.tmux("list-panes", "-t", window, "-F", "#{@worker}", check=False) if window else None
+    return text is not None and not text.strip()
+
+
 def quiet():
     """No echo of what is typed into the pane (it is disabled for input too)."""
     try:
@@ -119,6 +130,8 @@ def main(argv):
     signal.signal(signal.SIGWINCH, lambda *_: resized.append(1))  # the layout step resizes the pane after it started: draw at once
     while True:
         del resized[:]
+        if alone(a.server, os.environ.get("TMUX_PANE", "")):
+            return 0
         size = shutil.get_terminal_size((80, 24))
         try:
             lines = frame(a.notes, a.server, a.master, a.session, size.columns, size.lines)

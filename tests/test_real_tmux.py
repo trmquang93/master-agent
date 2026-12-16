@@ -234,6 +234,11 @@ class GridAspectTest(RealCase):
         self.assertEqual(len(panes), 6)
         self.assertEqual(sorted(int(p["left"]) for p in panes), [0, 0, 0, 97, 97, 97])  # two columns of 3, 96 wide
         print("6 workers again: " + ", ".join(f"{p['w']}x{p['h']}" for p in panes))
+        self.worker("stop", "--name", "w6")  # 5: the board is back
+        for p in self.panes():
+            if p["worker"]:
+                self.tmux("kill-pane", "-t", p["id"])  # closed by hand: no layout step runs
+        self.until(lambda: not self.panes(), "the board ends by itself once no worker pane is left", 12)
 
 
     def start(self, n):
