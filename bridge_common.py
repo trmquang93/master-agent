@@ -282,9 +282,11 @@ def drop_master(host):
 
 # What the master does with each line the watch or the waiter prints (appended once per tag).
 DO = {
-    "ROUTE": "message the worker on the line (worker=<sid>) the finding with file:line; worker=-: find the "
-             "session by the worktree on the line, none: tell the user",
+    "ROUTE": "message the worker on the line (worker=<sid>; a CLI worker by its name: worker.py send --name <n>) the "
+             "finding with file:line; worker=-: find the session by the worktree on the line, none: tell the user",
     "CONFLICT": "message the owning worker: rebase and push",
+    "CI_RED": "message the owning worker (worker= as for ROUTE) the failed checks: read the log, fix and push; never "
+              "merge on red",
     "DIRTY": "message the owning session (match the worktree to its cwd)",
     "MERGE_DOCS": "merge it per the docs rule in notes.md",
     "MERGED": "one line to the user; run any step that waited on this merge",

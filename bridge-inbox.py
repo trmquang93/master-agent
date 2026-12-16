@@ -21,6 +21,10 @@ Commands (the focus is the one this session holds)
                               and the sweep: every BRIDGE_SWEEP_EVERY seconds (default 600, 0 = off)
                               it runs sweep.py itself and prints what the sweep printed, nothing when
                               there is no change, so a quiet project costs the master no turn.
+                              Between sweeps, every BRIDGE_PR_POLL_EVERY seconds (default 60, 0 = off) it runs
+                              `sweep.py --fast` (the PR lane: one gh call per GitHub root) and prints the same
+                              ROUTE, CONFLICT, CI_RED and MERGED lines for what changed, so a bot review or a merge
+                              does not wait for the next sweep. The Stop-hook waiter does the same (bridge-hook.py).
                               MEMORY from kind text | STOPPED|UNOWNED worktree session time text
                               | USER_MSG worker session time text (what the user typed in an owned
                               worker's own chat, 300 chars, secrets redacted; before its STOPPED)
@@ -58,6 +62,8 @@ except Exception:
 
 SWEEP_EVERY_S = 600
 SWEEP_TIMEOUT_S = 300
+PR_POLL_EVERY_S = 60   # the PR lane (sweep.py --fast): BRIDGE_PR_POLL_EVERY overrides, 0 = off
+PR_POLL_TIMEOUT_S = 40
 STAMP_EVERY_S = 30  # must stay well under common.WATCH_STALE_S, debounce included
 DEBOUNCE_MAX_S = 45
 POLL_S = 2
@@ -565,12 +571,36 @@ def run_sweep(notes):
     return lines, any("TAKEN_OVER" in l for l in lines)
 
 
+def pr_poll_every():
+    try:
+        return float(os.environ.get("BRIDGE_PR_POLL_EVERY", PR_POLL_EVERY_S))
+    except ValueError:
+        return PR_POLL_EVERY_S
+
+
+def run_pr_poll(notes):
+    """The PR lane: `sweep.py --fast` prints the new bot reviews, merges, red checks and conflicts of the PRs the focus
+    watches, from one gh call per GitHub root, and nothing when there is no change. Any failure is silent: the
+    full sweep reports on its own schedule. Its one network use is that gh call."""
+    script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "sweep.py")
+    try:
+        r = subprocess.run([sys.executable, "-I", script, "--notes", notes, "--fast"], capture_output=True,
+                           text=True, timeout=PR_POLL_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if r.returncode != 0:
+        return []
+    return [l for l in r.stdout.splitlines() if l.strip()]
+
+
 def cmd_watch(a, notes):
     me = common.identity()
     deadline = time.time() + a.max_minutes * 60 if a.max_minutes else None
     quiet_s = min(float(os.environ.get("BRIDGE_DEBOUNCE", "10")), DEBOUNCE_MAX_S)
     sweep_s = float(os.environ.get("BRIDGE_SWEEP_EVERY", SWEEP_EVERY_S))
     next_sweep = time.time() + sweep_s  # the master runs the first sweep by hand
+    poll_s = pr_poll_every()
+    next_poll = time.time() + poll_s
     stamped, fid = 0.0, None
     while True:
         if time.time() - stamped >= STAMP_EVERY_S - POLL_S:
@@ -583,6 +613,10 @@ def cmd_watch(a, notes):
             out("REARM", f"the watch ends before its host's time limit: run `python3 -I {__file__} watch "
                          f"--notes {notes} --max-minutes {a.max_minutes:g}` again in the background")
             return
+        if poll_s > 0 and time.time() >= next_poll:  # before the full sweep: what it finds is not left waiting for it
+            for line in common.with_do(run_pr_poll(notes)):
+                print(line, flush=True)
+            next_poll = time.time() + poll_s
         if sweep_s > 0 and time.time() >= next_sweep:
             lines, taken_over = run_sweep(notes)
             for line in common.with_do(lines):

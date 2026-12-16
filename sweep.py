@@ -8,8 +8,9 @@ the duty focus (the longest-attached live one). Each event is reported once; `--
 
 Actions (one per line, tab separated: ACTION, subject, detail):
   ROUTE          pr      bot "Not ready" or "Undecided" on the current head: send the findings to the
-                         owning session (worker=<id>, `-` when no focus owns the PR)
+                         owning session (worker=<id or CLI worker name>, `-` when no focus owns the PR)
   CONFLICT       pr      merge conflict: tell the owning session
+  CI_RED         pr      a check of the PR's current head failed (once per head): tell the owning session
   OPEN           pr      open PR in a project without a review bot (info)
   WAIT_BOT       pr      ready, the bot has not reviewed the current head (info)
   DRAFT          pr      still a draft (info)
@@ -60,7 +61,7 @@ no change.
 The waiting lines (WAIT, RUNNING, HELD, AWAY), the CD status and the `--- focus <id> duty=yes|no` footer
 are printed only with `--verbose`: the master has nothing to do with them.
 
-Usage: sweep.py --notes N [--all] [--init] [--verbose]   (--init: treat merged PRs as already handled)
+Usage: sweep.py --notes N [--all] [--init] [--verbose] [--fast]   (--init: treat merged PRs as already handled)
 <notes>/config.json: repo (required); optional docs (docs repo), bot (review bot login),
 cd_host + cd_command (run over ssh, prints the CD status; both or none), deploy_prefixes
 (paths whose merge deploys), evidence_dir (default qa/evidence), gitlab_hosts (self-hosted GitLab host
@@ -91,6 +92,19 @@ never printed or stored. No review bot is read on GitLab.
 Detail lines of a GitLab repo carry `provider=gitlab`. PR numbers are kept per repo in the state
 files: bare for the notes repo (older state stays valid), `<root>#<number>` for the others.
 A repo that is not a git repository has no PR steps; every other check (docs PRs included) still runs.
+--fast is the PR lane: the Stop-hook waiter and `bridge-inbox.py watch` run it every BRIDGE_PR_POLL_EVERY seconds
+(default 60, 0 = off), between the full sweeps, so a bot review, a merge, a red check or a conflict is not left waiting
+for the 10-minute sweep. It makes ONE `gh pr list --state all --limit 30` per GitHub root (8 s cap, BRIDGE_PR_CALL_S;
+no ssh, no git fetch, no CD status, no docs repo, no GitLab; a merge adds one `gh pr view` for its files only when
+deploy_prefixes are set) and prints ROUTE, CONFLICT, CI_RED and MERGED lines in the full sweep's format, from the same
+functions and the same state files (routed, conflict, ci_red, merged), so a line is never printed twice and the full
+sweep still does everything else (DEPLOYED, ARCHIVE_READY, WAIT lines, CD, items). Silent without a first full sweep
+(no state yet), on any failure of a call; the 3rd failing poll of a root in a row prints one `CD_ALERT fast-poll`
+line, then nothing until it recovers.
+Owner of a PR: its number, branch or worktree in a worker record, else the live CLI worker (tmux or native) whose pane
+runs in the PR's worktree (`tmux display-message #{pane_current_path}`; a CLI worker makes its worktree after it starts,
+so no record has it). The worktree is then written to the worker's record. A CLI worker (`cli_<id>` with a name) prints
+as `worker=<name>` (what worker.py takes), any other as `worker=<id>`, `-` when nobody owns the PR.
 State: <notes>/focus/<id>/state/sweep-state.json, <notes>/state/duty-sweep-state.json.
 """
 import argparse
@@ -124,6 +138,12 @@ SWEEP_BUDGET_S = float(os.environ.get("BRIDGE_SWEEP_BUDGET", 150))  # the watch 
 ALERT_REPEAT_S = 24 * 3600   # the same error text of a root is alerted again after this
 ALERT_DROP_S = 3 * 24 * 3600  # a root failing this long gets one last notice, then drops out
 OPEN_PER_PAGE, OPEN_MAX_PAGES = 100, 5
+FAST_CALL_S = float(os.environ.get("BRIDGE_PR_CALL_S", 8))  # the PR lane: one gh call, cut off at once
+FAST_FIELDS = "number,title,isDraft,mergeable,headRefName,headRefOid,state,mergedAt,mergeCommit,reviews,statusCheckRollup"
+FAST_LIMIT = 30         # PRs one fast poll reads, open and merged together
+FAST_BUDGET_S = 30      # a fast poll starts no new root with less than the floor left of this
+FAST_FAILS = 3          # failing polls of a root in a row before the one CD_ALERT line
+RED_STATES = ("FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ERROR")  # a check run's conclusion, or a status context's state
 # Nothing in a sweep may wait for a person: git and its credential helpers get no prompt.
 NO_PROMPT = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never", "GIT_ASKPASS": "true"}
 
@@ -286,6 +306,8 @@ def load_state(path):
     # PR keys: "<number>" for the notes repo (as older versions wrote them), "<root>#<number>" for other repos
     state.setdefault("routed", {})      # pr -> review sha already routed
     state.setdefault("conflict", {})    # pr -> head sha already reported
+    state.setdefault("ci_red", {})      # pr -> head sha whose red check was already reported
+    state.setdefault("fast_fail", {})   # root -> failing PR-lane polls in a row
     state.setdefault("merged", {})      # pr -> {sha, deploy, deployed, closed}
     state.setdefault("docs", {})        # docs pr -> reported
     state.setdefault("cd_alert", "")
@@ -350,6 +372,23 @@ def bot_review(pr, bot):
     verdict = "NOT_READY" if ("Not ready" in body or "Undecided" in body) else "READY"
     text = body.split("<!--", 1)[0].strip()
     return verdict, sha, text
+
+
+def red_checks(pr):
+    """Names of the failed checks on the PR's head (GitHub's statusCheckRollup: check runs and status contexts)."""
+    found = []
+    for check in pr.get("statusCheckRollup") or []:
+        if isinstance(check, dict) and (check.get("conclusion") in RED_STATES or check.get("state") in RED_STATES):
+            found.append(str(check.get("name") or check.get("context") or "check"))
+    return found
+
+
+def who_of(worker):
+    """worker=... of a line: a CLI worker with a name by that name (worker.py takes it), any other by its id."""
+    if not worker:
+        return "worker=-"
+    named = worker.get("name") and worker["id"].startswith("cli_")
+    return f"worker={worker['name'] if named else worker['id']}"
 
 
 def cd_status(host, command):
@@ -435,6 +474,10 @@ class Sweep:
         self.failed, self.skipped = set(), []   # roots that failed this sweep; roots with no time left
         self.deadline = time.monotonic() + SWEEP_BUDGET_S
         self.floor = min(10.0, SWEEP_BUDGET_S / 4)  # less than this left: no new root
+        self.fast = bool(getattr(a, "fast", False))  # the PR lane: see the module docstring
+        self.learned_trees, self.pane_rows = {}, None  # worker id -> worktree seen from its pane; (cwd, focus, worker) of live CLI panes
+        if self.fast:
+            self.deadline = time.monotonic() + FAST_BUDGET_S
         self.mine_path = os.path.join(notes, "focus", fid, "state", "sweep-state.json")
         self.duty_path = os.path.join(notes, "state", "duty-sweep-state.json")
 
@@ -501,6 +544,75 @@ class Sweep:
             if changed:
                 focus.save(self.notes, record)
 
+    def owner(self, root, number, branch):
+        """(focus id, worker) of a PR: find_owner, else the live CLI worker whose pane runs in the PR's worktree."""
+        tree = root.trees.get(branch, "")
+        fid, worker = find_owner(self.records, root.path, number, branch, tree, root_of=self.worker_root)
+        if worker is None and tree and os.path.realpath(tree) != os.path.realpath(root.path):
+            fid, worker = self.pane_owner(tree)
+        return fid, worker
+
+    def pane_owner(self, tree):
+        """(focus id, worker) of the live CLI worker (tmux or native) whose pane runs in `tree` or below it, else
+        (None, None). A CLI worker makes its worktree after it starts, so no record names it; its pane's working
+        directory does. A worker of this focus keeps the worktree it was seen in (remember_trees)."""
+        if self.pane_rows is None:
+            self.pane_rows = self.worker_panes()
+        tree = os.path.realpath(tree)
+        for path, fid, worker in self.pane_rows:
+            if path == tree or path.startswith(tree + os.sep):
+                if fid == self.fid and not worker.get("worktree"):
+                    self.learned_trees[worker["id"]] = tree
+                return fid, worker
+        return None, None
+
+    def worker_panes(self):
+        """(real working directory of the pane, focus id, worker record) of each live CLI worker some focus owns.
+        One `tmux display-message` per worker, only when a PR has a worktree and no record owner."""
+        rows, folder = [], os.path.join(self.notes, "workers")
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            return rows
+        import worker_tmux as tmuxb
+        for name in names:
+            try:
+                meta = common.load_json(os.path.join(folder, name, "meta.json"), {})
+            except common.BridgeError:
+                continue
+            sid, pane = meta.get("session_id"), meta.get("pane")
+            if not sid or not pane or meta.get("stopped") or meta.get("backend") == "headless":
+                continue
+            found = next(((r["id"], w) for r in self.records.values() for w in r["workers"]
+                          if w["id"] in ("cli_" + sid, sid)), None)
+            if not found:
+                continue
+            tmuxb.bind(meta)
+            try:
+                raw = tmuxb.tmux("display-message", "-p", "-t", pane, "#{pane_dead}\t#{@worker}\t#{pane_current_path}",
+                                 check=False)
+            except common.BridgeError:
+                break  # no tmux here
+            parts = (raw or "").rstrip("\n").split("\t", 2)
+            if len(parts) == 3 and parts[0] == "0" and parts[1] == meta.get("name") and parts[2]:
+                rows.append((os.path.realpath(parts[2]), *found))
+        return rows
+
+    def remember_trees(self):
+        """Write the worktree a worker was seen in (by its pane) to its record, so find_owner matches it next time."""
+        if not self.learned_trees:
+            return
+        with common.locked(os.path.join(self.notes, "state", "focus.lock")):
+            record = focus.load_all(self.notes).get(self.fid)
+            changed = False
+            for worker in (record or {}).get("workers", []):
+                tree = self.learned_trees.get(worker["id"])
+                if tree and not worker.get("worktree"):
+                    worker["worktree"] = tree
+                    changed = True
+            if changed:
+                focus.save(self.notes, record)
+
     def roots(self):
         """The notes repo first, then the roots the last sweep had no time for, then every other repo this
         focus's workers (current or removed) work in."""
@@ -520,6 +632,8 @@ class Sweep:
 
     def unplaced(self, worker):
         """A worker whose worktree is gone and sits in no git repo: its PRs cannot be watched. Said once."""
+        if self.fast:
+            return  # the full sweep says it
         seen = self.mine["needs_user"]
         key = f"worker:{worker['id']}"
         if self.show_all or key not in seen:
@@ -579,8 +693,9 @@ class Sweep:
     def list_prs(self, root, state, fields):
         if root.provider == "github":
             args = ["pr", "list", "--state", state]
-            return gh_json(args + (["--limit", "20"] if state == "merged" else []) + ["--json", fields],
-                           root.path, self.call_s(root))
+            limit = {"merged": "20", "all": str(FAST_LIMIT)}.get(state)
+            return gh_json(args + (["--limit", limit] if limit else []) + ["--json", fields],
+                           root.path, FAST_CALL_S if state == "all" else self.call_s(root))
         if state == "merged":
             raw, _ = self.gitlab_get(root, ["mr", "list", "-F", "json", "--merged", "--per-page", "20"],
                                      "merge_requests?state=merged&order_by=updated_at&per_page=20")
@@ -726,6 +841,7 @@ class Sweep:
             if alert and (self.show_all or alert != self.unowned["cd_alert"]):
                 self.actions.append(("CD_ALERT", "cd", alert))
             self.unowned["cd_alert"] = alert
+        self.remember_trees()
         self.pending_starts()
         self.questions()
         self.native_workers()
@@ -744,6 +860,45 @@ class Sweep:
         if self.errors:  # a real failure (auth, network) of a repo with a remote: after the rest was reported
             raise RuntimeError(one_line("; ".join(self.errors)))
 
+    def run_fast(self):
+        """The PR lane: one `gh pr list` per GitHub root, the same lines the full sweep prints for what changed,
+        through the same functions and state. Nothing to compare with before the first full sweep: silent then."""
+        self.mine, fresh = load_state(self.mine_path)
+        if fresh:
+            return
+        self.unowned, self.unowned_fresh = load_state(self.duty_path) if self.duty else (None, False)
+        for root in self.roots():
+            if not root.notes and self.out_of_time():
+                break
+            self.setup(root)
+            if root.active and root.provider == "github":
+                root.trees = worktrees(root.path)  # local git only
+                self.fast_root(root)
+        self.remember_trees()
+        common.write_json(self.mine_path, self.mine)
+        if self.duty:
+            common.write_json(self.duty_path, self.unowned)
+        for action in self.actions:
+            print("\t".join(action))
+
+    def fast_root(self, root):
+        """Open and merged PRs of one root from ONE gh call. A failing call is silent: the 3rd in a row is one CD_ALERT
+        line, then nothing until a poll works again (the full sweep alerts on its own schedule)."""
+        fails = self.mine["fast_fail"]
+        try:
+            prs = self.list_prs(root, "all", FAST_FIELDS)
+            self.open_prs(root, [p for p in prs if p.get("state") == "OPEN"])
+            self.merged_prs(root, "", "", [p for p in prs if p.get("state") == "MERGED"], announce_only=True)
+        except NoRemote:
+            return
+        except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as e:
+            fails[root.path] = fails.get(root.path, 0) + 1
+            if fails[root.path] == FAST_FAILS:
+                self.actions.append(("CD_ALERT", "fast-poll", f"{root.path}: gh failed {FAST_FAILS} polls in a row: "
+                                     + one_line(scrub(e, *root.secrets))[:200]))
+            return
+        fails.pop(root.path, None)
+
     def cli_sessions(self):
         """The plain CLI has no List sessions: part 2's rows come from `claude agents` (quietly), into the cache."""
         if focus.is_cli_host():
@@ -757,23 +912,27 @@ class Sweep:
             self.skipped.append(root)
             self.problem(root.path, "skipped: the sweep ran out of time (an earlier repo was slow); it goes first next time")
 
-    def open_prs(self, root):
-        fields = "number,title,isDraft,mergeable,headRefName,headRefOid,reviews"
+    def open_prs(self, root, prs=None):
+        """ROUTE, CONFLICT, CI_RED and the info lines of the open PRs (`prs`: the fast lane already has them)."""
+        fields = "number,title,isDraft,mergeable,headRefName,headRefOid,reviews,statusCheckRollup"
         bot = self.bot if root.provider == "github" else None  # no review bot on GitLab
-        for pr in self.list_prs(root, "open", fields):
+        for pr in self.list_prs(root, "open", fields) if prs is None else prs:
             n, head, branch = str(pr["number"]), pr["headRefOid"], pr["headRefName"]
             key = root.key(n)
-            owner, worker = find_owner(self.records, root.path, pr["number"], branch,
-                                       root.trees.get(branch, ""), root_of=self.worker_root)
+            owner, worker = self.owner(root, pr["number"], branch)
             state = self.state_for(owner, root)
             if state is None:
                 continue
-            who = f"worker={worker['id'] if worker else '-'}"
+            who = who_of(worker)
             tree = root.trees.get(branch, "worktree unknown")
             label = f"#{n} {pr['title'][:70]}"
             if pr.get("mergeable") == "CONFLICTING" and (self.show_all or state["conflict"].get(key) != head):
                 self.actions.append(("CONFLICT", label, self.tag(root, f"{who} head {head[:8]} | {tree}")))
                 state["conflict"][key] = head
+            red = red_checks(pr)
+            if red and (self.show_all or state["ci_red"].get(key) != head):
+                self.actions.append(("CI_RED", label, self.tag(root, f"{who} head {head[:8]} | {tree}\n" + ", ".join(red))))
+                state["ci_red"][key] = head
             if pr["isDraft"]:
                 self.infos.append(("DRAFT", label, self.tag(root, tree)))
                 continue
@@ -807,15 +966,16 @@ class Sweep:
                                      "merges now, a guide for a code change merges after its code PR"))
                 state["docs"][n] = True
 
-    def merged_prs(self, root, staging, production):
-        merged = self.list_prs(root, "merged", "number,title,mergeCommit,headRefName")
+    def merged_prs(self, root, staging, production, prs=None, announce_only=False):
+        """MERGED for each newly merged PR, then (not with announce_only, the fast lane) DEPLOYED, EVIDENCE, DIRTY and
+        ARCHIVE_READY as the merge moves on. `prs`: the merged PRs, when the caller already has them."""
+        merged = self.list_prs(root, "merged", "number,title,mergeCommit,headRefName") if prs is None else prs
         for pr in merged:
             n, branch = str(pr["number"]), pr["headRefName"]
             key = root.key(n)
             sha = (pr.get("mergeCommit") or {}).get("oid", "")
             label = f"#{n} {pr['title'][:70]}"
-            owner, _ = find_owner(self.records, root.path, pr["number"], branch,
-                                  root.trees.get(branch, ""), root_of=self.worker_root)
+            owner, worker = self.owner(root, pr["number"], branch)
             if owner is None and root.notes and not self.mine["merged"].get(key, {"closed": True}).get("closed"):
                 owner = self.fid  # already following it, e.g. state moved over from a single bridge
             state = self.state_for(owner, root)
@@ -833,8 +993,9 @@ class Sweep:
                 entry = {"sha": sha, "deploy": deploy, "deployed": not deploy, "closed": False, "branch": branch}
                 state["merged"][key] = entry
                 self.actions.append(("MERGED", label, self.tag(root, f"{sha[:8]} | " + (
-                    "deploy expected (staging then production)" if deploy else "no deploy expected"))))
-            if entry.get("closed"):
+                    "deploy expected (staging then production)" if deploy else "no deploy expected") + (
+                    f" | {who_of(worker)}" if worker else ""))))
+            if announce_only or entry.get("closed"):
                 continue
             if entry["deploy"] and not entry["deployed"]:
                 if is_ancestor(root.path, entry["sha"], staging) and is_ancestor(root.path, entry["sha"], production):
@@ -1005,22 +1166,28 @@ def main(argv):
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--init", action="store_true")
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--fast", action="store_true", help="the PR lane: one gh call per root, no full sweep")
     a = parser.parse_args(argv)
     notes = common.notes_dir(a.notes)
     me = common.identity()
     with common.locked(os.path.join(notes, "state", "focus.lock")):
         records = focus.load_all(notes)
         mine = focus.my_focus(records, me)
-        focus.touch(mine, me)  # a sweep is a heartbeat
-        focus.retire_stale_cli(notes, mine)  # silent housekeeping: ended CLI workers idle for 7 days leave the focus
-        focus.save(notes, mine)
+        if not a.fast:  # the PR lane leaves the heartbeat and the housekeeping to the full sweep
+            focus.touch(mine, me)  # a sweep is a heartbeat
+            focus.retire_stale_cli(notes, mine)  # silent housekeeping: ended CLI workers idle for 7 days leave the focus
+            focus.save(notes, mine)
         # None: every live focus stopped watching, so whoever sweeps takes care of the rest.
         duty = focus.duty_focus(records) in (None, mine["id"])
     config = common.ensure_config(notes)
     # Two sessions may both believe they hold the duty while it changes hands.
     lock = common.locked(os.path.join(notes, "state", "duty-sweep.lock")) if duty else contextlib.nullcontext()
     with lock:
-        Sweep(a, notes, config, records, mine["id"], duty).run()
+        sweep = Sweep(a, notes, config, records, mine["id"], duty)
+        if a.fast:
+            sweep.run_fast()
+        else:
+            sweep.run()
 
 
 if __name__ == "__main__":

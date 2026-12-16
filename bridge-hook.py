@@ -18,7 +18,11 @@ Usage (installed by `bridge.py hooks install`): bridge-hook.py <event>, the hook
                   archive_session -> retire the worker and its claims; a brief with a `Plan output:` line marks
                   a planning session (plan.py); SendMessage/send_message to it -> its plan is `revising`
   wait            Stop with asyncRewake: background waiter; exits 2 with the lines to act on
-                  (wakes the idle master), 0 when there is nothing to watch
+                  (wakes the idle master), 0 when there is nothing to watch. Every BRIDGE_PR_POLL_EVERY seconds
+                  (default 60, 0 = off) it runs `sweep.py --fast` (the PR lane) and every BRIDGE_SWEEP_EVERY seconds
+                  (default 600) the full sweep. The waiter is a background process, not one of the gates, so
+                  its network use is allowed here: the one `gh pr list` per GitHub root of the PR lane (8 s cap, in a
+                  child process, any failure silent) besides the sweep's own calls. No other hook event touches the network.
 
 Isolation (every event): only a session listed in <bridge home>/masters.json that still holds its
 focus gets any output. Every other session, a missing host id, BRIDGE_HOOKS=off, the file
@@ -71,6 +75,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 LOCK_WAIT_S = 2
 WAIT_MAX_S = float(os.environ.get("BRIDGE_WAIT_MAX", 23 * 3600))
 SWEEP_EVERY_S = float(os.environ.get("BRIDGE_SWEEP_EVERY", 600))
+PR_POLL_EVERY_S = float(os.environ.get("BRIDGE_PR_POLL_EVERY", 60))  # the PR lane between sweeps; 0 = off
 STAMP_EVERY_S = 28
 POLL_S = float(os.environ.get("BRIDGE_POLL", 2))
 SESSION_ID = re.compile(r"\blocal_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
@@ -389,6 +394,24 @@ def sweep_due(mine):
     return SWEEP_EVERY_S > 0 and time.time() - last >= SWEEP_EVERY_S
 
 
+def pr_poll_due(mine):
+    """Due every PR_POLL_EVERY_S, counted from the last poll by file time: a waiter is replaced at every turn end,
+    so a timer of its own would never run out on a busy master."""
+    path = state_file(mine, "last-pr-poll")
+    try:
+        last = os.path.getmtime(path)
+    except OSError:
+        last = 0
+    return PR_POLL_EVERY_S > 0 and time.time() - last >= PR_POLL_EVERY_S
+
+
+def run_pr_poll(inbox, mine):
+    with open(state_file(mine, "last-pr-poll"), "a"):
+        pass
+    os.utime(state_file(mine, "last-pr-poll"))
+    return inbox.run_pr_poll(NOTES)
+
+
 def run_sweep(inbox, mine):
     os.utime(state_file(mine, "last-sweep"))
     lines, taken_over = inbox.run_sweep(NOTES)
@@ -420,6 +443,8 @@ def wait(payload):
             inbox.drain(os.path.join(state, "inbox.jsonl"), os.path.join(state, "inbox.offset"),
                         min(float(os.environ.get("BRIDGE_DEBOUNCE", "10")), inbox.DEBOUNCE_MAX_S))
         lines = [l for l in buffer.getvalue().splitlines() if l]
+        if pr_poll_due(mine):  # before the full sweep, which may take minutes
+            lines += run_pr_poll(inbox, mine)
         if sweep_due(mine):
             swept, taken_over = run_sweep(inbox, mine)
             lines += swept
