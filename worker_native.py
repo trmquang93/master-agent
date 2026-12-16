@@ -356,7 +356,7 @@ def resume(a, notes, d, meta, session, brief, register):
             raise common.BridgeError(f"worker {a.name} has {', '.join(lost)}: restarting its pane to change the mode would lose "
                                      f"it. Wait or clear it, or add --force")
         old += [(r.get("pid"), r.get("startedAt")) for r in mine]
-        tmuxb.tmux("kill-pane", "-t", meta["pane"], check=False)  # the session continues from its transcript
+        tmuxb.kill_pane(meta, notes)  # the session continues from its transcript
     elif state in ("alive", "dialog"):
         raise common.BridgeError(f"worker {a.name} is running (pane {meta.get('pane')}): send to it")
     path = tmuxb.transcript(meta)  # records written from here on are the new pane's

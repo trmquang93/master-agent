@@ -5,18 +5,18 @@ worker's meta.json says backend "tmux".
 Two homes for the panes. A master that runs inside tmux (`master_pane`: $TMUX, $TMUX_PANE, the pane's tty is the
 master's own, tmux >= 3.3) uses ITS OWN server, addressed `-S <socket>` (`bind`; meta.json `server` and `master_pane`
 record it, `session` is the session id `$N`): the first worker is split to the right of the master pane, the next
-ones stack under it (`new_pane_master`), nothing global is set on the user's server (pane-level remain-on-exit and
-pane-died hook), `viewer` hides the column (`break-pane`) and brings it back (`join-pane`). Otherwise (and for every
+ones join it there as a grid (`new_pane_master`, see Grid below), nothing global is set on the user's server (pane-level
+remain-on-exit and pane-died hook), `viewer` hides the grid (`break-pane`) and brings it back (`join-pane`). Otherwise (and for every
 worker that has no `server`) the dedicated server below. The rest of this text is the dedicated server.
 
 Server: `tmux -L <socket> -f /dev/null` (socket `bridge`, BRIDGE_TMUX_SOCKET overrides; the user's tmux.conf is
-never loaded, so it cannot change pane behavior), one session `bridge-<focus id>` per focus, a window holds at most
-4 panes. Sessions are always targeted exact (`=bridge-ab` never reaches `bridge-abc`), panes by id. Pane options
+never loaded, so it cannot change pane behavior), one session `bridge-<focus id>` per focus, every worker in ONE window
+(see Grid). Sessions are always targeted exact (`=bridge-ab` never reaches `bridge-abc`), panes by id. Pane options
 `@worker` (name) and `@notes` identify the worker; `%N` alone is never trusted (ids restart with the server). tmux
 is BRIDGE_TMUX (split like a command), else /opt/homebrew/bin/tmux, /usr/local/bin/tmux, then PATH. The viewer is
 made with osascript (BRIDGE_OSASCRIPT overrides): by default (`split`) a split on the RIGHT of the master's own
-iTerm pane running a plain `tmux attach`, so the master's tab is two columns: the master, and the workers stacked in
-one tmux window (even-vertical). The split is made only when the master really is in that pane: TERM_PROGRAM is
+iTerm pane running a plain `tmux attach`, so the master's tab is two columns: the master, and the workers' grid in
+one tmux window. The split is made only when the master really is in that pane: TERM_PROGRAM is
 iTerm.app, $TMUX is unset, ITERM_SESSION_ID names an iTerm session whose `tty` is the master's own terminal (fds 0-2,
 else the first parent process with one, `ps`: BRIDGE_PS overrides); else a NOTICE and the `cc` window (a new iTerm
 window, tmux -CC). The split starts the user's shell and types the attach command into it (`... && exit`: the pane
@@ -24,8 +24,7 @@ survives a failing command, its id is readable, a clean detach closes it). The v
 session option `@viewer_iterm` (`<iTerm id|window> <tty>`): only it counts as shown and `--detach` detaches only it,
 a phone's or the user's other client is never counted or detached. One `viewer` at a time per session, under
 <notes>/state/viewer-<session>.lock. New panes never move what the user sees (`-d`: the current window and the active
-pane stay); only live panes count against the 4 per window; the stacked layout is applied only while the panes are
-still evenly stacked (a dragged border stays) and needs each pane at least MIN_PANE_ROWS rows, else a new window. The
+pane stay). The
 server and its panes get the master's
 environment minus every CLAUDE* and BRIDGE_* variable but the few bridge_common.KEEP_ENV names. The pane command
 sets CLAUDE_CONFIG_DIR itself (`env CLAUDE_CONFIG_DIR=<master's>`, or `env -u` when the master has none): a pane gets
@@ -33,6 +32,29 @@ the server's environment, which may hold another master's account; meta.json `ac
 `acct=`, and start/resume print a NOTICE when the server's value differed. `resume` runs the pane under the dir that
 holds the session (claude finds it nowhere else): meta `account` if recorded, else the dir of its transcript
 (worker_util.resume_account), else the master's; a NOTICE when that is not the master's.
+Grid: every worker (live or ended: an ended pane keeps its last screen) is visible at once, in the one window the viewer
+shows (the master's window in the master's own tmux, the session's window on the bridge server): a new window is
+opened for a worker only when the master's window is narrower than MIN_COLS (a phone), `--viewer plain|none` in the
+master's tmux asks for one per worker, or tmux has no room left to split. All worker panes get the same size
+(`grid_shape`, `grid_layout`): as few columns as keep each pane at least MIN_PANE_ROWS rows (columns = ceil(workers /
+rows that fit); a count of columns that divides the workers is preferred), the panes of a column the same height
+(at most 1 cell apart), the columns the same width, the master pane's width as it is. With a worker count that does
+not fill the grid (5 or 7 in two columns) the panes of the shorter column are taller: tmux cannot leave a cell empty.
+Without the narrow `split` column (viewer cc|plain|none) the shape aims at a near-square grid. One `select-layout
+<layout string>` lays it out again after EVERY change: a worker started (`start`, `resume` of a gone pane), `stop` (`kill_pane`;
+also `start` over an ended pane and the native pane restart), `viewer` (join-back after `--detach`) and a pane of the
+session's older second window pulled into the viewer window (`join-pane -d`; the empty window goes, and the client
+follows the workers only when the window it showed went). The layout string needs the window's panes in pane order:
+the master pane first (when it is not, or the window holds panes that are not this master's workers, the grid is left
+as tmux has it). `start`, `resume`, `stop` and `viewer` print `VIEW <n> workers <columns>x<rows>`.
+A layout the user made is kept: a window zoomed (`-Z`), or a border dragged. How it is detected (`grid_state`, asked
+before each change): the grid mark `@bridge_grid` (pane option on the master pane in the user's tmux, window option
+on the bridge server) holds `auto <pane ids>|<geometry>` after we laid out, `manual` once a change found a drag. A
+change finds a drag when the pane set is the same as at our last layout, the geometry no longer is, and the panes are
+no longer even (columns of equal width, equal heights within 2 cells: a window resize keeps that); a pane that came
+or went outside this tool (closed by hand) is no drag, tmux only reflowed, and an old window with no mark is judged
+by its geometry. A manual layout stays through every add and remove (`VIEW <n> workers manual layout`) until
+`worker.py viewer --rebalance` lays it out once; from then on each change evens it again.
 Server options set on every start: remain-on-exit on (a dead pane keeps its last screen), exit-empty off, and a
 `pane-died` hook running `worker.py _died --pane %N`. No pane data (a path, a name) is ever put into the hook's
 shell text: `_died` reads `@worker` and `@notes` from the pane itself, through tmux argv.
@@ -52,6 +74,7 @@ import collections
 import contextlib
 import glob
 import json
+import math
 import os
 import re
 import shlex
@@ -69,7 +92,6 @@ from worker_util import acct_label, account, folder, load_meta, one_line, out, r
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 DEFAULT_SOCKET = "bridge"
-PER_WINDOW = 4
 BACKENDS = ("tmux", "native")  # meta.json `backend` values served by this module
 READY_WAIT_S = float(os.environ.get("BRIDGE_TMUX_READY_S", "60"))
 SUBMIT_WAIT_S = float(os.environ.get("BRIDGE_TMUX_SUBMIT_S", "3"))
@@ -379,20 +401,191 @@ def server_setup():
          ";", "set-hook", "-g", "pane-died", "run-shell -b " + shlex.quote(hook_command()))
 
 
-MIN_PANE_ROWS = 8  # a stacked pane shorter than this cuts claude's trust dialog off (its title scrolls out; the options are still recognised, but the user reads little): a new window instead
+MIN_PANE_ROWS = 8  # a worker pane shorter than this cuts claude's trust dialog off (its title scrolls out): a column that gets too short gets a neighbour column
+MIN_PANE_COLS = 20  # a pane narrower than this is unreadable: with that many columns the panes get shorter instead
+EVEN_TOL = 2  # cells: panes this close count as evenly laid out (a window resize rounds each pane on its own)
+GRID_OPTION = "@bridge_grid"  # the grid's own mark (below): `auto <pane ids>|<geometry>` after we laid it out, `manual` once the user's layout is kept
+VIEW = None  # (workers in the grid, shape) of the last grid this process looked at: shape is a list of panes per column, None = left as the user has it
 
 
-def layout_of(a):
-    """The split viewer shows one column of panes (even-vertical); every other mode keeps the plain grid."""
-    return "even-vertical" if getattr(a, "viewer", "split") == "split" else "tiled"
+def grid_shape(n, width, height, square=False):
+    """Panes per column, left to right, for `n` workers in an area of width x height cells. As few columns as keep every
+    pane at least MIN_PANE_ROWS high (columns = ceil(n / rows that fit)); `square` (a whole window, not the narrow
+    right-hand column) aims at a near-square grid instead. A column count that divides `n` is preferred (all panes
+    the same size); otherwise the columns differ by one pane, and only the panes of the shorter ones are taller."""
+    rows_fit = max(1, (height + 1) // (MIN_PANE_ROWS + 1))
+    if square:
+        rows_fit = min(rows_fit, math.isqrt(n - 1) + 1)
+    most = min(n, max(1, (width + 1) // (MIN_PANE_COLS + 1)))
+    cols = min(-(-n // rows_fit), most)
+    for k in (cols, cols + 1):
+        if k <= most and n % k == 0:
+            cols = k
+            break
+    base, extra = divmod(n, cols)
+    return [base + (i < extra) for i in range(cols)]
 
 
-def window_panes(window):
-    """(window height, [(pane id, pane height)]) of a tmux window, in order; (0, []) when it is not there."""
-    text = tmux("list-panes", "-t", window, "-F", "#{pane_id}\t#{pane_height}\t#{window_height}", check=False) or ""
-    rows = [l.split("\t") for l in text.splitlines()]
-    rows = [r for r in rows if len(r) == 3 and r[1].isdigit() and r[2].isdigit()]
-    return (int(rows[0][2]) if rows else 0), [(r[0], int(r[1])) for r in rows]
+def spread(total, parts):
+    """`parts` sizes that fill `total` cells with a border cell between them: they differ by at most one."""
+    base, extra = divmod(total - (parts - 1), parts)
+    return [base + (i < extra) for i in range(parts)]
+
+
+def layout_checksum(body):
+    csum = 0
+    for ch in body:
+        csum = (csum >> 1) + ((csum & 1) << 15)
+        csum = (csum + ord(ch)) & 0xFFFF
+    return "%04x" % csum
+
+
+def grid_layout(width, height, shape, cells, anchor=None, anchor_width=0):
+    """A tmux layout string (`select-layout`) for a window of width x height: the optional `anchor` pane (the master)
+    at the left with its width unchanged, then one full-height column per entry of `shape`, equal widths, the panes
+    of a column equal heights. tmux gives the leaves to the window's panes in pane order: `anchor`, then `cells`."""
+    def leaf(pane, w, h, x, y):
+        return f"{w}x{h},{x},{y},{pane.lstrip('%')}"
+    parts, x, ids = [], 0, iter(cells)
+    if anchor:
+        parts.append(leaf(anchor, anchor_width, height, 0, 0))
+        x = anchor_width + 1
+    for count, w in zip(shape, spread(width - x, len(shape))):
+        if count == 1:
+            parts.append(leaf(next(ids), w, height, x, 0))
+        else:
+            kids, y = [], 0
+            for h in spread(height, count):
+                kids.append(leaf(next(ids), w, h, x, y))
+                y += h + 1
+            parts.append(f"{w}x{height},{x},0[{','.join(kids)}]")
+        x += w + 1
+    body = parts[0] if len(parts) == 1 else f"{width}x{height},0,0{{{','.join(parts)}}}"
+    return layout_checksum(body) + "," + body
+
+
+GRID_FIELDS = "#{pane_id}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}\t#{pane_dead}\t#{@worker}\t#{@bridge_master}\t#{@bridge_hidden}"
+
+
+def grid_rows(window):
+    """(width, height, zoomed, rows) of a tmux window; rows are its panes in the window's pane order (the order a
+    layout string fills), each {id, left, top, w, h, dead, worker, master, hidden}. (0, 0, False, []) when unreadable."""
+    rows = []
+    for line in (tmux("list-panes", "-t", window, "-F", GRID_FIELDS, check=False) or "").splitlines():
+        f = line.split("\t")
+        if len(f) == 9 and all(x.isdigit() for x in f[1:5]):
+            rows.append({"id": f[0], "left": int(f[1]), "top": int(f[2]), "w": int(f[3]), "h": int(f[4]), "dead": f[5] == "1",
+                         "worker": f[6], "master": f[7], "hidden": f[8]})
+    size = (tmux("display-message", "-p", "-t", rows[0]["id"], "#{window_width}\t#{window_height}\t#{window_zoomed_flag}", check=False)
+            or "").rstrip("\n").split("\t") if rows else []
+    if len(size) != 3 or not size[0].isdigit() or not size[1].isdigit():
+        return 0, 0, False, []
+    return int(size[0]), int(size[1]), size[2] == "1", rows
+
+
+def grid_digest(rows):
+    return " ".join(r["id"] for r in rows) + "|" + " ".join(f"{r['left']}.{r['top']}.{r['w']}.{r['h']}" for r in rows)
+
+
+def grid_is_even(cells, height):
+    """The worker panes form full-height columns (a column's panes share left and width): the columns have the same
+    width and the panes of a column the same height (EVEN_TOL cells)."""
+    columns = {}
+    for r in cells:
+        columns.setdefault(r["left"], []).append(r)
+    widths = [c[0]["w"] for c in columns.values()]
+    if max(widths) - min(widths) > EVEN_TOL:
+        return False
+    for column in columns.values():
+        heights = [r["h"] for r in column]
+        if any(r["w"] != column[0]["w"] for r in column) or max(heights) - min(heights) > EVEN_TOL \
+                or abs(sum(heights) + len(heights) - 1 - height) > EVEN_TOL:
+            return False
+    return True
+
+
+def grid_get(store):
+    """The grid mark of `store` (`-p` + the master pane in the user's tmux, `-w` + the window on the bridge server)."""
+    flag, target = store
+    return (tmux("show-options", flag, "-v", "-t", target, GRID_OPTION, check=False) or "").strip()
+
+
+def grid_set(store, value):
+    flag, target = store
+    tmux("set-option", flag, "-t", target, GRID_OPTION, value, check=False)
+
+
+def grid_cells(rows, anchor):
+    """The panes the grid lays out: with an `anchor` (the master) its workers, else every pane of the window."""
+    return [r for r in rows if r["worker"] and r["master"] == anchor] if anchor else rows
+
+
+def grid_state(window, anchor, store):
+    """Call BEFORE a pane is added or removed. True: the grid is ours to re-even after the change; False: the user
+    dragged a border (left alone); None: the window is zoomed (left alone this time). How a manual layout is
+    detected: the mark says `manual` (set when an earlier change found one); or, with the pane set unchanged since we
+    laid the grid out, the geometry differs from what we laid out and is no longer even (a resize of the window
+    keeps it even, so it is still ours; a pane that came or went outside this tool is no drag: tmux only reflowed).
+    With no mark yet (windows of an older version) the geometry alone decides."""
+    width, height, zoomed, rows = grid_rows(window)
+    cells = grid_cells(rows, anchor)
+    if zoomed:
+        return None
+    if not cells:
+        return True
+    saved = grid_get(store)
+    if saved == "manual":
+        return False
+    if saved.startswith("auto "):
+        ids, _, _ = saved[5:].partition("|")
+        if ids != " ".join(r["id"] for r in rows) or saved[5:] == grid_digest(rows):
+            return True
+    return grid_is_even(cells, height)
+
+
+def regrid(window, anchor, store, square, allowed):
+    """After a pane was added or removed: lay the grid out again (`allowed` is what `grid_state` said before the
+    change). The anchor's width is kept; every other pane gets the same size (see `grid_shape`). A layout the user
+    made is kept and marked `manual` until `worker.py viewer --rebalance`. True when laid out."""
+    global VIEW
+    width, height, zoomed, rows = grid_rows(window)
+    cells = grid_cells(rows, anchor)
+    head = [r for r in rows if r["id"] == anchor]
+    if not cells or zoomed or allowed is None or (anchor and (not head or rows[0]["id"] != anchor or len(cells) + 1 != len(rows))):
+        return False  # nothing to lay out; zoomed; the master is not the first pane or the window holds panes that are not ours
+    if not allowed:
+        grid_set(store, "manual")
+        VIEW = (len(cells), None)
+        return False
+    used = head[0]["w"] + 1 if head else 0
+    shape = grid_shape(len(cells), width - used, height, square)
+    layout = grid_layout(width, height, shape, [r["id"] for r in cells], anchor, head[0]["w"] if head else 0)
+    if tmux("select-layout", "-t", window, layout, check=False) is None:
+        return False
+    grid_set(store, "auto " + grid_digest(grid_rows(window)[3]))
+    VIEW = (len(cells), shape)
+    return True
+
+
+def say_view():
+    """`VIEW <n> workers <columns>x<rows>`: how many workers the grid shows (or that it is left as the user has it)."""
+    if VIEW and VIEW[0]:
+        n, shape = VIEW
+        out("VIEW", f"{n} worker{'s' if n != 1 else ''}",
+            f"{len(shape)}x{max(shape)}" if shape else "manual layout (worker.py viewer --rebalance evens it)")
+
+
+def split_viewer(session):
+    """The bridge server's window is the narrow right-hand column of the master's iTerm tab (viewer `split`)."""
+    return viewer_identity(session)[0] not in ("", "window")
+
+
+def lock_for(notes, name):
+    return common.locked(os.path.join(notes, "state", name)) if notes else contextlib.nullcontext()
+
+
+def column_lock(master, notes):
+    return lock_for(notes, "column-" + re.sub(r"[^0-9A-Za-z]", "_", master["session"] + "-" + master["window"]) + ".lock")
 
 
 MIN_COLS = int(os.environ.get("BRIDGE_TMUX_MIN_COLS", "120"))  # narrower window (a phone): no right-hand column
@@ -434,110 +627,189 @@ def master_pane():
     return {"server": sock, "pane": row[0], "window": row[2], "session": row[3]}, ""
 
 
-def window_column(master):
-    """(width, height, zoomed, column) of the master's window: the column is the panes of that window with
-    `@bridge_master` = the master's pane id (and a worker name), top to bottom, as [id, top, height, dead]; nothing
-    about it is stored. (0, 0, False, []) when the window cannot be read."""
-    size = (tmux("display-message", "-p", "-t", master["pane"], "#{window_width}\t#{window_height}\t#{window_zoomed_flag}",
-                 check=False) or "").rstrip("\n").split("\t")
-    if len(size) != 3 or not size[0].isdigit() or not size[1].isdigit():
-        return 0, 0, False, []
-    rows = (tmux("list-panes", "-t", master["window"], "-F", "#{pane_id}\t#{pane_top}\t#{pane_height}\t#{pane_dead}\t#{@worker}\t#{@bridge_master}",
-                 check=False) or "").splitlines()
-    rows = [r.split("\t") for r in rows if r.count("\t") == 5]
-    column = sorted((r[:4] for r in rows if r[4] and r[5] == master["pane"] and r[1].isdigit() and r[2].isdigit()), key=lambda r: int(r[1]))
-    return int(size[0]), int(size[1]), size[2] == "1", column
-
-
-def column_slot(master):
-    """Where the next worker goes in the master's window: (direction `h` right of the master | `v` under the last
-    worker, target pane, even: the column may be evened out, zoomed) or None: no room (window narrower than MIN_COLS,
-    4 live workers, a pane would get fewer than MIN_PANE_ROWS rows): the caller opens a tmux window."""
-    width, height, zoomed, column = window_column(master)
+def column_slot(master, allowed):
+    """Where the next worker goes in the master's window: ("h", [master pane], zoomed) to the right of the master while
+    no worker is there, else ("v", targets, zoomed): the panes to split, best first (the last worker while the grid is
+    ours, so the order stays; then the tallest: a border the user dragged may have left one too short to split).
+    None: the window is narrower than MIN_COLS (a phone), the caller opens a tmux window."""
+    width, height, zoomed, rows = grid_rows(master["window"])
     if width < MIN_COLS:
         return None
-    if not column:
-        return "h", master["pane"], False, zoomed
-    if len([r for r in column if r[3] != "1"]) >= PER_WINDOW or (height - len(column)) // (len(column) + 1) < MIN_PANE_ROWS:
-        return None
-    heights = [int(r[2]) for r in column]
-    return "v", column[-1][0], not zoomed and max(heights) - min(heights) <= 1, zoomed  # a dragged border stays
+    cells = grid_cells(rows, master["pane"])
+    if not cells:
+        return "h", [master["pane"]], zoomed
+    first = [cells[-1]] if allowed else []
+    return "v", [r["id"] for r in first + sorted((r for r in cells if r not in first), key=lambda r: -r["h"])], zoomed
 
 
-def even_column(master, slot, pane):
-    """After a split under the last worker: even out the column (`select-layout -E`) unless it was left alone
-    (a dragged border, a zoom). Only when the halves are uneven: tmux spreads the next level up, the master's
-    width too, when the column is already even."""
-    if slot and slot[0] == "v" and slot[2]:
-        heights = [int(r[2]) for r in window_column(master)[3]]
-        if heights and max(heights) - min(heights) > 1:
-            tmux("select-layout", "-E", "-t", pane, check=False)
+def column_args(slot):
+    return ["-h", "-l", "50%"] if slot[0] == "h" else ["-v"]
+
+
+def split_column(slot, cwd, command):
+    """A new pane (id) in the master's window at `slot`, or None when no target had room. `-d`: the master keeps
+    focus; `-Z` only in a zoomed window (it stays zoomed)."""
+    for target in slot[1]:
+        pane = tmux("split-window", "-d", *column_args(slot), *(["-Z"] * slot[2]), "-t", target, "-c", cwd, "-P", "-F", "#{pane_id}", command,
+                    check=False)
+        if pane:
+            return pane.strip()
+    return None
+
+
+def join_column(master, pane, allowed):
+    """Bring a worker pane of this master that sits in a window of its own into the master's window, then re-even.
+    False: no room (window under MIN_COLS, zoomed) or tmux refused: it stays where it is."""
+    slot = column_slot(master, allowed)
+    if not slot or slot[2]:
+        return False
+    for target in slot[1]:
+        if tmux("join-pane", "-d", *column_args(slot), "-s", pane, "-t", target, check=False) is not None:
+            tmux("set-option", "-p", "-t", pane, "-u", "@bridge_hidden", check=False)
+            regrid(master["window"], master["pane"], ("-p", master["pane"]), False, allowed)
+            return True
+    return False
+
+
+def column_strays(master, hidden=False):
+    """[pane, window, name] of the workers of this master outside its window: with `hidden` those `viewer --detach`
+    hid (@bridge_hidden), else the others (workers of an older version's second window, `--viewer plain|none`)."""
+    rows = [r.split("\t") for r in (tmux("list-panes", "-a", "-F", "#{pane_id}\t#{window_id}\t#{@worker}\t#{@bridge_master}\t#{@bridge_hidden}",
+                                         check=False) or "").splitlines()]
+    return [[r[0], r[1], r[2]] for r in rows if len(r) == 5 and r[2] and r[3] == master["pane"] and r[1] != master["window"]
+            and (r[4] == "1") == hidden]
 
 
 def new_pane_master(master, name, notes, cwd, command, column=True):
     """A pane for the worker in the master's own tmux: the first one `split-window -h -l 50%` right of the master's
-    pane, the next ones stacked under it, all with `-d` (the master keeps focus) and, only in a zoomed window, `-Z`
-    (it stays zoomed: `-Z` zooms an unzoomed window); the column is evened with `select-layout -E` (only itself, the master's width never changes) unless the
-    user dragged a border or zoomed. No room, or `column` False (`--viewer plain|none`): `new-window -d`, one window
-    for the worker (C-b n). Nothing global is set on the user's server: `remain-on-exit` and the pane-died hook
+    pane, then the workers form a grid there: every worker is in the master's window, panes all the same size
+    (see `grid_shape`: one column while each pane keeps MIN_PANE_ROWS rows, then more columns), the master pane keeps its
+    width. After each add the grid is laid out again with one `select-layout` (a layout string) unless the user
+    dragged a border (`grid_state`) or the window is zoomed (the new pane then splits with `-Z`: it stays zoomed).
+    Workers of this master that sit in a window of their own (an older version's second window) are pulled in first;
+    `viewer --detach` hidden ones stay hidden. All with `-d`: the master keeps focus. No column (`column` False:
+    `--viewer plain|none`; a window narrower than MIN_COLS, a phone; no tmux room): `new-window -d`, one window for the
+    worker (C-b n). Nothing global is set on the user's server: `remain-on-exit`, the pane-died hook and the grid mark
     are pane options. Under a lock: two starts must not both see an empty column."""
-    target = ["-P", "-F", "#{pane_id}"]
-    lock = "column-" + re.sub(r"[^0-9A-Za-z]", "_", master["session"] + "-" + master["window"]) + ".lock"
-    with common.locked(os.path.join(notes, "state", lock)):
-        slot = column_slot(master) if column else None
-        if slot and slot[0] == "h":
-            pane = tmux("split-window", "-d", "-h", "-l", "50%", *(["-Z"] * slot[3]), "-t", slot[1], "-c", cwd, *target, command)
-        elif slot:
-            pane = tmux("split-window", "-d", "-v", *(["-Z"] * slot[3]), "-t", slot[1], "-c", cwd, *target, command)
-        else:
-            pane = tmux("new-window", "-d", "-t", master["session"] + ":", "-n", name, "-c", cwd, *target, command)
-        pane = pane.strip()
+    store = ("-p", master["pane"])
+    with column_lock(master, notes):
+        allowed = grid_state(master["window"], master["pane"], store)
+        if column:
+            for stray, _, _ in column_strays(master):
+                join_column(master, stray, allowed)
+        slot = column_slot(master, allowed) if column else None
+        pane = split_column(slot, cwd, command) if slot else None
+        if slot and not pane:
+            out("NOTICE", f"no room for {name} in the master's window: it got a tmux window of its own (C-b n)")
+        if not pane:
+            pane = tmux("new-window", "-d", "-t", master["session"] + ":", "-n", name, "-c", cwd, "-P", "-F", "#{pane_id}", command).strip()
         for option, value in (("@worker", name), ("@notes", notes), ("@bridge_master", master["pane"]), ("remain-on-exit", "on")):
             if tmux("set-option", "-p", "-t", pane, option, value, check=False) is None:
                 return pane  # a claude that exited at once took its pane along: `start` reports it (status: gone)
         tmux("set-hook", "-p", "-t", pane, "pane-died", "run-shell -b " + shlex.quote(hook_command(master["server"])))
-        even_column(master, slot, pane)
+        if slot and pane:
+            regrid(master["window"], master["pane"], store, False, allowed)
     return pane
 
 
-def new_pane(session, name, notes, cwd, command, layout="tiled", master=None, column=True):
-    """A pane for the worker: the newest window of the session with room, else a new window (or session). Never
-    moves what the user sees: `-d` on new-window and split-window keeps the attached client's current window and
-    the active pane (the user's keystrokes stay in the pane they read). Only live panes count against the cap of
-    4 (a dead one is kept by remain-on-exit). `layout` `even-vertical` (the split viewer: one column) is only
-    applied while the panes are still evenly stacked (a border the user dragged stays) and needs each pane to stay
-    at least MIN_PANE_ROWS high, else the worker gets a new window; `tiled` is the plain grid. `master` (from
-    `master_pane`): the master's own tmux, see `new_pane_master`."""
+def bridge_main_window(rows):
+    """The window of the bridge session that holds the workers: the one with the most, the first on a tie."""
+    count = collections.Counter(r["window"] for r in rows if r["worker"])
+    return next(w for w in count if count[w] == max(count.values()))
+
+
+def bridge_join(session, main, allowed, square, strays):
+    """Pull the worker panes `strays` (in other windows of the session) into the window `main`, re-evening after each.
+    When the window the user looked at disappears, the client is moved to `main` (never otherwise)."""
+    current = (tmux("display-message", "-p", "-t", exact(session) + ":", "#{window_id}", check=False) or "").strip()
+    pulled = 0
+    for pane in strays:
+        for target in [r["id"] for r in sorted(grid_rows(main)[3], key=lambda r: -r["h"])]:
+            if tmux("join-pane", "-d", "-v", "-s", pane, "-t", target, check=False) is not None:
+                regrid(main, None, ("-w", main), square, allowed)
+                pulled += 1
+                break
+    if pulled and current and current not in {r["window"] for r in panes() if r["session"] == session}:
+        tmux("select-window", "-t", main, check=False)
+    return pulled
+
+
+def bridge_sync(session, notes, force=False):
+    """The bridge server's workers all in ONE window, evenly: workers in other windows (an older version's second
+    window) are pulled in, then the grid is laid out again unless the user dragged it (`force`: viewer --rebalance)."""
+    bind("")
+    with lock_for(notes, "grid-" + session + ".lock"):
+        ours = [r for r in panes() if r["session"] == session and r["worker"]]
+        if not ours:
+            return
+        main, square = bridge_main_window(ours), not split_viewer(session)
+        allowed = True if force else grid_state(main, None, ("-w", main))
+        pulled = bridge_join(session, main, allowed, square, [r["id"] for r in ours if r["window"] != main])
+        if len(ours) > 1 and not pulled:
+            regrid(main, None, ("-w", main), square, allowed)
+
+
+def new_pane(session, name, notes, cwd, command, master=None, column=True):
+    """A pane for the worker, always in the window that shows the others: one window per session, every worker (live
+    or ended) in it, panes all the same size (`grid_shape`: one column, more columns when the panes would get shorter
+    than MIN_PANE_ROWS; a near-square grid unless the viewer is the narrow `split` column). Workers of an older
+    version's second window are pulled in. Never moves what the user sees: `-d` keeps the attached client's current
+    window and the active pane (the user's keystrokes stay in the pane they read). `master` (from `master_pane`): the
+    master's own tmux, see `new_pane_master`."""
+    global VIEW
     if master:
         return new_pane_master(master, name, notes, cwd, command, column)
     server_setup()
     rows = [r for r in panes() if r["session"] == session]
-    ours = [r for r in rows if r["worker"] and r["dead"] != "1"]  # iTerm's -CC attach may add empty shell windows: never place a worker in one
+    ours = [r for r in rows if r["worker"]]  # iTerm's -CC attach may add empty shell windows: never place a worker in one
     target = ["-P", "-F", "#{pane_id}"]
-    if not rows:
-        pane = tmux("new-session", "-d", "-s", session, "-n", name, "-c", cwd, "-x", "200", "-y", "50", *target, command)
-    else:
-        count = collections.Counter(r["window"] for r in ours)
-        room = []
-        for w in dict.fromkeys(r["window"] for r in ours):
-            height, stacked = window_panes(w)
-            if count[w] < PER_WINDOW and (layout != "even-vertical" or (height - len(stacked)) // (len(stacked) + 1) >= MIN_PANE_ROWS):
-                room.append((w, stacked))
-        if room:
-            window, stacked = room[-1]
-            heights = [h for _, h in stacked]
-            keep = layout == "even-vertical" and max(heights) - min(heights) > 1  # the user dragged a border
-            last = [r["id"] for r in ours if r["window"] == window][-1]
-            pane = tmux("split-window", "-d", "-t", last, "-c", cwd, *target, command)
-            if not keep:
-                tmux("select-layout", "-t", window, layout, check=False)
-        else:
-            pane = tmux("new-window", "-d", "-t", exact(session) + ":", "-n", name, "-c", cwd, *target, command)
-    pane = pane.strip()
-    tmux("set-option", "-p", "-t", pane, "@worker", name)
-    tmux("set-option", "-p", "-t", pane, "@notes", notes)
-    tmux("select-pane", "-t", pane, "-T", name)
+    with lock_for(notes, "grid-" + session + ".lock"):
+        main, store, square, allowed, pane = None, None, False, None, None
+        if not rows:
+            pane = tmux("new-session", "-d", "-s", session, "-n", name, "-c", cwd, "-x", "200", "-y", "50", *target, command)
+            VIEW = (1, [1])
+        elif ours:
+            main, square = bridge_main_window(ours), not split_viewer(session)
+            store = ("-w", main)
+            allowed = grid_state(main, None, store)
+            bridge_join(session, main, allowed, square, [r["id"] for r in ours if r["window"] != main])
+            cells = grid_rows(main)[3]
+            first = [cells[-1]] if allowed and cells else []
+            for r in first + sorted((r for r in cells if r not in first), key=lambda r: -r["h"]):
+                pane = tmux("split-window", "-d", "-t", r["id"], "-c", cwd, *target, command, check=False)
+                if pane:
+                    break
+            if not pane:
+                out("NOTICE", f"no room for {name} in the window of the others: it got a tmux window of its own (C-b n)")
+        if not pane:  # no worker window yet (only shell windows), or no room
+            pane, main = tmux("new-window", "-d", "-t", exact(session) + ":", "-n", name, "-c", cwd, *target, command), None
+        pane = pane.strip()
+        tmux("set-option", "-p", "-t", pane, "@worker", name)
+        tmux("set-option", "-p", "-t", pane, "@notes", notes)
+        tmux("select-pane", "-t", pane, "-T", name)
+        if main:
+            regrid(main, None, store, square, allowed)
     return pane
+
+
+def kill_pane(meta, notes=None):
+    """Kill a worker's pane, then lay out the grid it leaves again (unless the user dragged it): the other panes grow
+    to the same size. A pane that is not in the grid's window is only killed."""
+    row = find_pane(meta)  # binds the worker's server
+    if not row:
+        return
+    window, anchor = row["window"], (meta.get("master_pane") or None) if meta.get("server") else None
+    if anchor:
+        if (tmux("display-message", "-p", "-t", anchor, "#{window_id}", check=False) or "").strip() != window:
+            tmux("kill-pane", "-t", meta["pane"], check=False)
+            return
+        lock, store, square = column_lock({"session": meta["session"], "window": window}, notes), ("-p", anchor), False
+    else:
+        lock, store, square = lock_for(notes, "grid-" + meta["session"] + ".lock"), ("-w", window), not split_viewer(meta["session"])
+    with lock:
+        allowed = grid_state(window, anchor, store)
+        tmux("kill-pane", "-t", meta["pane"], check=False)
+        regrid(window, anchor, store, square, allowed)
 
 
 def wait_ready(pane):
@@ -735,12 +1007,14 @@ def no_client(session, command):
             f"; see the pane): run `{command}` by hand")
 
 
-def master_viewer(master, mode, detach, notes):
-    """The workers' column in the master's own tmux. `--detach` hides it: every column pane is broken out into a
+def master_viewer(master, mode, detach, notes, rebalance=False):
+    """The workers' grid in the master's own tmux. `--detach` hides it: every worker pane is broken out into a
     window of its own (`@bridge_hidden`), the workers keep running and the master is full width again (a phone's
-    narrow screen); `viewer` joins the hidden panes back under the same placement rules as a new worker (a column
-    of 4, MIN_COLS wide window). Panes in overflow windows stay where they are. `cc` has no meaning here (NOTICE)."""
-    if mode == "none" and not detach:
+    narrow screen); `viewer` joins the hidden panes back, and the workers that sit in a window of their own for
+    another reason (an older version's second window), under the same placement rules as a new worker, and lays the
+    grid out again (once the window is at least MIN_COLS wide and not zoomed). `--rebalance` lays it out again even
+    when the user dragged a border. `cc` has no meaning here (NOTICE)."""
+    if mode == "none" and not detach and not rebalance:
         return
     bind(master["server"])
     rows = [r.split("\t") for r in (tmux("list-panes", "-a", "-F", "#{pane_id}\t#{window_id}\t#{@worker}\t#{@bridge_master}\t#{@bridge_hidden}",
@@ -755,26 +1029,26 @@ def master_viewer(master, mode, detach, notes):
             tmux("set-option", "-p", "-t", pane, "@bridge_hidden", "1", check=False)
         out(*(("VIEWER_DETACHED", master["session"]) if shown else ("NOTICE", "no worker column to hide")))
         return
+    apart = [r[0] for r in mine if r[1] != master["window"]]
     hidden = [r for r in mine if r[4] == "1" and r[1] != master["window"]]
-    joined = 0
-    with common.locked(os.path.join(notes, "state", "column-" + re.sub(r"[^0-9A-Za-z]", "_", master["session"] + "-" + master["window"]) + ".lock")) \
-            if notes else contextlib.nullcontext():
-        for pane, _, _, _, _ in hidden:
-            slot = column_slot(master)
-            if not slot:
-                break
-            tmux("join-pane", "-d", *(("-h", "-l", "50%") if slot[0] == "h" else ("-v",)), "-s", pane, "-t", slot[1])
-            tmux("set-option", "-p", "-t", pane, "-u", "@bridge_hidden", check=False)
-            even_column(master, slot, pane)
-            joined += 1
+    joined, relaid = 0, False
+    with column_lock(master, notes):
+        store = ("-p", master["pane"])
+        allowed = True if rebalance else grid_state(master["window"], master["pane"], store)
+        for pane in apart:
+            joined += join_column(master, pane, allowed)
+        if rebalance and not joined:
+            relaid = regrid(master["window"], master["pane"], store, False, allowed)
+    if rebalance and not joined and not relaid and shown:
+        out("NOTICE", "the grid was not laid out again: the window is zoomed, or holds panes that are not workers of this master")
     if joined:
         out("VIEWER_OPENED", master["session"], "-", "column", f"joined={joined}")
     elif shown:
         out("VIEWER_ATTACHED", master["session"])
     elif not hidden:
         out("NOTICE", "no hidden workers: the workers are in the master's window or in their own tmux windows (C-b n)")
-    if len(hidden) > joined:
-        out("NOTICE", f"{len(hidden) - joined} hidden worker(s) stay in their own tmux windows: the window is under {MIN_COLS} columns, or the column is full")
+    if len(apart) > joined:
+        out("NOTICE", f"{len(apart) - joined} worker(s) stay in their own tmux windows: the window is under {MIN_COLS} columns (or zoomed)")
 
 
 def workers_in_users_tmux(notes):
@@ -788,7 +1062,7 @@ def workers_in_users_tmux(notes):
     return names
 
 
-def viewer(session, mode="split", detach=False, notes=None):
+def viewer(session, mode="split", detach=False, notes=None, rebalance=False):
     """Show the session. `split`: a pane to the right of the master's iTerm pane (same tab) running a plain tmux
     attach; `cc`: a new iTerm window with native splits (-CC); `plain`: a new window, plain attach. Only the client
     this tool opened counts as shown (once; one `viewer` at a time, under a lock) and is detached by `--detach`:
@@ -799,7 +1073,7 @@ def viewer(session, mode="split", detach=False, notes=None):
     client to open or detach: see `master_viewer`."""
     master, _ = master_pane()
     if master:
-        return master_viewer(master, mode, detach, notes)
+        return master_viewer(master, mode, detach, notes, rebalance)
     elsewhere = workers_in_users_tmux(notes) if notes else []
     if elsewhere:
         out("NOTICE", f"worker(s) {', '.join(elsewhere)} run in your own tmux (the master is not in it now): `viewer` shows only the "
@@ -814,6 +1088,8 @@ def viewer(session, mode="split", detach=False, notes=None):
         else:
             out("NOTICE", "no viewer opened by this tool is attached (other clients are left alone)")
         return
+    if notes:
+        bridge_sync(session, notes, rebalance)  # all workers in one window, evenly
     if mode == "none":
         return
     with common.locked(os.path.join(notes, "state", "viewer-" + session + ".lock")) if notes else contextlib.nullcontext():
@@ -827,6 +1103,8 @@ def viewer(session, mode="split", detach=False, notes=None):
                 tmux("set-option", "-t", exact(session) + ":", "@viewer_iterm", f"{iterm_id} {tty}", check=False)
                 if wait_client(session, tty):
                     out("VIEWER_OPENED", session, command, "split", iterm_id)
+                    if notes:
+                        bridge_sync(session, notes)  # the window now has the viewer's size
                 else:
                     out("NOTICE", no_client(session, command))
                 return
@@ -843,6 +1121,8 @@ def viewer(session, mode="split", detach=False, notes=None):
         if tty:
             tmux("set-option", "-t", exact(session) + ":", "@viewer_iterm", "window " + tty, check=False)
             out("VIEWER_OPENED", session, command)
+            if notes:
+                bridge_sync(session, notes)
         else:
             out("NOTICE", no_client(session, command))
 
@@ -873,7 +1153,7 @@ def start(a, notes, d, old, brief, register, session, extra=None):
         if state in ("alive", "dialog"):
             raise common.BridgeError(f"worker {a.name} is running (pane {old.get('pane')}): send to it, or stop it first")
         if state == "dead":
-            tmux("kill-pane", "-t", old["pane"], check=False)
+            kill_pane(old, notes)
         shutil.rmtree(d)
     sid = a.resume or str(uuid.uuid4())
     master = use_master(a)  # binds the server: the master's own tmux, else the bridge server
@@ -887,7 +1167,7 @@ def start(a, notes, d, old, brief, register, session, extra=None):
         os.makedirs(d, mode=0o700)
     except FileExistsError:
         raise common.BridgeError(f"worker {a.name} exists (another start of it is running): `worker.py status --name {a.name}`")
-    meta["pane"] = new_pane(session, a.name, notes, a.cwd, pane_command(meta, bool(a.resume)), layout_of(a), master,
+    meta["pane"] = new_pane(session, a.name, notes, a.cwd, pane_command(meta, bool(a.resume)), master,
                             getattr(a, "viewer", "split") in ("split", "cc"))
     common.write_json(os.path.join(d, "meta.json"), meta)
     os.chmod(os.path.join(d, "meta.json"), 0o600)
@@ -899,6 +1179,7 @@ def start(a, notes, d, old, brief, register, session, extra=None):
         return
     if getattr(a, "viewer", "split") != "none" and not master:  # in the master's tmux the pane is already there
         viewer(session, a.viewer, notes=notes)
+    say_view()
     record_sent(d, brief)
     ready = wait_ready(meta["pane"])
     if ready != "ready":
@@ -1089,11 +1370,11 @@ def status(a, d, meta):
 
 
 def stop(a, d, meta):
-    if find_pane(meta):  # binds
-        tmux("kill-pane", "-t", meta["pane"], check=False)
+    kill_pane(meta, os.path.dirname(os.path.dirname(d)))  # binds; the other panes grow to the same size
     tmux("delete-buffer", "-b", "brief-" + a.name, check=False)  # a brief waiting for a dialog answer must not stay in memory
     update_meta(d, stopped=True)
     out("WORKER_STOPPED", a.name, meta.get("session_id") or "-")
+    say_view()
 
 
 def resume(a, notes, d, meta, session, brief, register):
@@ -1118,11 +1399,12 @@ def resume(a, notes, d, meta, session, brief, register):
         master = use_master(a)
         where = {"server": "", "master_pane": "", **placement(master)} if master else {"server": "", "session": session}
         meta = {**meta, **where}
-        pane = new_pane(session, a.name, notes, meta["cwd"], pane_command(meta, True, acct), layout_of(a), master,
+        pane = new_pane(session, a.name, notes, meta["cwd"], pane_command(meta, True, acct), master,
                         getattr(a, "viewer", "split") in ("split", "cc"))
     meta = update_meta(d, pane=pane, focus=a.focus, stopped=False, buffered=False, account=acct, **where)
     out("STARTED", a.name, meta["session_id"], meta.get("backend", "tmux"), pane)
     account_notice(a, meta, acct)
+    say_view()
     register()  # `stop` took the worker out of its focus: a resumed one is owned again
     if brief:
         record_sent(d, brief)

@@ -11,7 +11,10 @@ Master mode (the tool inside the user's own tmux, `-S <path>` instead of `-L`): 
 (`/dev/ttys777`, what fake_ps.py answers) and pane-level hooks; windows have a width and a `zoomed` flag a test sets;
 `split-window -h -l N%`, `select-layout -E` (evens the column of the target pane), `break-pane`, `join-pane`,
 `set-option -p -u`, `show-environment` (the lines of state["server_env"]) and `$N` session ids work as in tmux, and
-a pane leaving a two-column window gives its space to its neighbours.
+a pane leaving a two-column window gives its space to its neighbours. `select-layout <layout string>` (the checksum is
+verified) gives the leaves to the window's panes in pane order, as tmux does; a pane that is split or joined comes
+right after its target in that order; window options (`set-option -w`) are kept per window; `select-window`; a window
+that loses its last pane is gone (the session's current window moves on).
 """
 import fcntl
 import json
@@ -167,6 +170,69 @@ def leave_layout(state, pane, window_height):
                 p["width"] += pane["width"] + 1
 
 
+def checksum(body):
+    csum = 0
+    for ch in body:
+        csum = (csum >> 1) + ((csum & 1) << 15)
+        csum = (csum + ord(ch)) & 0xFFFF
+    return "%04x" % csum
+
+
+def parse_layout(text):
+    """tmux's layout string -> the leaves [(left, top, width, height)] in order; the checksum must be right."""
+    csum, _, body = text.partition(",")
+    if csum != checksum(body):
+        fail("invalid layout: " + text)
+    leaves = []
+
+    def cell(i):
+        m = re.compile(r"(\d+)x(\d+),(\d+),(\d+)").match(body, i)
+        if not m:
+            fail("invalid layout: " + text)
+        w, h, x, y = (int(g) for g in m.groups())
+        i = m.end()
+        if i < len(body) and body[i] in "{[":
+            close = "}" if body[i] == "{" else "]"
+            i += 1
+            while True:
+                i = cell(i)
+                if body[i] == ",":
+                    i += 1
+                    continue
+                break
+            if body[i] != close:
+                fail("invalid layout: " + text)
+            i += 1
+        else:
+            m = re.compile(r",(\d+)").match(body, i)
+            if m and body[m.end():m.end() + 1] != "x":
+                i = m.end()
+            leaves.append((x, y, w, h))
+        return i
+
+    if cell(0) != len(body):
+        fail("invalid layout: " + text)
+    return leaves
+
+
+def drop_window_if_empty(state, window):
+    """A window that lost its last pane is gone; the session's current window moves to another one."""
+    if any(p["window"] == window for p in state["panes"]):
+        return
+    state["windows"].pop(window, None)
+    for session, current in list(state.get("current", {}).items()):
+        if current == window:
+            rest = [p["window"] for p in state["panes"] if p["session"] == session]
+            if rest:
+                state["current"][session] = rest[-1]
+
+
+def after_target(state, pane, target):
+    """tmux puts a split or joined pane right after its target in the window's pane order."""
+    state["panes"].remove(pane)
+    state["panes"].insert(state["panes"].index(target) + 1, pane)
+
+
 def new_window_id(state):
     state["n_window"] += 1
     return f"@{state['n_window'] - 1}"
@@ -180,7 +246,9 @@ def run(state, argv, stdin):
         state["server"] = True
     elif cmd in ("set-option", "set"):
         flags, rest = opts(args, ("-t",))
-        if "-p" in flags and "-u" in flags:
+        if "-w" in flags:
+            state.setdefault("woptions", {}).setdefault(flags["-t"], {})[rest[0]] = rest[1]
+        elif "-p" in flags and "-u" in flags:
             pane_by(state, flags["-t"])["opts"].pop(rest[0], None)
         elif "-p" in flags:
             pane_by(state, flags["-t"])["opts"][rest[0]] = rest[1]
@@ -188,7 +256,10 @@ def run(state, argv, stdin):
             state["options"][rest[0]] = rest[1]
     elif cmd in ("show-options", "show"):
         flags, rest = opts(args, ("-t",))
-        value = pane_by(state, flags["-t"])["opts"].get(rest[0]) if "-p" in flags else state["options"].get(rest[0])
+        if "-w" in flags:
+            value = state.get("woptions", {}).get(flags["-t"], {}).get(rest[0])
+        else:
+            value = pane_by(state, flags["-t"])["opts"].get(rest[0]) if "-p" in flags else state["options"].get(rest[0])
         if value is not None:
             print(value)
     elif cmd == "delete-buffer":
@@ -226,6 +297,7 @@ def run(state, argv, stdin):
             if flags["-t"] == target["window"]:
                 target = pane_by(state, win["active"])
             pane = make_pane(state, target["session"], target["window"], flags.get("-c", ""), command, None, 0)
+            after_target(state, pane, target)
             pct = int(flags["-l"].rstrip("%")) if "-l" in flags else None
             place(target, pane, "-h" in flags, pct)
             if "-d" not in flags:
@@ -258,6 +330,18 @@ def run(state, argv, stdin):
             even_column(column, sum(p["height"] for p in column) + len(column) - 1)
         elif rest and rest[0] == "even-vertical":
             stack(state, flags["-t"])
+        elif rest:
+            window = flags["-t"]
+            panes_here = [p for p in state["panes"] if p["window"] == window]
+            leaves = parse_layout(rest[0])
+            if len(leaves) != len(panes_here):
+                fail("can't set layout: size mismatch")
+            for pane, (x, y, w, h) in zip(panes_here, leaves):
+                pane.update(left=x, top=y, width=w, height=h)
+    elif cmd == "select-window":
+        flags, _ = opts(args, ("-t",))
+        pane = next(p for p in state["panes"] if p["window"] == flags["-t"])
+        state.setdefault("current", {})[pane["session"]] = flags["-t"]
     elif cmd == "has-session":
         flags, _ = opts(args, ("-t",))
         if not any(p["session"] == session_of(flags["-t"]) for p in state["panes"]):
@@ -298,23 +382,29 @@ def run(state, argv, stdin):
         pane = pane_by(state, flags["-t"])
         state["panes"].remove(pane)
         leave_layout(state, pane, state["windows"][pane["window"]]["height"])
+        drop_window_if_empty(state, pane["window"])
     elif cmd == "break-pane":
         flags, _ = opts(args, ("-s", "-n"))
         pane = pane_by(state, flags["-s"])
         old = state["windows"][pane["window"]]
+        flags_window = pane["window"]
         state["panes"].remove(pane)
         leave_layout(state, pane, old["height"])
         state["panes"].append(pane)
+        drop_window_if_empty(state, flags_window)
         window = new_window_id(state)
         state["windows"][window] = {"height": old["height"], "width": old["width"], "active": pane["id"]}
         pane.update(window=window, left=0, top=0, width=old["width"], height=old["height"], name=flags.get("-n"))
     elif cmd == "join-pane":
         flags, _ = opts(args, ("-s", "-t", "-l"))
         pane, target = pane_by(state, flags["-s"]), pane_by(state, flags["-t"])
+        source_window = pane["window"]
         state["panes"].remove(pane)
         leave_layout(state, pane, state["windows"][pane["window"]]["height"])
         state["panes"].append(pane)
+        after_target(state, pane, target)
         pane.update(window=target["window"], session=target["session"])
+        drop_window_if_empty(state, source_window)
         place(target, pane, "-h" in flags, int(flags["-l"].rstrip("%")) if "-l" in flags else None)
     elif cmd == "show-environment":
         print("\n".join(state["server_env"]))
