@@ -442,8 +442,9 @@ def grid_shape(n, width, height, board=True):
         if spare > rows - 1:
             continue
         w, h = (width - (cols - 1)) / cols, (height - (rows - 1)) / rows
-        short = max(0.0, MIN_PANE_ROWS - h) / MIN_PANE_ROWS + max(0.0, MIN_PANE_COLS - w) / MIN_PANE_COLS
-        key = (round(short, 1), abs(math.log(max(w, 1) / max(h, 1) / TARGET_ASPECT)) + (0.15 if board else 0.3) * spare, cols)
+        # rows first (under 8 rows claude's dialog is cut off), then columns (cosmetic), both unrounded: a pane of 55
+        # to 57 columns never ties with one of 58
+        key = (max(0.0, MIN_PANE_ROWS - h) / MIN_PANE_ROWS, max(0.0, MIN_PANE_COLS - w) / MIN_PANE_COLS, abs(math.log(max(w, 1) / max(h, 1) / TARGET_ASPECT)) + (0.15 if board else 0.3) * spare, cols)
         if best is None or key < best[0]:
             best = key, cols, rows
     _, cols, rows = best

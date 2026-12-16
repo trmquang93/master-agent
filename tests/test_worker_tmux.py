@@ -1844,6 +1844,15 @@ class GridMathTest(unittest.TestCase):
                     self.assertLess(self.size(fewer, area)[1], self.tm.MIN_PANE_ROWS, (area, n, shape, fewer))
         self.assertEqual(self.tm.grid_shape(8, 100, 50), [4, 4])  # right of a 200-column master: 49 columns, not 8 strips of 5 rows
 
+    def test_a_pane_just_under_the_minimum_width_never_beats_a_layout_that_keeps_it(self):
+        # Regression: the shortfall was rounded to 0.1, so panes of 55 to 57 columns tied with 58 and the aspect decided.
+        self.assertEqual(self.tm.grid_shape(2, 112, 24), [2])  # stacked 112x11, not side by side 55x24
+        self.assertEqual(self.tm.grid_shape(2, 117, 24), [1, 1])  # 58 columns each: the aspect decides again
+        for width in range(100, 130):
+            shape = self.tm.grid_shape(2, width, 24)
+            if len(shape) > 1:
+                self.assertGreaterEqual((width - 1) // 2, self.tm.MIN_PANE_COLS, (width, shape))
+
     def test_a_short_window_and_a_narrow_one_never_give_up_a_worker(self):
         self.assertEqual(self.tm.grid_shape(6, 100, 20), [3, 3])  # 2 columns of 49 and 6 rows: the least short
         self.assertEqual(self.tm.grid_shape(4, 100, 5), [2, 2])
