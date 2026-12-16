@@ -332,7 +332,7 @@ DO = {
     "VIEWER_OPENED": "the workers' panes are shown (split: a column right of your pane; cc: an iTerm window): tell the "
                      "user to hide it with worker.py viewer --detach (closing a split only detaches; closing a cc "
                      "window kills the panes in it)",
-    "VIEW": "every worker is shown, all panes the same size (`<columns>x<rows>`): nothing to do; `manual layout`: the user "
+    "VIEW": "every worker is shown, all worker panes the same size (`<columns>x<rows>`; `board`: a status board fills the empty cell): nothing to do; `manual layout`: the user "
             "dragged a border, it stays until worker.py viewer --rebalance",
     "VIEWER_ATTACHED": "a viewer is already attached: nothing to do (detach, never close, to hide it)",
     "VIEWER_FAILED": "no viewer opened but the workers run: send, read, wait and status work; give the user the "

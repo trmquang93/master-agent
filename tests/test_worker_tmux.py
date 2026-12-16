@@ -42,21 +42,37 @@ class TmuxCase(ProjectCase):
         subprocess.run([sys.executable, "-I", os.path.join(SKILL, "tests", "fake_tmux.py"), *argv], check=True,
                        env={**os.environ, "FAKE_TMUX_STATE": self.state_file})
 
-    def assert_grid(self, shape, window=None, height=50):
+    def assert_grid(self, shape, window=None, height=50, board=None):
         """The worker panes of `window` are columns of `shape` panes, every column the same width, the panes of a column
-        the same height, each column as tall as the window, and no worker is in any other window."""
+        the same height, each column as tall as the window, and no worker is in any other window. A grid that does not
+        fill (a last column with fewer workers than the others) has the status board in the empty cells, below the
+        workers of that column, and then every worker pane has the same size (`board`: False = the board is off, that
+        column's workers are taller)."""
         panes = self.state()["panes"]
         window = window or next(p["window"] for p in panes if p["opts"].get("@worker"))
         cols = columns_of(panes, window)
+        boards = [p for p in panes if p["window"] == window and p["opts"].get("@bridge_board")]
+        spare = len(shape) > 1 and shape[-1] < max(shape)
+        self.assertEqual(len(boards), 1 if (spare if board is None else board and spare) else 0, boards)
         self.assertEqual([len(c) for c in cols], shape, [(p["id"], p["left"], p["top"], p["width"], p["height"]) for c in cols for p in c])
         widths = [c[0]["width"] for c in cols]
         self.assertLessEqual(max(widths) - min(widths), 1, widths)
         for c in cols:
             heights = [p["height"] for p in c]
-            self.assertEqual({p["width"] for p in c}, {c[0]["width"]})
+            below = [b for b in boards if b["left"] == c[0]["left"]]
+            self.assertEqual({p["width"] for p in c + below}, {c[0]["width"]})
             self.assertLessEqual(max(heights) - min(heights), 1, heights)
-            self.assertEqual(sum(heights) + len(heights) - 1, height, heights)
+            self.assertEqual(sum(heights) + len(heights) - 1 + sum(b["height"] + 1 for b in below), height, heights)
+            self.assertTrue(all(b["top"] > c[-1]["top"] for b in below))
+        if boards:
+            sizes = [p["height"] for c in cols for p in c]
+            self.assertLessEqual(max(sizes) - min(sizes), 1, sizes)
         self.assertEqual({p["window"] for p in panes if p["opts"].get("@worker")}, {window})
+
+    def assert_view(self, out, n, shape):
+        """The `VIEW <n> workers <columns>x<rows>` line, with `board` last when the status board fills the grid."""
+        spare = len(shape) > 1 and shape[-1] < max(shape)
+        self.assertEqual(lines(out, "VIEW")[0][1:], [f"{n} worker" + ("s" if n > 1 else ""), f"{len(shape)}x{max(shape)}"] + ["board"] * spare)
 
     def setUp(self):
         super().setUp()
@@ -180,11 +196,12 @@ class StartTest(TmuxCase):
         for i in range(5):
             self.start(f"w{i}")
         panes = self.state()["panes"]
-        self.assertEqual([p["window"] for p in panes], ["@0"] * 5)
+        self.assertEqual([p["window"] for p in panes], ["@0"] * 6)  # five workers and the status board
         self.assertEqual({p["session"] for p in panes}, {"bridge-" + self.fid})
-        self.assertEqual([p["id"] for p in panes], ["%0", "%1", "%2", "%3", "%4"])
+        self.assertEqual(sorted(p["opts"].get("@worker", "-") for p in panes), ["-", "w0", "w1", "w2", "w3", "w4"])
         self.assertEqual(self.calls("new-window"), [])
-        self.assert_grid([3, 2])  # no split viewer: a near-square grid, columns of 3 and 2
+        self.assert_grid([2, 2, 1])  # 200x50: three columns of 66, the board in the empty cell
+
     def test_a_shell_window_iterm_added_to_the_session_never_gets_a_worker(self):
         self.start("w0")
         state = self.state()
@@ -197,6 +214,7 @@ class StartTest(TmuxCase):
         workers = [p for p in self.state()["panes"] if p["opts"].get("@worker")]
         self.assertNotIn("@9", [p["window"] for p in workers])
         self.assertEqual(sorted(p["window"] for p in workers), ["@0"] * 5)
+        self.assertEqual([p["window"] for p in self.state()["panes"] if not p["opts"].get("@worker") and not p["opts"].get("@bridge_board")], ["@9"])
 
     def test_a_running_name_is_refused_and_a_stopped_one_may_be_reused(self):
         self.start()
@@ -760,54 +778,55 @@ class SplitViewerTest(TmuxCase):
         self.assertNotIn("VIEWER_OPENED", out)
 
     def test_every_worker_is_shown_at_once_in_one_window_all_the_same_size_for_one_to_eight_workers(self):
-        shapes = {1: [1], 2: [2], 3: [3], 4: [4], 5: [5], 6: [3, 3], 7: [4, 3], 8: [4, 4]}  # 50 rows: 8 rows a pane at least
+        shapes = {1: [1], 2: [1, 1], 3: [2, 1], 4: [2, 2], 5: [2, 2, 1], 6: [2, 2, 2], 7: [3, 3, 1], 8: [3, 3, 2]}  # 200x50: 58 columns a pane at least
         for n in range(1, 9):
             out = self.start_in_iterm(f"w{n}")
             self.assert_grid(shapes[n])
-            self.assertEqual(lines(out, "VIEW")[0][1:], [f"{n} worker" + ("s" if n > 1 else ""), f"{len(shapes[n])}x{max(shapes[n])}"])
+            self.assert_view(out, n, shapes[n])
         self.assertEqual(self.calls("new-window"), [])
         self.assertEqual(len(self.osa()), 1)  # one split, one client
         self.assertEqual(len(self.state()["clients"]), 1)
-        self.assertEqual({p["width"] for c in columns_of(self.state()["panes"], "@0") for p in c}, {100, 99})  # two columns of the 200
+        self.assertEqual({p["width"] for c in columns_of(self.state()["panes"], "@0") for p in c}, {66})  # three columns of the 200
         # the new pane is never the active pane or the current window
         self.assertEqual(self.state()["windows"]["@0"]["active"], "%0")
 
     def test_stopping_a_worker_evens_the_rest_out_and_so_does_a_pane_that_vanished(self):
         for n in range(1, 7):
             self.start_in_iterm(f"w{n}")
-        self.assert_grid([3, 3])
+        self.assert_grid([2, 2, 2])
         out = self.worker("stop", "--name", "w2")
-        self.assert_grid([5])
-        self.assertEqual(lines(out, "VIEW")[0][1:], ["5 workers", "1x5"])
+        self.assert_grid([2, 2, 1])  # the empty cell is the board's
+        self.assert_view(out, 5, [2, 2, 1])
         self.worker("stop", "--name", "w5")
         self.worker("stop", "--name", "w1")
-        self.assert_grid([3])
+        self.assert_grid([2, 1])
         self.start_in_iterm("w7")
-        self.fake("kill-pane", "-t", "%3")  # the user closed one by hand: nobody dragged anything, the next change evens it
+        self.assert_grid([2, 2])  # the grid fills: the board goes
+        w4 = next(p["id"] for p in self.state()["panes"] if p["opts"].get("@worker") == "w4")
+        self.fake("kill-pane", "-t", w4)  # the user closed one by hand: nobody dragged anything, the next change evens it
         self.start_in_iterm("w8")
-        self.assert_grid([4])
+        self.assert_grid([2, 2])
 
     def test_a_border_the_user_dragged_stays_until_viewer_rebalance_and_the_next_change_evens_it_again(self):
         for n in range(1, 4):
             self.start_in_iterm(f"w{n}")
         state = self.state()
-        for pane, (top, height) in zip(state["panes"], ((0, 30), (31, 13), (45, 5))):  # dragged
+        for pane, (top, height) in zip(state["panes"], ((0, 30), (31, 19))):  # dragged: the border of the first column
             pane["top"], pane["height"] = top, height
         self.edit(panes=state["panes"], log=[])
         out = self.start_in_iterm("w4")
         self.assertEqual(self.calls("select-layout"), [])
-        self.assertEqual(lines(out, "VIEW")[0][1:], ["4 workers", "manual layout (worker.py viewer --rebalance evens it)"])
+        self.assertEqual(lines(out, "VIEW")[0][1:4], ["4 workers", "manual layout (worker.py viewer --rebalance evens it)", "board"])  # the board stays as it is
         heights = lambda: {p["id"]: p["height"] for p in self.state()["panes"]}
-        self.assertEqual((heights()["%1"], heights()["%2"]), (13, 5))  # the other borders stay where the user put them
+        self.assertEqual(heights()["%1"], 19)  # the other border stays where the user put it
         self.worker("stop", "--name", "w4")  # removing one does not undo it either
-        self.assertEqual(self.calls("select-layout"), [])
-        self.assertEqual((heights()["%1"], heights()["%2"]), (13, 5))
+        self.assertEqual(self.calls("select-layout"), [])  # (the fake gives the freed rows to the whole column; tmux gives them to one neighbour)
         self.worker("viewer", env=IN_ITERM)
         self.assertEqual(self.calls("select-layout"), [])  # a plain `viewer` leaves it too
         self.worker("viewer", "--rebalance", env=IN_ITERM)  # the user asks for it
-        self.assert_grid([3])
+        self.assert_grid([2, 1])
         self.start_in_iterm("w5")  # the grid is ours again
-        self.assert_grid([4])
+        self.assert_grid([2, 2])
 
     def test_workers_of_a_second_window_from_the_old_rule_are_pulled_in_and_the_empty_window_goes(self):
         for n in range(1, 4):
@@ -820,7 +839,7 @@ class SplitViewerTest(TmuxCase):
         state["current"]["bridge-" + self.fid] = "@7"  # the viewer shows that window
         self.edit(panes=state["panes"], windows=state["windows"], current=state["current"])
         self.worker("viewer", env=IN_ITERM)
-        self.assert_grid([4])
+        self.assert_grid([2, 2])
         state = self.state()
         self.assertEqual({p["window"] for p in state["panes"]}, {"@0"})
         self.assertEqual(state["current"]["bridge-" + self.fid], "@0")  # its window vanished: the client follows the workers
@@ -832,7 +851,7 @@ class SplitViewerTest(TmuxCase):
         state["windows"]["@0"]["height"] = 20  # a small terminal: 2 panes of 8 rows at most per column
         state["panes"][0]["height"] = 20
         self.edit(windows=state["windows"], panes=state["panes"])
-        for n, shape in ((2, [2]), (3, [1, 1, 1]), (4, [2, 2]), (5, [2, 2, 1]), (6, [2, 2, 2])):
+        for n, shape in ((2, [1, 1]), (3, [1, 1, 1]), (4, [2, 2]), (5, [2, 2, 1]), (6, [2, 2, 2])):
             self.start_in_iterm(f"w{n - 1}")
             self.assert_grid(shape, height=20)
             self.assertTrue(all(p["height"] >= 8 for p in self.state()["panes"]), self.state()["panes"])
@@ -860,8 +879,9 @@ class PlacementTest(TmuxCase):
                 self.assertIn("-d", call["argv"], call["argv"])
         self.assertEqual(self.state()["windows"]["@0"]["active"], "%0")
         self.assertEqual(self.state()["current"][ "bridge-" + self.fid], "@0")
-        self.assertEqual(self.calls("select-pane")[0]["argv"][:2], ["select-pane", "-t"])  # only titles, never a focus change
-        self.assertTrue(all("-T" in c["argv"] for c in self.calls("select-pane")))
+        titles = [c for c in self.calls("select-pane") if "-T" in c["argv"]]
+        self.assertEqual(len(titles), 5)  # titles, never a focus change; the board's input is switched off (-d), it is not selected
+        self.assertTrue(all(c["argv"][:2] == ["select-pane", "-d"] for c in self.calls("select-pane") if c not in titles))
 
     def test_a_dead_pane_stays_in_the_grid_so_every_worker_stays_visible(self):
         for i in range(4):
@@ -870,16 +890,18 @@ class PlacementTest(TmuxCase):
         state["panes"][3]["dead"] = True  # remain-on-exit keeps it, with its @worker and its last screen
         self.edit(panes=state["panes"])
         self.start("w4")
-        self.assertEqual([p["window"] for p in self.state()["panes"]], ["@0"] * 5)
+        self.assertEqual([p["window"] for p in self.state()["panes"]], ["@0"] * 6)  # the five workers and the board
         self.assertEqual(self.calls("new-window"), [])
-        self.assert_grid([3, 2])
-    def test_without_the_split_viewer_the_grid_is_near_square(self):
+        self.assert_grid([2, 2, 1])
+
+    def test_the_grid_has_the_same_shape_for_every_viewer_mode(self):
         for mode in ("none", "plain", "cc"):
             for n in range(4):
                 self.start(f"{mode}{n}", viewer=mode)
-            self.assert_grid([2, 2])  # 4 workers: 2x2 (the split viewer's narrow column would stack them)
+            self.assert_grid([2, 2])
             for n in range(4):
                 self.worker("stop", "--name", f"{mode}{n}")
+
     def test_zoom_is_left_alone_and_evened_by_the_next_change(self):
         self.start("w0")
         self.start("w1")
@@ -1330,13 +1352,13 @@ class MasterTest(TmuxCase):
         return os.path.getsize(self.osa_log) if os.path.exists(self.osa_log) else 0
 
     def test_workers_form_one_even_grid_right_of_the_master_for_one_to_eight_workers_in_one_window(self):
-        shapes = {1: [1], 2: [2], 3: [3], 4: [4], 5: [5], 6: [3, 3], 7: [4, 3], 8: [4, 4]}
+        shapes = {1: [1], 2: [2], 3: [3], 4: [4], 5: [5], 6: [3, 3], 7: [4, 3], 8: [4, 4]}  # 100 columns right of the master: two columns of 49 once one column would give panes under 8 rows
         for n in range(1, 9):
             out = self.mstart(f"w{n}")
             geo = self.geometry()
             self.assertEqual(geo["%0"], ("@0", 0, 99, 0, 50), n)  # never narrower, never moved
             self.assert_grid(shapes[n])
-            self.assertEqual(lines(out, "VIEW")[0][1:], [f"{n} worker" + ("s" if n > 1 else ""), f"{len(shapes[n])}x{max(shapes[n])}"])
+            self.assert_view(out, n, shapes[n])
         self.assertEqual(self.calls("new-window"), [])
         self.assertTrue(all(c["argv"][0] == "select-layout" and len(c["argv"]) == 4 and "-E" not in c["argv"] for c in self.calls("select-layout")))
         self.assertEqual(self.state()["windows"]["@0"]["active"], "%0")  # the master keeps focus
@@ -1566,8 +1588,187 @@ class MasterTest(TmuxCase):
         self.assertIn("STARTED\tw1", results[0])
 
 
+class BoardTest(TmuxCase):
+    """The status board: a read-only pane in the grid's empty cell, never a worker."""
+
+    def boards(self):
+        return [p for p in self.state()["panes"] if p["opts"].get("@bridge_board")]
+
+    def workers(self):
+        return [p for p in self.state()["panes"] if p["opts"].get("@worker")]
+
+    def test_the_board_fills_the_empty_cell_when_the_workers_do_not_fill_the_grid_and_goes_when_they_do(self):
+        shapes = {1: [1], 2: [1, 1], 3: [2, 1], 4: [2, 2], 5: [2, 2, 1], 6: [2, 2, 2], 7: [3, 3, 1], 8: [3, 3, 2]}
+        for n in range(1, 9):
+            self.start(f"w{n}")
+            self.assert_grid(shapes[n])
+            self.assertEqual(len(self.workers()), n)
+            self.assertEqual(len(self.boards()), int(shapes[n][-1] < max(shapes[n])), n)
+        for n in range(7, 0, -1):  # and back down: the board comes and goes with the empty cells
+            self.worker("stop", "--name", f"w{n + 1}")
+            self.assert_grid(shapes[n])
+            self.assertEqual(len(self.boards()), int(shapes[n][-1] < max(shapes[n])), n)
+
+    def test_the_board_does_not_outlive_the_last_worker(self):
+        for n in range(3):
+            self.start(f"w{n}")
+        self.assertEqual(len(self.boards()), 1)
+        for name in ("w1", "w2"):  # closed by hand: no layout step ran, the board is still there
+            self.fake("kill-pane", "-t", next(p["id"] for p in self.workers() if p["opts"]["@worker"] == name))
+        self.assertEqual(len(self.boards()), 1)
+        self.worker("stop", "--name", "w0")
+        self.assertEqual(self.state()["panes"], [])  # nothing left to show: the board went, so did the window
+
+    def test_the_board_pane_runs_board_py_read_only_and_closes_with_its_process(self):
+        for n in range(3):
+            self.start(f"w{n}")
+        board, = self.boards()
+        self.assertEqual(board["opts"]["@bridge_board"], "1")
+        self.assertEqual(board["opts"]["remain-on-exit"], "off")  # the bridge server keeps dead panes by default: not this one
+        self.assertNotIn("@worker", board["opts"])
+        self.assertEqual(board["cwd"], self.notes)
+        words = shlex.split(board["command"])
+        self.assertEqual(words[0], "env")
+        self.assertIn(os.path.join(SKILL, "board.py"), words)
+        self.assertEqual(words[words.index("--notes") + 1], self.notes)
+        self.assertEqual(words[words.index("--session") + 1], "bridge-" + self.fid)
+        self.assertEqual(words[words.index("--server") + 1], "")
+        self.assertIn("-I", words)
+        self.assertEqual([c["argv"] for c in self.calls("select-pane") if "-d" in c["argv"]], [["select-pane", "-d", "-t", board["id"]]])  # input off
+
+    def test_the_board_is_never_a_worker_for_status_stop_or_send(self):
+        for n in range(3):
+            self.start(f"w{n}")
+        board, = self.boards()
+        meta = self.meta("w0")
+        bridge_common.write_json(os.path.join(self.notes, "workers", "w0", "meta.json"), {**meta, "pane": board["id"]})  # a meta that names the board's pane
+        out = self.worker("status", "--name", "w0")
+        self.assertEqual(lines(out, "CLI_WORKER")[0][2], "gone")
+        before = len(self.state()["panes"])
+        self.worker("stop", "--name", "w0")
+        self.assertEqual(len(self.boards()), 1)  # the board pane was not killed as w0's
+        self.assertEqual(len(self.state()["panes"]), before)
+        self.assertEqual(self.pane_named(board["id"])["submitted"], [])
+
+    def pane_named(self, pane_id):
+        return next(p for p in self.state()["panes"] if p["id"] == pane_id)
+
+    def test_a_board_closed_by_hand_comes_back_with_the_next_layout_and_a_misplaced_one_is_made_again(self):
+        for n in range(3):
+            self.start(f"w{n}")
+        self.fake("kill-pane", "-t", self.boards()[0]["id"])
+        self.assertEqual(self.boards(), [])
+        self.worker("viewer", "--rebalance", env=IN_ITERM)
+        self.assert_grid([2, 1])
+        state = self.state()
+        state["panes"].insert(0, state["panes"].pop())  # the board is the first pane in the window now, not the last
+        self.edit(panes=state["panes"])
+        first = self.state()["panes"][0]["id"]
+        self.worker("viewer", "--rebalance", env=IN_ITERM)
+        self.assert_grid([2, 1])
+        self.assertNotEqual(self.boards()[0]["id"], first)
+        self.assertEqual(self.state()["panes"][-1]["id"], self.boards()[0]["id"])
+
+    def test_a_board_that_does_not_fit_a_cell_of_eight_rows_is_not_made(self):
+        self.start("w0")
+        state = self.state()
+        state["windows"]["@0"]["height"] = 20  # a small terminal
+        state["panes"][0]["height"] = 20
+        self.edit(windows=state["windows"], panes=state["panes"])
+        for n in range(1, 5):
+            self.start(f"w{n}")
+        self.assert_grid([2, 2, 1], height=20)  # 2 rows of 9: the board's cell shows enough
+        self.assertEqual(len(self.boards()), 1)
+        state = self.state()
+        state["windows"]["@0"]["height"] = 16  # the window shrinks: 2 rows of 7
+        self.edit(windows=state["windows"])
+        self.worker("viewer", "--rebalance", env=IN_ITERM)
+        self.assertEqual(self.boards(), [])  # no board that shows less than 8 rows: the cell stays with its column's worker
+        self.assert_grid([2, 2, 1], height=16, board=False)
+
+    def test_the_board_can_be_switched_off_and_the_last_column_is_taller_then(self):
+        env = {"BRIDGE_TMUX_BOARD": "0"}
+        for n in range(5):
+            self.worker("start", "--name", f"w{n}", "--cwd", self.repo, "--brief", "-", "--viewer", "none", stdin="hi", env=env)
+        self.assertEqual(self.boards(), [])
+        self.assert_grid([2, 2, 1], board=False)
+        last = columns_of(self.state()["panes"], "@0")[-1]
+        self.assertEqual(last[0]["height"], 50)  # tmux cannot leave a cell empty: the last worker takes the column
+
+    def test_in_the_masters_own_tmux_the_board_sits_in_the_workers_columns_and_detach_drops_it(self):
+        menv = {"TMUX": SOCK + ",4242,0", "TMUX_PANE": "%0", "BRIDGE_PS": FAKE_PS}
+        self.fake("new-session", "-d", "-s", "master", "-x", "400", "-y", "50", "sh")  # the master 199 wide, 200 for the workers
+        for n in range(1, 6):
+            self.worker("start", "--name", f"w{n}", "--cwd", self.repo, "--brief", "-", "--viewer", "split", stdin="hi", env=menv)
+        self.assert_grid([2, 2, 1])
+        board, = self.boards()
+        self.assertEqual(board["opts"]["@bridge_board"], "%0")  # whose board: the master's pane
+        words = shlex.split(board["command"])
+        self.assertEqual((words[words.index("--server") + 1], words[words.index("--master") + 1]), (SOCK, "%0"))
+        geometry = {p["id"]: (p["left"], p["width"], p["top"], p["height"]) for p in self.state()["panes"]}
+        self.assertEqual(geometry["%0"], (0, 199, 0, 50))  # the master keeps its width
+        self.assertIn("VIEWER_DETACHED", self.worker("viewer", "--detach", env=menv))
+        self.assertEqual(self.boards(), [])  # hidden workers: nothing for the board to show
+        self.worker("viewer", env=menv)
+        self.assert_grid([2, 2, 1])
+
+    def test_board_py_lists_the_workers_with_state_age_and_prs_and_counts_items_without_their_text(self):
+        for name in ("alpha", "beta", "gamma"):
+            self.start(name)
+        state = self.state()
+        for pane in state["panes"]:
+            if pane["opts"].get("@worker") == "alpha":
+                pane["screen"] = IDLE
+            elif pane["opts"].get("@worker") == "beta":
+                pane["screen"] = BUSY
+            elif pane["opts"].get("@worker") == "gamma":
+                pane["dead"] = True
+        self.edit(panes=state["panes"])
+        self.focus("own", "--worker", "cli_" + self.meta("alpha")["session_id"], "--pr", "33")
+        self.tool("items.py", "add", "--notes", self.notes, "--kind", "ask", "secret-token-1234 for the user", me=A)
+        self.tool("items.py", "add", "--notes", self.notes, "--kind", "wait", "another one", me=A)
+        r = self.run_script("board.py", ["--notes", self.notes, "--session", "bridge-" + self.fid, "--once"], me=A, extra_env=self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rows = {l.split()[0]: l.split() for l in r.stdout.splitlines()}
+        self.assertEqual(rows["WORKERS"][1], "3")
+        self.assertEqual(rows["alpha"][1:], ["idle", rows["alpha"][2], "#33"])
+        self.assertTrue(rows["alpha"][2].endswith(("s", "m", "h", "d")), rows["alpha"])
+        self.assertEqual(rows["beta"][1], "busy")
+        self.assertEqual(rows["gamma"][1], "ended")
+        self.assertEqual(rows["gamma"][-1], "-")
+        self.assertEqual(rows["OPEN"][:3], ["OPEN", "ITEMS", "2"])
+        self.assertNotIn("secret-token", r.stdout)
+
+    def test_board_py_fits_a_small_pane_and_skips_other_masters_workers_and_stopped_ones(self):
+        for name in ("a1", "a2", "a3", "a4", "a5"):
+            self.start(name)
+        self.worker("stop", "--name", "a5")
+        other = self.meta("a1")
+        other_dir = os.path.join(self.notes, "workers", "elsewhere")
+        os.makedirs(other_dir)
+        bridge_common.write_json(os.path.join(other_dir, "meta.json"), {**other, "name": "elsewhere", "session": "bridge-other"})
+        sys.path.insert(0, SKILL)
+        import board
+        with mock.patch.dict(os.environ, self.env):
+            frame = board.frame(self.notes, "", "", "bridge-" + self.fid, 40, 6)
+        self.assertEqual(len(frame), 6)
+        self.assertEqual(frame[0].split()[:2], ["WORKERS", "4"])
+        self.assertIn("+2 more", frame[-2])
+        self.assertTrue(frame[-1].startswith("OPEN ITEMS"))
+        self.assertNotIn("elsewhere", "\n".join(frame))
+        self.assertTrue(all(len(l) <= 40 for l in frame))
+
+
 class GridMathTest(unittest.TestCase):
-    """The pure part of the grid: how many panes per column, and the layout string tmux is given."""
+    """The pure part of the grid: panes per column, and the layout string tmux is given."""
+
+    AREAS = ((193, 104), (154, 104), (120, 50), (200, 50))  # the owner's viewer, another session's window, a small one, a wide short one
+    TABLE = {  # workers per column, n = 1..12 (the table in the PR that made the grid aspect-driven)
+        (193, 104): [[1], [2], [2, 1], [2, 2], [3, 2], [3, 3], [4, 3], [4, 4], [3, 3, 3], [4, 4, 2], [4, 4, 3], [4, 4, 4]],
+        (154, 104): [[1], [2], [3], [2, 2], [3, 2], [3, 3], [4, 3], [4, 4], [5, 4], [5, 5], [6, 5], [6, 6]],
+        (120, 50): [[1], [2], [2, 1], [2, 2], [3, 2], [3, 3], [4, 3], [4, 4], [5, 4], [5, 5], [6, 5], [6, 6]],
+        (200, 50): [[1], [1, 1], [2, 1], [2, 2], [2, 2, 1], [2, 2, 2], [3, 3, 1], [3, 3, 2], [3, 3, 3], [4, 4, 2], [4, 4, 3], [4, 4, 4]],
+    }
 
     def setUp(self):
         os.environ.setdefault("FAKE_TMUX_STATE", os.devnull)
@@ -1576,54 +1777,89 @@ class GridMathTest(unittest.TestCase):
         import worker_tmux
         self.fake, self.tm = fake_tmux, worker_tmux
 
-    def test_columns_grow_only_when_a_pane_would_get_shorter_than_the_minimum(self):
-        shapes = {n: self.tm.grid_shape(n, 100, 50) for n in range(1, 14)}
-        self.assertEqual(shapes, {1: [1], 2: [2], 3: [3], 4: [4], 5: [5], 6: [3, 3], 7: [4, 3], 8: [4, 4], 9: [3, 3, 3], 10: [5, 5],
-                                  11: [4, 4, 3], 12: [4, 4, 4], 13: [5, 4, 4]})
-        for n in range(1, 40):
-            shape = self.tm.grid_shape(n, 100, 50)
-            self.assertEqual(sum(shape), n)
-            self.assertLessEqual(max(shape) - min(shape), 1)
-            if len(shape) < 4:  # (a pane is never cut below MIN_PANE_ROWS while a column can still be added at MIN_PANE_COLS)
-                self.assertGreaterEqual((50 - (max(shape) - 1)) // max(shape), self.tm.MIN_PANE_ROWS - 1, (n, shape))
+    def size(self, shape, area):
+        """(columns, rows) of one worker cell, and how many cells stay empty."""
+        cols, rows = len(shape), max(shape)
+        return (area[0] - (cols - 1)) / cols, (area[1] - (rows - 1)) / rows, cols * rows - sum(shape)
+
+    def test_the_shape_for_one_to_twelve_workers_in_each_area(self):
+        for area, shapes in self.TABLE.items():
+            self.assertEqual([self.tm.grid_shape(n, *area) for n in range(1, 13)], shapes, area)
+
+    def test_the_panes_of_a_tall_area_are_never_strips_and_never_stack_five_in_a_column(self):
+        # Regression (PR 32): 5 workers in 193x104 were ONE column of 193x20, an aspect of 9.6 columns per row.
+        self.assertEqual(self.tm.grid_shape(5, 193, 104), [3, 2])
+        for area in ((193, 104), (154, 104)):
+            for n in range(1, 13):
+                w, h, _ = self.size(self.tm.grid_shape(n, *area), area)
+                self.assertTrue(1.4 <= w / h <= 4.7, (area, n, w, h))
+        for area in self.AREAS:
+            for n in range(1, 9):
+                w, h, _ = self.size(self.tm.grid_shape(n, *area), area)
+                self.assertLessEqual(w / h, 6, (area, n, w, h))
+
+    def test_a_grid_that_fills_is_preferred_and_the_empty_cells_are_the_last_columns_and_fewer_than_its_rows(self):
+        for area in self.AREAS:
+            for n in range(1, 25):
+                for board in (True, False):
+                    shape = self.tm.grid_shape(n, *area, board)
+                    self.assertEqual(sum(shape), n)
+                    self.assertTrue(all(c == shape[0] for c in shape[:-1]) and 1 <= shape[-1] <= shape[0], (area, n, shape))
+        self.assertEqual([self.tm.grid_shape(n, 193, 104) for n in (4, 6, 9, 12)], [[2, 2], [3, 3], [3, 3, 3], [4, 4, 4]])  # they fill: no board
+        self.assertEqual(self.tm.grid_shape(5, 200, 50, board=False), [2, 2, 1])  # one more empty cell costs more without a board
+
+    def test_no_pane_is_narrower_than_the_narrowest_and_a_column_is_given_up_only_for_panes_under_eight_rows(self):
+        for area in self.AREAS:
+            for n in range(1, 13):
+                shape = self.tm.grid_shape(n, *area)
+                w, h, _ = self.size(shape, area)
+                self.assertTrue(w >= self.tm.NARROWEST_COLS or len(shape) == 1, (area, n, w))
+                if w < self.tm.MIN_PANE_COLS:  # a narrow pane only where one column fewer would make the panes too short
+                    fewer = self.tm.grid_shape(n, area[0] - 2 * self.tm.MIN_PANE_COLS, area[1])
+                    self.assertLess(self.size(fewer, area)[1], self.tm.MIN_PANE_ROWS, (area, n, shape, fewer))
+        self.assertEqual(self.tm.grid_shape(8, 100, 50), [4, 4])  # right of a 200-column master: 49 columns, not 8 strips of 5 rows
 
     def test_a_short_window_and_a_narrow_one_never_give_up_a_worker(self):
-        self.assertEqual(self.tm.grid_shape(6, 100, 20), [2, 2, 2])  # 2 rows of 8 fit in 20
-        self.assertEqual(self.tm.grid_shape(4, 100, 5), [1, 1, 1, 1])  # a tiny window: one row, side by side
+        self.assertEqual(self.tm.grid_shape(6, 100, 20), [3, 3])  # 2 columns of 49 and 6 rows: the least short
+        self.assertEqual(self.tm.grid_shape(4, 100, 5), [2, 2])
         self.assertEqual(self.tm.grid_shape(9, 30, 50), [9])  # a narrow one: one column, shorter panes (all still there)
         self.assertEqual(self.tm.grid_shape(1, 10, 3), [1])
-
-    def test_square_mode_aims_at_a_near_square_grid(self):
-        self.assertEqual([self.tm.grid_shape(n, 200, 50, square=True) for n in (1, 2, 3, 4, 5, 6, 8, 9)],
-                         [[1], [2], [1, 1, 1], [2, 2], [3, 2], [3, 3], [2, 2, 2, 2], [3, 3, 3]])
+        self.assertEqual(self.tm.grid_shape(7, 200, 20), [2, 2, 2, 1])  # 4 columns of 49 and 9 rows
 
     def test_the_layout_string_tiles_the_window_with_equal_panes_and_the_anchor_keeps_its_width(self):
-        for n in range(1, 14):
+        for n in range(1, 17):
             for anchor in (None, "%99"):
-                width, height = 200, 50
-                shape = self.tm.grid_shape(n, width - (100 if anchor else 0), height)
-                ids = [f"%{i}" for i in range(n)]
-                text = self.tm.grid_layout(width, height, shape, ids, anchor, 99 if anchor else 0)
-                leaves = self.fake.parse_layout(text)  # verifies the checksum too
-                self.assertEqual(len(leaves), n + bool(anchor))
-                taken = set()
-                for x, y, w, h in leaves:
-                    cells = {(x + i, y + j) for i in range(w) for j in range(h)}
-                    self.assertFalse(taken & cells, (n, anchor))
-                    taken |= cells
-                self.assertEqual((max(x + w for x, y, w, h in leaves), max(y + h for x, y, w, h in leaves)), (width, height))
-                if anchor:
-                    self.assertEqual(leaves[0], (0, 0, 99, height))
-                grid = leaves[1:] if anchor else leaves
-                widths = {w for x, y, w, h in grid}
-                self.assertLessEqual(max(widths) - min(widths), 1, (n, anchor))
-                start = 0
-                for count in shape:
-                    column = grid[start:start + count]
-                    start += count
-                    heights = [h for x, y, w, h in column]
-                    self.assertLessEqual(max(heights) - min(heights), 1)
-                    self.assertEqual(sum(heights) + count - 1, height)
+                for board in (True, False):
+                    width, height = 200, 50
+                    shape = self.tm.grid_shape(n, width - (100 if anchor else 0), height, board)
+                    spare = max(shape) * len(shape) - n
+                    ids = [f"%{i}" for i in range(n)]
+                    text = self.tm.grid_layout(width, height, shape, ids, anchor, 99 if anchor else 0, "%98" if board and spare else None)
+                    leaves = self.fake.parse_layout(text)  # verifies the checksum too
+                    self.assertEqual(len(leaves), n + bool(anchor) + bool(board and spare))
+                    taken = set()
+                    for x, y, w, h in leaves:
+                        cells = {(x + i, y + j) for i in range(w) for j in range(h)}
+                        self.assertFalse(taken & cells, (n, anchor))
+                        taken |= cells
+                    self.assertEqual((max(x + w for x, y, w, h in leaves), max(y + h for x, y, w, h in leaves)), (width, height))
+                    if anchor:
+                        self.assertEqual(leaves[0], (0, 0, 99, height))
+                    grid = leaves[1:] if anchor else leaves
+                    widths = {w for x, y, w, h in grid}
+                    self.assertLessEqual(max(widths) - min(widths), 1, (n, anchor))
+                    start = 0
+                    for i, count in enumerate(shape):
+                        under = int(bool(board and spare) and i == len(shape) - 1)  # the board's leaf closes the last column
+                        column = grid[start:start + count + under]
+                        start += count + under
+                        heights = [h for x, y, w, h in column]
+                        self.assertEqual(sum(heights) + len(column) - 1, height)
+                        if not under:
+                            self.assertLessEqual(max(heights) - min(heights), 1)
+                    if board and spare:  # every worker cell the same size, the board takes what is left
+                        sizes = [h for x, y, w, h in grid[:n]]
+                        self.assertLessEqual(max(sizes) - min(sizes), 1, (n, sizes))
 
 
 if __name__ == "__main__":

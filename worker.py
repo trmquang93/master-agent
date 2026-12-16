@@ -105,10 +105,13 @@ Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, run, ask, se
                                    continues it. WORKER_STOPPED. An ended worker idle for 7 days is retired anyway
                                    (sweep.py, focus.py join, focus.py prune)
   viewer [--viewer split|cc|plain|none] [--detach] [--rebalance]
-                                   Every worker is always shown, all panes the same size: `VIEW <n> workers <cols>x<rows>`
-                                   (start, resume, stop and viewer print it). One window holds them all: columns
-                                   = ceil(workers / panes that fit at 8 rows), re-evened after every start, resume,
-                                   stop and join-back (a worker of an older second window is pulled in). A border
+                                   Every worker is always shown, all worker panes the same size: `VIEW <n> workers
+                                   <cols>x<rows>` (+ `board`; start, resume, stop and viewer print it). One window
+                                   holds them all, shaped for balanced panes (about 2.5 columns per row, at least 58
+                                   columns and 8 rows each, 40 columns when the rows would get shorter); the empty cells of a grid that does not fill hold a
+                                   read-only status board pane (board.py; BRIDGE_TMUX_BOARD=0: none). Re-evened after
+                                   every start, resume, stop and join-back (a worker of an older second window is
+                                   pulled in). A border
                                    the user dragged (or a zoom) is left alone, `VIEW ... manual layout`: --rebalance
                                    lays the grid out once (even when dragged), and every later change evens it again.
                                    Master inside tmux ($TMUX, $TMUX_PANE, the pane's tty is the master's: tmux >= 3.3;
@@ -126,7 +129,7 @@ Commands (all take [--notes N]; NAME = [a-z0-9][a-z0-9_.-]*; start, run, ask, se
                                    VIEWER_FAILED, + the manual command). split (default): a split on the RIGHT of
                                    the master's own iTerm pane (same tab) running a plain `tmux attach`: the tab is
                                    two columns, the master and the workers' grid in one tmux window (all
-                                   live and ended panes, a column added when the panes would get under 8 rows).
+                                   live and ended panes, balanced, see above).
                                    Only when the master is really in that pane (TERM_PROGRAM=iTerm.app,
                                    not in tmux, ITERM_SESSION_ID's iTerm session on the master's own tty): else
                                    NOTICE, then the `cc` window. The master keeps the keyboard. cc: a new iTerm
