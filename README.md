@@ -1,5 +1,7 @@
 # master-agent
 
+> **This skill is superseded.** The same idea now lives in **[Master Agent](https://github.com/trmquang93/master-agent-app)**, a standalone terminal app that hosts the master and worker Claude Code sessions in one window. This repository is the earlier skill version and is no longer maintained.
+
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **Run many Claude Code sessions from one chat.** `master-agent` turns a session into a *master (bridge)*: you talk to it, it plans, starts and steers worker sessions, follows their PRs through review and CI, and reports back. It never does the work itself.
